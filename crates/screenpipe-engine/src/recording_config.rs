@@ -10,6 +10,7 @@ use screenpipe_audio::transcription::deepgram::DeepgramTranscriptionConfig;
 use screenpipe_audio::transcription::VocabularyEntry;
 use screenpipe_audio::vad::VadEngineEnum;
 use screenpipe_config::{ChannelConfig, DbConfig, DomainRule, SemanticContextMode, UrlRule};
+use screenpipe_core::pii_removal::PiiRemovalScope;
 use screenpipe_core::Language;
 use screenpipe_screen::PipelineMetrics;
 use std::path::PathBuf;
@@ -17,6 +18,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::vision_manager::VisionManagerConfig;
+
+/// Smallest non-native capture width. Narrower captures make OCR unreadable,
+/// and since stored snapshots are never upscaled they would also shrink every
+/// stored frame below the `low` preset (1280). Smaller values are raised.
+const MIN_CAPTURE_MAX_WIDTH: u32 = 1280;
 
 /// Unified recording configuration used by both the CLI binary and the Tauri embedded server.
 /// Replaces the former `EmbeddedServerConfig` and eliminates duplicate field mapping.
@@ -34,21 +40,25 @@ pub struct RecordingConfig {
     /// capture alive. This skips visual-diff images, full screenshot capture,
     /// JPEG writes, and OCR fallback.
     pub disable_screenshots: bool,
+    pub focused_window_screenshots: bool,
     /// Opt in to the bounded semantic projection worker. False preserves the
     /// historical capture and database behavior.
     pub enable_semantic_context: bool,
     /// Which bounded AI projection to expose from the shared capture stream.
     pub semantic_context_mode: SemanticContextMode,
-    /// Disable the timeline / rewind feature. Skips timeline-only backend work
-    /// (hot frame cache warm-up + per-frame/audio buffering into the hot cache
-    /// that only the timeline streaming endpoint consumes).
+    /// Skip timeline cache warm-up and per-frame/audio buffering when capture
+    /// is off or the legacy timeline gate is set. The streaming endpoint can
+    /// still read saved history directly from the database.
     pub disable_timeline: bool,
     pub use_pii_removal: bool,
+    pub pii_removal_scope: PiiRemovalScope,
     /// Async text PII redaction: runs the background reconciliation
     /// worker over OCR / transcripts / accessibility / ui_events and
     /// overwrites the source columns with the redacted text. Off by
     /// default.
     pub async_pii_redaction: bool,
+    /// Gate reads and sync on AI completion. False keeps background redaction.
+    pub require_pii_completion: bool,
     /// Secrets-only scrub of coding-agent (pi) session logs at rest: a
     /// background worker strips credentials from `pi/sessions/*.jsonl`
     /// (idle files only). On-device regex, no model. Off by default;
@@ -162,6 +172,13 @@ pub struct RecordingConfig {
     /// Video quality preset controlling JPEG quality during frame extraction.
     /// Values: "low", "balanced", "high", "max". Default: "balanced".
     pub video_quality: String,
+    /// Max width (px) of the macOS screen capture that OCR reads. 0 = native,
+    /// otherwise at least `MIN_CAPTURE_MAX_WIDTH`.
+    pub capture_max_width: u32,
+    /// Native screenshot acquisition rate; does not change HD video pacing.
+    pub screenshot_frame_rate: u32,
+    /// Managed opt-in to best-effort window masking on regular screenshots.
+    pub streaming_mode: bool,
 
     // Misc
     pub use_chinese_mirror: bool,
@@ -179,6 +196,7 @@ pub struct RecordingConfig {
     /// Persisted power mode preference ("auto", "performance", "battery_saver").
     /// Restored from settings on startup so the user's choice survives app restarts.
     pub power_mode: Option<String>,
+    pub recording_detail: Arc<crate::recording_detail::RecordingDetailController>,
 
     /// Keep the computer awake while screenpipe is running.
     pub keep_computer_awake: bool,
@@ -295,11 +313,14 @@ impl RecordingConfig {
                 || settings.audio_capture_mode.eq_ignore_ascii_case("disabled"),
             disable_vision: settings.disable_vision,
             disable_screenshots: settings.disable_screenshots,
+            focused_window_screenshots: settings.focused_window_screenshots,
             enable_semantic_context: settings.enable_semantic_context,
             semantic_context_mode: settings.semantic_context_mode,
-            disable_timeline: settings.disable_timeline,
+            disable_timeline: settings.timeline_cache_disabled(),
             use_pii_removal: settings.use_pii_removal,
+            pii_removal_scope: settings.use_pii_removal.into(),
             async_pii_redaction: settings.async_pii_redaction,
+            require_pii_completion: settings.require_pii_completion,
             redact_agent_session_secrets: settings.redact_agent_session_secrets,
             async_image_pii_redaction: settings.async_image_pii_redaction,
             pii_backend: settings.pii_backend.clone(),
@@ -385,6 +406,12 @@ impl RecordingConfig {
             openai_compatible_raw_audio: settings.openai_compatible_raw_audio,
             user_name: settings.user_name.clone(),
             video_quality: settings.video_quality.clone(),
+            screenshot_frame_rate: settings.screenshot_frame_rate,
+            streaming_mode: false,
+            capture_max_width: match settings.capture_max_width {
+                0 => 0,
+                width => width.max(MIN_CAPTURE_MAX_WIDTH),
+            },
             use_chinese_mirror: settings.use_chinese_mirror,
             analytics_enabled: settings.analytics_enabled,
             analytics_id: settings.analytics_id.clone(),
@@ -398,6 +425,9 @@ impl RecordingConfig {
                 .collect(),
             batch_max_duration_secs: settings.batch_max_duration_secs.filter(|&v| v > 0),
             power_mode: settings.power_mode.clone(),
+            recording_detail: Arc::new(crate::recording_detail::RecordingDetailController::new(
+                settings.recording_detail,
+            )),
             keep_computer_awake: settings.keep_computer_awake,
             db_config: settings
                 .device_tier
@@ -488,6 +518,7 @@ impl RecordingConfig {
             capture_on_keystroke: true,
             capture_on_clipboard,
             capture_scroll: self.capture_scroll.unwrap_or(defaults.capture_scroll),
+            scroll_interval_ms: Some(self.recording_detail.scroll_interval()),
             ..defaults
         }
     }
@@ -516,7 +547,7 @@ impl RecordingConfig {
             .screenpipe_aec_enabled(self.screenpipe_aec_enabled)
             .deepgram_config(self.deepgram_config.clone())
             .output_path(output_path)
-            .use_pii_removal(self.use_pii_removal)
+            .pii_removal_scope(self.pii_removal_scope)
             .filter_music(self.filter_music)
             .transcription_mode(self.transcription_mode.clone())
             .audio_capture_mode(self.audio_capture_mode.clone())
@@ -533,13 +564,14 @@ impl RecordingConfig {
         vision_metrics: Arc<PipelineMetrics>,
     ) -> VisionManagerConfig {
         VisionManagerConfig {
+            recording_detail: self.recording_detail.clone(),
             output_path,
             ignored_windows: self.ignored_windows.clone(),
             included_windows: self.included_windows.clone(),
             ignored_urls: self.ignored_urls.clone(),
             included_urls: self.included_urls.clone(),
             vision_metrics,
-            use_pii_removal: self.use_pii_removal,
+            pii_removal_scope: self.pii_removal_scope,
             monitor_ids: self.monitor_ids.clone(),
             use_all_monitors: self.use_all_monitors,
             ignore_incognito_windows: self.ignore_incognito_windows,
@@ -547,7 +579,11 @@ impl RecordingConfig {
             pause_on_drm_content: self.pause_on_drm_content,
             languages: self.languages.clone(),
             video_quality: self.video_quality.clone(),
+            capture_max_width: self.capture_max_width,
+            screenshot_frame_rate: self.screenshot_frame_rate,
+            streaming_mode: self.streaming_mode,
             disable_screenshots: self.disable_screenshots,
+            focused_window_screenshots: self.focused_window_screenshots,
             enable_semantic_context: self.enable_semantic_context,
             semantic_context_mode: self.semantic_context_mode,
             idle_capture_interval_ms: self.idle_capture_interval_ms,
@@ -593,6 +629,43 @@ mod tests {
 
     fn build(s: &screenpipe_config::RecordingSettings) -> RecordingConfig {
         RecordingConfig::from_settings(s, std::path::PathBuf::from("/tmp/sp_test"), None)
+    }
+
+    #[test]
+    fn recording_detail_changes_only_scroll_cadence_and_preserves_other_settings() {
+        for mode in [
+            screenpipe_config::RecordingDetail::Auto,
+            screenpipe_config::RecordingDetail::LowImpact,
+            screenpipe_config::RecordingDetail::Balanced,
+            screenpipe_config::RecordingDetail::MoreDetail,
+        ] {
+            let settings = screenpipe_config::RecordingSettings {
+                recording_detail: mode,
+                video_quality: "high".into(),
+                power_mode: Some("battery_saver".into()),
+                idle_capture_interval_ms: Some(45_000),
+                disable_audio: true,
+                disable_keyboard_capture: true,
+                ignored_windows: vec!["Private".into()],
+                ..Default::default()
+            };
+            let c = build(&settings);
+            let ui = c.to_ui_recorder_config().to_ui_config();
+            let vision = c.to_vision_manager_config(
+                "/tmp/sp_test".into(),
+                Arc::new(PipelineMetrics::default()),
+            );
+            assert!(Arc::ptr_eq(
+                ui.scroll_interval_ms.as_ref().unwrap(),
+                &vision.recording_detail.scroll_interval()
+            ));
+            assert_eq!(vision.ignored_windows, vec!["Private"]);
+            assert_eq!(vision.video_quality, "high");
+            assert_eq!(vision.idle_capture_interval_ms, Some(45_000));
+            assert_eq!(c.power_mode.as_deref(), Some("battery_saver"));
+            assert!(!c.to_ui_recorder_config().record_keyboard_events);
+            assert!(c.disable_audio);
+        }
     }
 
     #[test]
@@ -802,6 +875,8 @@ mod tests {
             monitor_ids: vec!["MONITOR-1".to_string()],
             use_all_monitors: false,
             video_quality: "high".to_string(),
+            capture_max_width: 2560,
+            screenshot_frame_rate: 30,
             idle_capture_interval_ms: Some(2_000),
             visual_check_interval_ms: Some(350),
             visual_change_threshold: Some(0.18),
@@ -830,13 +905,69 @@ mod tests {
         assert!(vision.enhanced_incognito_detection);
         assert!(vision.pause_on_drm_content);
         assert_eq!(vision.video_quality, "high");
+        assert_eq!(vision.capture_max_width, 2560);
+        assert_eq!(vision.screenshot_frame_rate, 30);
+        assert_eq!(
+            config.hd_recording_interval_ms,
+            settings.hd_recording_interval_ms
+        );
         assert!(!vision.disable_screenshots);
+        assert!(!vision.focused_window_screenshots);
         assert_eq!(vision.idle_capture_interval_ms, Some(2_000));
         assert_eq!(vision.visual_check_interval_ms, Some(350));
         assert_eq!(vision.visual_change_threshold, Some(0.18));
         assert_eq!(vision.min_capture_interval_ms, Some(120));
         assert_eq!(vision.capture_on_keystroke, Some(true));
         assert_eq!(vision.capture_on_clipboard, Some(true));
+    }
+
+    #[test]
+    fn focused_window_screenshots_reach_vision_config() {
+        let settings = screenpipe_config::RecordingSettings {
+            focused_window_screenshots: true,
+            ..Default::default()
+        };
+        let config = build(&settings);
+        assert!(config.focused_window_screenshots);
+        let vision = config.to_vision_manager_config(
+            "capture-output".into(),
+            std::sync::Arc::new(PipelineMetrics::new()),
+        );
+        assert!(vision.focused_window_screenshots);
+    }
+
+    /// OCR reads the captured frame, so no storage preset may shrink the
+    /// capture by default (#7393).
+    #[test]
+    fn capture_defaults_to_native_for_every_video_quality() {
+        for quality in ["low", "balanced", "high", "max"] {
+            let settings = screenpipe_config::RecordingSettings {
+                video_quality: quality.to_string(),
+                ..Default::default()
+            };
+            let vision = build(&settings).to_vision_manager_config(
+                String::new(),
+                std::sync::Arc::new(PipelineMetrics::new()),
+            );
+            assert_eq!(vision.capture_max_width, 0, "videoQuality={quality}");
+        }
+    }
+
+    /// A tiny cap would store 1-pixel-wide frames and lose the recording.
+    #[test]
+    fn capture_max_width_below_floor_is_raised() {
+        for (configured, effective) in [(0, 0), (1, 1280), (1279, 1280), (1280, 1280), (2560, 2560)]
+        {
+            let settings = screenpipe_config::RecordingSettings {
+                capture_max_width: configured,
+                ..Default::default()
+            };
+            assert_eq!(
+                build(&settings).capture_max_width,
+                effective,
+                "captureMaxWidth={configured}"
+            );
+        }
     }
 
     fn langs(items: &[&str]) -> Vec<String> {

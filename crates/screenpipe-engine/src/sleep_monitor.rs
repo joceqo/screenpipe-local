@@ -13,7 +13,7 @@
 //! Exposes lock and suspend flags so capture/background loops can stop work
 //! before the OS enters a low-power state.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
 use std::time::Duration;
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -44,8 +44,32 @@ static SCREEN_IS_LOCKED: AtomicBool = AtomicBool::new(false);
 /// cannot tell background workers to stop.
 static SYSTEM_IS_SUSPENDED: AtomicBool = AtomicBool::new(false);
 
+// Last OS-announced interval, sampled by the native reporter after resume.
+// A clock-gap fallback does not establish when suspend began or ended.
+static OS_SLEEP_START: AtomicI64 = AtomicI64::new(0);
+static OS_SLEEP_END: AtomicI64 = AtomicI64::new(0);
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+static OS_SLEEP_OPEN: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn observe_os_sleep(suspended: bool) {
+    let now = chrono::Utc::now().timestamp_millis();
+    if suspended && !OS_SLEEP_OPEN.swap(true, Ordering::SeqCst) {
+        OS_SLEEP_END.store(0, Ordering::SeqCst);
+        OS_SLEEP_START.store(now, Ordering::SeqCst);
+    } else if !suspended && OS_SLEEP_OPEN.swap(false, Ordering::SeqCst) {
+        OS_SLEEP_END.store(now, Ordering::SeqCst);
+    }
+}
+/// Latest OS observation only; callers must not bridge earlier missing samples.
+pub fn observed_sleep() -> Option<(i64, i64)> {
+    let end = OS_SLEEP_END.load(Ordering::SeqCst);
+    let start = OS_SLEEP_START.load(Ordering::SeqCst);
+    (start > 0 && end == OS_SLEEP_END.load(Ordering::SeqCst)).then_some((start, end))
+}
+
 /// Fired by `CGDisplayRegisterReconfigurationCallback` when the display
-/// topology changes (connect, disconnect, resolution, mirror). Lets
+/// topology changes (connect, disconnect, resolution, mirror), and on wake or
+/// unlock when retained topology needs refreshing. Lets
 /// subsystems react instantly instead of polling SCK on a timer.
 /// Uses `notify_one` semantics so at most one pending permit is buffered
 /// if no waiter is currently parked — the next `.notified().await` returns
@@ -162,11 +186,17 @@ unsafe extern "system" fn windows_suspend_resume_callback(
     };
 
     match event_type {
-        PBT_APMSUSPEND | PBT_APMSTANDBY => set_system_suspended(true),
+        PBT_APMSUSPEND | PBT_APMSTANDBY => {
+            observe_os_sleep(true);
+            set_system_suspended(true);
+        }
         PBT_APMRESUMEAUTOMATIC
         | PBT_APMRESUMECRITICAL
         | PBT_APMRESUMESTANDBY
-        | PBT_APMRESUMESUSPEND => set_system_suspended(false),
+        | PBT_APMRESUMESUSPEND => {
+            observe_os_sleep(false);
+            set_system_suspended(false);
+        }
         _ => {}
     }
 
@@ -250,6 +280,9 @@ fn handle_screen_unlock_transition() {
     screenpipe_screen::monitor::invalidate_monitor_lookup_cache();
     crate::permission_monitor::notify_wake();
     SCREEN_UNLOCK_NOTIFY.notify_one();
+    // A quick lock/unlock can leave the watcher in its normal topology wait,
+    // rather than its locked-session wait. Refresh status in either case.
+    DISPLAY_RECONFIG_NOTIFY.notify_one();
 }
 
 /// Start the sleep/wake monitor on macOS
@@ -454,7 +487,7 @@ pub fn start_sleep_monitor() {
             // Display topology changed — invalidate cached SCStream handles
             // and audio streams (CoreAudio can go silent after display changes)
             #[cfg(target_os = "macos")]
-            screenpipe_screen::stream_invalidation::request();
+            screenpipe_screen::stream_invalidation::display_reconfigured();
             // Authoritative topology change: invalidate capture lookups so
             // they re-enumerate. Focus resolution keeps the last-known layout
             // until the monitor watcher completes its fresh scan below.
@@ -545,6 +578,7 @@ pub fn start_sleep_monitor() {
 /// Called when system is about to sleep
 #[cfg(target_os = "macos")]
 fn on_will_sleep() {
+    observe_os_sleep(true);
     SCREEN_IS_LOCKED.store(true, Ordering::SeqCst);
     screenpipe_config::set_screen_locked(true);
 
@@ -565,6 +599,7 @@ fn on_will_sleep() {
 /// Called when system wakes from sleep
 #[cfg(target_os = "macos")]
 fn on_did_wake(handle: &tokio::runtime::Handle) {
+    observe_os_sleep(false);
     // Mark that we recently woke
     mark_recently_woke("macos");
 
@@ -574,9 +609,6 @@ fn on_did_wake(handle: &tokio::runtime::Handle) {
     let locked = check_screen_locked_cgsession();
     let was_locked = SCREEN_IS_LOCKED.swap(locked, Ordering::SeqCst);
     screenpipe_config::set_screen_locked(locked);
-    if was_locked && !locked {
-        // CFNotification missed the unlock — we're fixing it here
-    }
 
     // Invalidate persistent SCStream handles so the capture loop
     // recreates them with fresh frames after wake.
@@ -585,6 +617,15 @@ fn on_did_wake(handle: &tokio::runtime::Handle) {
     // A Mac often wakes into a different display layout than it slept in.
     #[cfg(target_os = "macos")]
     screenpipe_screen::monitor::invalidate_monitor_lookup_cache();
+
+    if was_locked && !locked {
+        // CFNotification missed the unlock. Release a watcher already parked
+        // on the locked-session wait as well as the topology wait below.
+        SCREEN_UNLOCK_NOTIFY.notify_one();
+    }
+    // Status reads no longer enumerate on the tray's one-second timer. Wake
+    // the topology owner so an invalidated snapshot is refreshed promptly.
+    DISPLAY_RECONFIG_NOTIFY.notify_one();
 
     // Invalidate audio streams so the device monitor force-restarts all
     // audio devices. CoreAudio streams can go silent after sleep/wake
@@ -795,6 +836,25 @@ mod tests {
     static SYSTEM_SUSPENDED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn os_sleep_observations_do_not_invent_or_extend_suspend_intervals() {
+        OS_SLEEP_START.store(0, Ordering::SeqCst);
+        OS_SLEEP_END.store(0, Ordering::SeqCst);
+        OS_SLEEP_OPEN.store(false, Ordering::SeqCst);
+        observe_os_sleep(false);
+        assert!(observed_sleep().is_none());
+        OS_SLEEP_START.store(100, Ordering::SeqCst);
+        OS_SLEEP_OPEN.store(true, Ordering::SeqCst);
+        observe_os_sleep(true);
+        assert_eq!(observed_sleep(), Some((100, 0)));
+        OS_SLEEP_END.store(200, Ordering::SeqCst);
+        OS_SLEEP_OPEN.store(false, Ordering::SeqCst);
+        observe_os_sleep(false);
+        assert_eq!(observed_sleep(), Some((100, 200)));
+        OS_SLEEP_START.store(0, Ordering::SeqCst);
+        OS_SLEEP_END.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
     fn system_suspended_flag_round_trips() {
         let _guard = SYSTEM_SUSPENDED_TEST_LOCK.lock().unwrap();
         set_system_suspended(false);
@@ -965,9 +1025,20 @@ mod tests {
         let _ = screenpipe_audio::stream_invalidation::take();
         let _ = screenpipe_screen::stream_invalidation::take();
         reset_recently_woke();
+        let _ = tokio::time::timeout(
+            std::time::Duration::ZERO,
+            display_reconfig_notify().notified(),
+        )
+        .await;
 
         let handle = tokio::runtime::Handle::current();
         on_did_wake(&handle);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            display_reconfig_notify().notified(),
+        )
+        .await
+        .expect("wake must refresh status without waiting for the topology backstop");
 
         assert!(
             recently_woke_from_sleep(),
@@ -997,9 +1068,23 @@ mod tests {
     /// `permission_lost`. This is the #1 cause of recurring screen-recording
     /// permission-loss telemetry (users lock/unlock several times a day).
     #[cfg(target_os = "macos")]
-    #[test]
-    fn test_screen_unlock_arms_permission_wake_grace() {
+    #[tokio::test]
+    async fn test_screen_unlock_arms_permission_wake_grace() {
+        let _guard = RECENTLY_WOKE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = tokio::time::timeout(
+            std::time::Duration::ZERO,
+            display_reconfig_notify().notified(),
+        )
+        .await;
         handle_screen_unlock_transition();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            display_reconfig_notify().notified(),
+        )
+        .await
+        .expect("unlock must also wake a watcher still in its normal topology wait");
         assert!(
             crate::permission_monitor::wake_grace_active(),
             "screen unlock must arm the permission-monitor wake grace"

@@ -64,27 +64,23 @@ static SCK_E2E_LOOKUP_HANG_ARMED: std::sync::atomic::AtomicBool =
 static SCK_E2E_CAPTURE_HANG_INJECTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Optional cap on captured width for the macOS SCK stream. The GPU
-/// downscales to fit before `replayd` delivers the framebuffer, so
+/// Optional cap on captured width for the macOS SCK screenshot stream. The
+/// GPU downscales to fit before `replayd` delivers the framebuffer, so
 /// WindowServer composites a smaller surface. `0` = no cap (capture at
-/// native, the previous default).
+/// native, the default).
 ///
-/// Set by the vision manager from the user's `video_quality` setting via
-/// `video_quality_to_max_snapshot_width` so the captured resolution
-/// matches the resolution the snapshot writer would downscale to anyway.
-/// Coupling these means screenpipe captures exactly the pixels it stores —
-/// no wasted GPU readback at native res just to throw it away in user
-/// space before JPEG encoding.
+/// This is the resolution OCR reads. Storage is shrunk separately by
+/// `SnapshotWriter`, so do not set this from storage settings such as
+/// `video_quality`: doing so garbled small text on wide displays (#7393).
 static SCK_CAPTURE_MAX_WIDTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Set the SCK capture-width cap. `0` = no cap. Reads the user's
-/// `video_quality` setting via the snapshot-width mapping; called by the
-/// vision manager when capture starts and when settings change.
+/// Set the SCK capture-width cap. `0` = no cap. Called by the vision manager
+/// from the user's `captureMaxWidth` setting when capture starts.
 pub fn set_sck_capture_max_width(max_width: u32) {
     SCK_CAPTURE_MAX_WIDTH.store(max_width, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn sck_capture_max_width() -> u32 {
+pub(crate) fn sck_capture_max_width() -> u32 {
     SCK_CAPTURE_MAX_WIDTH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -256,13 +252,53 @@ fn core_graphics_fallback_allowed(excluded_window_ids: &[u32]) -> bool {
     excluded_window_ids.is_empty()
 }
 
+// CoreGraphics returns native pixels. Apply the same explicit width budget
+// as SCK without resizing (or allocating another raster) when already within it.
+fn cap_fallback_image(image: DynamicImage, max_width: u32) -> DynamicImage {
+    if max_width == 0 || image.width() <= max_width {
+        image
+    } else {
+        image.resize(max_width, u32::MAX, image::imageops::FilterType::Triangle)
+    }
+}
+
+/// Immutable geometry of a capture task, compared only during topology scans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureConfiguration {
+    logical: (i32, i32, u32, u32),
+    backing: (u32, u32),
+    primary: bool,
+    sck: bool,
+}
+impl CaptureConfiguration {
+    /// Refresh on recovered SCK or geometry/scale changes; a transient discovery
+    /// fallback must not downgrade an otherwise working SCK task.
+    pub fn should_replace(self, active: Self) -> bool {
+        self.sck && self != active
+    }
+}
+
 impl SafeMonitor {
+    pub fn capture_configuration(&self) -> CaptureConfiguration {
+        CaptureConfiguration {
+            logical: (self.x(), self.y(), self.width(), self.height()),
+            backing: self
+                .cached_sck
+                .as_ref()
+                .map(|m| (m.raw_width(), m.raw_height()))
+                .unwrap_or((self.width(), self.height())),
+            primary: self.is_primary(),
+            sck: self.use_sck,
+        }
+    }
+
     // macOS: Create from sck-rs monitor
     pub fn from_sck(monitor: SckMonitor) -> Self {
         let monitor_id = monitor.id();
         let monitor_data = Arc::new(MonitorData {
-            width: monitor.width().unwrap_or(0),
-            height: monitor.height().unwrap_or(0),
+            // Focus bounds share the cursor's logical coordinate space.
+            width: monitor.logical_width(),
+            height: monitor.logical_height(),
             x: monitor.x(),
             y: monitor.y(),
             name: monitor.name().to_string(),
@@ -305,7 +341,11 @@ impl SafeMonitor {
         }
     }
 
-    async fn capture_sck_bounded(&self, excluded_window_ids: Vec<u32>) -> Result<DynamicImage> {
+    async fn capture_sck_bounded(
+        &self,
+        excluded_window_ids: Vec<u32>,
+        fresh: bool,
+    ) -> Result<DynamicImage> {
         let monitor_id = self.monitor_id;
         let cached_sck = self.cached_sck.clone();
         run_bounded_macos_capture(
@@ -329,12 +369,16 @@ impl SafeMonitor {
                     }
 
                     let cap = sck_capture_max_width();
-                    let result = match (cap, excluded_window_ids.is_empty()) {
-                        (0, true) => monitor.capture_image(),
-                        (_, true) => monitor.capture_image_scaled(cap),
-                        (0, false) => monitor.capture_image_excluding(&excluded_window_ids),
-                        (_, false) => {
-                            monitor.capture_image_scaled_excluding(cap, &excluded_window_ids)
+                    let result = if fresh {
+                        monitor.capture_image_fresh_scaled_excluding(cap, &excluded_window_ids)
+                    } else {
+                        match (cap, excluded_window_ids.is_empty()) {
+                            (0, true) => monitor.capture_image(),
+                            (_, true) => monitor.capture_image_scaled(cap),
+                            (0, false) => monitor.capture_image_excluding(&excluded_window_ids),
+                            (_, false) => {
+                                monitor.capture_image_scaled_excluding(cap, &excluded_window_ids)
+                            }
                         }
                     };
                     result
@@ -365,7 +409,12 @@ impl SafeMonitor {
                     }
                     monitor
                         .capture_image()
-                        .map(DynamicImage::ImageRgba8)
+                        .map(|image| {
+                            cap_fallback_image(
+                                DynamicImage::ImageRgba8(image),
+                                sck_capture_max_width(),
+                            )
+                        })
                         .map_err(|e| e.to_string())
                 })
                 .map_err(anyhow::Error::msg)
@@ -379,6 +428,10 @@ impl SafeMonitor {
     /// used only for an unfiltered frame because it cannot enforce SCK window
     /// exclusions.
     pub async fn capture_image(&self) -> Result<DynamicImage> {
+        self.capture_image_inner(false).await
+    }
+
+    async fn capture_image_inner(&self, fresh: bool) -> Result<DynamicImage> {
         if !self.use_sck || self.prefer_xcap_fallback.load(Ordering::Acquire) {
             match self.capture_xcap_bounded().await {
                 Ok(image) => return Ok(image),
@@ -394,7 +447,7 @@ impl SafeMonitor {
             }
         }
 
-        match self.capture_sck_bounded(Vec::new()).await {
+        match self.capture_sck_bounded(Vec::new(), fresh).await {
             Ok(image) => Ok(image),
             Err(sck_error) => {
                 self.release_capture_stream();
@@ -420,11 +473,32 @@ impl SafeMonitor {
         &self,
         excluded_window_ids: &[u32],
     ) -> Result<DynamicImage> {
+        self.capture_image_excluding_inner(excluded_window_ids, false)
+            .await
+    }
+
+    /// Capture after a focus/input transition, retaining the same privacy and
+    /// bounded recovery policy as ordinary screenshots.
+    pub async fn capture_image_fresh_excluding(
+        &self,
+        excluded_window_ids: &[u32],
+    ) -> Result<DynamicImage> {
+        self.capture_image_excluding_inner(excluded_window_ids, true)
+            .await
+    }
+
+    async fn capture_image_excluding_inner(
+        &self,
+        excluded_window_ids: &[u32],
+        fresh: bool,
+    ) -> Result<DynamicImage> {
         if excluded_window_ids.is_empty() {
-            return self.capture_image().await;
+            return self.capture_image_inner(fresh).await;
         }
         debug_assert!(!core_graphics_fallback_allowed(excluded_window_ids));
-        let result = self.capture_sck_bounded(excluded_window_ids.to_vec()).await;
+        let result = self
+            .capture_sck_bounded(excluded_window_ids.to_vec(), fresh)
+            .await;
         if result.is_err() {
             self.release_capture_stream();
         }
@@ -627,19 +701,72 @@ struct CachedMonitorList {
     valid_for_lookup: bool,
 }
 
-static MONITOR_LOOKUP_CACHE: Lazy<RwLock<Option<CachedMonitorList>>> =
-    Lazy::new(|| RwLock::new(None));
+struct MonitorLookupCache {
+    last_known: Option<CachedMonitorList>,
+    // Status readers must not mistake retained focus geometry for a successful
+    // discovery after a failure or display reconfiguration.
+    discovery: std::result::Result<(), MonitorListError>,
+}
+
+impl Default for MonitorLookupCache {
+    fn default() -> Self {
+        Self {
+            last_known: None,
+            discovery: Err(MonitorListError::Other(
+                "monitor discovery pending".to_string(),
+            )),
+        }
+    }
+}
+
+impl MonitorLookupCache {
+    fn store_lookup(&mut self, monitors: &[SafeMonitor]) {
+        self.last_known = Some(CachedMonitorList {
+            monitors: monitors.to_vec(),
+            captured_at: Instant::now(),
+            valid_for_lookup: true,
+        });
+    }
+
+    fn record_discovery(
+        &mut self,
+        result: &std::result::Result<Vec<SafeMonitor>, MonitorListError>,
+    ) {
+        self.discovery = match result {
+            Ok(monitors) => {
+                self.store_lookup(monitors);
+                Ok(())
+            }
+            Err(error) => Err(error.clone()),
+        };
+    }
+
+    fn status(&self) -> std::result::Result<Vec<SafeMonitor>, MonitorListError> {
+        self.discovery.clone()?;
+        Ok(self
+            .last_known
+            .as_ref()
+            .map(|cached| cached.monitors.clone())
+            .unwrap_or_default())
+    }
+
+    fn invalidate(&mut self) {
+        if let Some(cached) = self.last_known.as_mut() {
+            cached.valid_for_lookup = false;
+        }
+        self.discovery = Self::default().discovery;
+    }
+}
+
+static MONITOR_LOOKUP_CACHE: Lazy<RwLock<MonitorLookupCache>> =
+    Lazy::new(|| RwLock::new(MonitorLookupCache::default()));
 
 /// Record a fresh enumeration as the answer for subsequent lookups.
 fn store_monitor_lookup_cache(monitors: &[SafeMonitor]) {
     let mut guard = MONITOR_LOOKUP_CACHE
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    *guard = Some(CachedMonitorList {
-        monitors: monitors.to_vec(),
-        captured_at: Instant::now(),
-        valid_for_lookup: true,
-    });
+    guard.store_lookup(monitors);
 }
 
 /// Run `f` against a valid cached enumeration when it is younger than `ttl`.
@@ -655,7 +782,7 @@ fn with_fresh_monitor_cache<T>(
     let guard = MONITOR_LOOKUP_CACHE
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    let cached = guard.as_ref()?;
+    let cached = guard.last_known.as_ref()?;
     if !cached.valid_for_lookup || now.duration_since(cached.captured_at) >= ttl {
         return None;
     }
@@ -681,6 +808,7 @@ fn last_known_monitor_list() -> Vec<SafeMonitor> {
     MONITOR_LOOKUP_CACHE
         .read()
         .unwrap_or_else(|e| e.into_inner())
+        .last_known
         .as_ref()
         .map(|cached| cached.monitors.clone())
         .unwrap_or_default()
@@ -696,16 +824,14 @@ pub fn invalidate_monitor_lookup_cache() {
     let mut guard = MONITOR_LOOKUP_CACHE
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(cached) = guard.as_mut() {
-        cached.valid_for_lookup = false;
-    }
+    guard.invalidate();
 }
 
 #[cfg(test)]
 fn clear_monitor_lookup_cache() {
     *MONITOR_LOOKUP_CACHE
         .write()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+        .unwrap_or_else(|e| e.into_inner()) = MonitorLookupCache::default();
 }
 
 fn monitor_lookup_timeout() -> Duration {
@@ -848,10 +974,13 @@ pub async fn list_monitors_detailed() -> std::result::Result<Vec<SafeMonitor>, M
 
     if let Ok(monitors) = &result {
         update_monitor_cache(monitors);
-        // Fresh truth from the full enumeration also answers pending lookups,
-        // so the watcher's own polling keeps the lookup cache warm.
-        store_monitor_lookup_cache(monitors);
     }
+    // Publish failures as well as successful topology. UI status polls must
+    // neither initiate discovery nor conceal its latest failure with old data.
+    MONITOR_LOOKUP_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_discovery(&result);
     result
 }
 
@@ -870,6 +999,17 @@ pub async fn list_monitors() -> Vec<SafeMonitor> {
 /// Before its first successful enumeration this returns an empty list.
 pub async fn list_monitors_cached() -> Vec<SafeMonitor> {
     last_known_monitor_list()
+}
+
+/// Read the latest discovery outcome for status UI without calling the OS.
+/// Unlike focus geometry, status is unavailable before discovery, after
+/// invalidation, or after a failed enumeration. The monitor watcher owns
+/// refresh/recovery; polling this function must never become a retry loop.
+pub fn cached_monitor_status() -> std::result::Result<Vec<SafeMonitor>, MonitorListError> {
+    MONITOR_LOOKUP_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .status()
 }
 
 pub async fn get_default_monitor() -> Option<SafeMonitor> {
@@ -979,8 +1119,8 @@ fn hd_scaled_dims(src_w: u32, src_h: u32, max_width: u32) -> (u32, u32) {
 
 impl SafeMonitor {
     /// Start a dedicated high-fps HD capture stream for this monitor at `fps`,
-    /// honoring the screenshot resolution cap while independently bounding the
-    /// live meeting stream to 1920px wide.
+    /// honoring the stored snapshot width (`snapshot_max_width`, 0 = native)
+    /// while independently bounding the live meeting stream to 1920px wide.
     ///
     /// Returns a live [`HdCapture`]: drain `frames` for RGBA frames, drop
     /// `stream` to stop. This opens a SECOND ScreenCaptureKit stream alongside
@@ -988,11 +1128,21 @@ impl SafeMonitor {
     /// path. `excluded_window_ids` are excluded at the OS level — ignored /
     /// private windows never reach the recorder. Blocks briefly while the
     /// stream starts; call from a blocking context.
-    pub fn start_hd_capture(&self, fps: u32, excluded_window_ids: &[u32]) -> Result<HdCapture> {
+    pub fn start_hd_capture(
+        &self,
+        fps: u32,
+        excluded_window_ids: &[u32],
+        snapshot_max_width: u32,
+    ) -> Result<HdCapture> {
+        // Focus geometry is in points; encode sizing starts from backing pixels.
+        let (native_width, native_height) = self.cached_sck.as_ref().map_or(
+            (self.monitor_data.width, self.monitor_data.height),
+            |monitor| (monitor.raw_width(), monitor.raw_height()),
+        );
         let (width, height) = hd_scaled_dims(
-            self.monitor_data.width,
-            self.monitor_data.height,
-            hd_capture_max_width(sck_capture_max_width()),
+            native_width,
+            native_height,
+            hd_capture_max_width(snapshot_max_width),
         );
         let (stream, frames) =
             sck_rs::start_hd_capture(self.monitor_id, width, height, fps, excluded_window_ids)
@@ -1045,6 +1195,119 @@ mod tests {
             .build()
             .expect("test runtime")
             .block_on(list_monitors_cached())
+    }
+
+    #[test]
+    fn fallback_respects_width_budget_without_upscaling() {
+        for (cap, expected) in [
+            (0, (256, 144)),
+            (128, (128, 72)),
+            (192, (192, 108)),
+            (512, (256, 144)),
+        ] {
+            let image = cap_fallback_image(DynamicImage::new_rgba8(256, 144), cap);
+            assert_eq!((image.width(), image.height()), expected);
+        }
+    }
+
+    #[test]
+    fn capture_task_refreshes_for_scale_layout_and_backend_recovery() {
+        let standard = CaptureConfiguration {
+            logical: (0, 0, 1280, 720),
+            backing: (1280, 720),
+            primary: false,
+            sck: true,
+        };
+        let retina = CaptureConfiguration {
+            backing: (2560, 1440),
+            ..standard
+        };
+        let fallback = CaptureConfiguration {
+            sck: false,
+            ..standard
+        };
+        assert!(retina.should_replace(standard));
+        assert!(standard.should_replace(retina));
+        assert!(standard.should_replace(fallback));
+        assert!(!fallback.should_replace(standard));
+        assert!(!standard.should_replace(standard));
+        assert!(CaptureConfiguration {
+            logical: (-1280, 0, 1280, 720),
+            ..standard
+        }
+        .should_replace(standard));
+    }
+
+    #[test]
+    fn status_polling_never_discovers_monitors_on_a_cold_or_invalidated_cache() {
+        let _guard = lock_lookup_cache_tests();
+        clear_monitor_lookup_cache();
+        for _ in 0..100 {
+            assert!(matches!(
+                cached_monitor_status(),
+                Err(MonitorListError::Other(_))
+            ));
+        }
+
+        MONITOR_LOOKUP_CACHE
+            .write()
+            .unwrap()
+            .record_discovery(&Ok(vec![cache_test_monitor(1)]));
+        assert_eq!(cached_monitor_status().unwrap()[0].id(), 1);
+        invalidate_monitor_lookup_cache();
+        for _ in 0..100 {
+            assert!(matches!(
+                cached_monitor_status(),
+                Err(MonitorListError::Other(_))
+            ));
+        }
+        assert_eq!(read_focus_monitor_cache()[0].id(), 1);
+        assert!(cached_monitor_by_id(1, Instant::now()).is_none());
+        clear_monitor_lookup_cache();
+    }
+
+    #[test]
+    fn status_reports_discovery_failure_until_full_discovery_recovers() {
+        let mut cache = MonitorLookupCache::default();
+        for error in [
+            MonitorListError::PermissionDenied,
+            MonitorListError::NoMonitorsFound,
+            MonitorListError::Other("ScreenCaptureKit monitor enumeration timed out".into()),
+        ] {
+            cache.record_discovery(&Ok(vec![cache_test_monitor(1)]));
+            cache.record_discovery(&Err(error.clone()));
+            assert_eq!(cache.status().err().unwrap().to_string(), error.to_string());
+            // Focus geometry survives, but a capture lookup (including a CG
+            // fallback) cannot erase the watcher's failed discovery verdict.
+            cache.store_lookup(&[cache_test_monitor(1)]);
+            assert_eq!(cache.status().err().unwrap().to_string(), error.to_string());
+            assert_eq!(cache.last_known.as_ref().unwrap().monitors[0].id(), 1);
+            cache.record_discovery(&Ok(vec![cache_test_monitor(2)]));
+            assert_eq!(cache.status().unwrap()[0].id(), 2);
+        }
+    }
+
+    #[test]
+    fn status_tracks_display_replacement_and_empty_discovery_without_capture_tasks() {
+        let mut cache = MonitorLookupCache::default();
+        // Discovery includes paused displays: it does not depend on which
+        // displays have active capture tasks. The route adds live pause state.
+        cache.record_discovery(&Ok(vec![cache_test_monitor(1), cache_test_monitor(2)]));
+        assert_eq!(cache.status().unwrap().len(), 2);
+        cache.record_discovery(&Ok(vec![cache_test_monitor(2)]));
+        assert_eq!(
+            cache
+                .status()
+                .unwrap()
+                .iter()
+                .map(SafeMonitor::id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        cache.record_discovery(&Ok(vec![]));
+        assert!(cache.status().unwrap().is_empty());
+        cache.record_discovery(&Ok(vec![cache_test_monitor(1), cache_test_monitor(2)]));
+        assert_eq!(cache.status().unwrap().len(), 2);
     }
 
     /// The production failure this cache exists for: a caller asking for the

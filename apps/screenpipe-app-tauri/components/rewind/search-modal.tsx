@@ -4,15 +4,19 @@
 "use client";
 
 import { useEffect, useState, useRef, useCallback, useMemo, useLayoutEffect } from "react";
-import { Search, X, Loader2, Clock, MessageSquare, User, ArrowLeft, Mic, Volume2, Hash, Tag, Monitor, Keyboard, ClipboardCopy, AppWindow } from "lucide-react";
+import { Search, X, Loader2, Clock, MessageSquare, User, ArrowLeft, Mic, Volume2, Hash, Tag, Monitor, Keyboard, ClipboardCopy, AppWindow, Sparkles } from "lucide-react";
 import {
   useKeywordSearchStore,
   SearchMatch,
   UiEventResult,
   queryHighlightTokens,
   type SearchAnalyticsSurface,
+  type SearchMatchGroup,
 } from "@/lib/hooks/use-keyword-search-store";
-import { buildResultTimeRanges } from "@/lib/search/result-facets";
+import { buildResultTimeRanges, type ResultTimeRange } from "@/lib/search/result-facets";
+import { momentSearchTerms, searchWithScreenpipeAuto, type MomentSearchScope, type MomentSearchState, type SearchMoment } from "@/lib/search/ai-search";
+import { SearchAudioResult } from "./search-audio-result";
+
 import {
   APP_ENTITY_SQL,
   filterAppEntities,
@@ -46,6 +50,9 @@ import { searchInputBehaviorProps } from "@/lib/search-input-behavior";
 import { usePlatform } from "@/lib/hooks/use-platform";
 import posthog from "posthog-js";
 import { qualifiedValue } from "@/lib/analytics/qualified-value";
+import { useGT } from "gt-react";
+import { useUiLocale } from "@/lib/i18n/provider";
+
 
 interface SpeakerResult {
   id: number;
@@ -404,7 +411,7 @@ const FrameThumbnail = ({
             className="h-4 w-4 animate-spin text-muted-foreground"
             aria-hidden="true"
           />
-          <span className="sr-only">loading frame</span>
+          <span className="sr-only">Loading frame</span>
         </div>
       )}
       {hasError ? (
@@ -413,7 +420,7 @@ const FrameThumbnail = ({
           role="img"
           aria-label={`${alt} unavailable`}
         >
-          <span className="text-xs text-muted-foreground">unavailable</span>
+          <span className="text-xs text-muted-foreground">Unavailable</span>
         </div>
       ) : (
         // eslint-disable-next-line @next/next/no-img-element
@@ -455,12 +462,11 @@ const FrameThumbnail = ({
 };
 
 // Format relative time
-function formatRelativeTime(timestamp: string): string {
+function formatRelativeTime(timestamp: string, locale: string): string {
   const date = new Date(timestamp);
-  const time = format(date, "h:mm a");
-  if (isToday(date)) return time;
-  if (isYesterday(date)) return `yesterday ${time}`;
-  return format(date, "MMM d") + " " + time;
+  return new Intl.DateTimeFormat(locale, isToday(date)
+    ? {hour: "numeric", minute: "2-digit"}
+    : {month: "short", day: "numeric", hour: "numeric", minute: "2-digit"}).format(date);
 }
 
 /**
@@ -509,6 +515,9 @@ function SeeAllRow({ label, onClick }: { label: string; onClick: () => void }) {
 
 /** Shortest query that searches anything — every scope honours this one value */
 const MIN_QUERY_CHARS = 3;
+// Empty columns collapse so both search modes fill the same 200 px grid.
+const FRAME_GRID_STYLE = { gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))" } as const;
+
 
 /**
  * Page size for a keyword-free app browse. Deliberately larger than the keyword
@@ -539,6 +548,7 @@ function UiEventItem({ evt, onNavigate, selected = false, navIndex, onHover }: {
   navIndex?: number;
   onHover?: () => void;
 }) {
+  const uiLocale = useUiLocale();
   const EvtIcon = evt.event_type === "clipboard" ? ClipboardCopy
     : evt.event_type === "app_switch" ? AppWindow
     : Keyboard;
@@ -580,13 +590,15 @@ function UiEventItem({ evt, onNavigate, selected = false, navIndex, onHover }: {
         )}
       </div>
       <span className="text-[11px] text-muted-foreground font-mono shrink-0">
-        {formatRelativeTime(evt.timestamp)}
+        {formatRelativeTime(evt.timestamp, uiLocale)}
       </span>
     </div>
   );
 }
 
 export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded = false, standalone = false }: SearchModalProps) {
+  const uiLocale = useUiLocale();
+  const ui = useGT();
   const analyticsSurface: SearchAnalyticsSurface = standalone
     ? "standalone"
     : embedded
@@ -594,6 +606,22 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
       : "modal";
   const { isMac } = usePlatform();
   const [query, setQuery] = useState("");
+  const [momentSearch, setMomentSearch] = useState<MomentSearchState | null>(null);
+  const [selectedMomentId, setSelectedMomentId] = useState<string>();
+  const [expandedAudioId, setExpandedAudioId] = useState<string>();
+  const momentRequest = useRef<AbortController | null>(null);
+  const cancelMomentSearch = useCallback(() => {
+    momentRequest.current?.abort();
+    momentRequest.current = null;
+    setMomentSearch(null);
+    setSelectedMomentId(undefined);
+    setExpandedAudioId(undefined);
+  }, []);
+  useEffect(() => {
+    if (!isOpen) cancelMomentSearch();
+    return () => momentRequest.current?.abort();
+  }, [isOpen, cancelMomentSearch]);
+
   // Index into `navItems` — the single selection shared by every section
   const [navIndex, setNavIndex] = useState(0);
   // Exact Search thumbnails prove that a card can display its own frame rather
@@ -768,6 +796,42 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
   // day headings in the Screen scope group what is already loaded and do not
   // replace it.
   const [timeFilter, setTimeFilter] = useState<string | null>(null);
+  const canSearchMoments = standalone && !isTagSearch && !isEntitySearch && !selectedSpeaker
+    && !selectedApp && (contentFilter === "all" || contentFilter === "screen")
+    && momentSearchTerms(query).length > 0;
+  const { screenMoments, audioMoments, orderedMoments } = useMemo(() => {
+    const screenMoments = momentSearch?.moments.filter(moment => moment.kind === "screen") ?? [];
+    const audioMoments = momentSearch?.moments.filter(moment => moment.kind === "audio") ?? [];
+    return { screenMoments, audioMoments, orderedMoments: [...screenMoments, ...audioMoments] };
+  }, [momentSearch?.moments]);
+  const selectedMoment = orderedMoments.find(moment => moment.id === selectedMomentId) ?? orderedMoments[0];
+  const momentFrames = useMemo(() => screenMoments.map((moment): SearchMatch => ({
+    frame_id: moment.frameId, timestamp: moment.timestamp, app_name: moment.source,
+    window_name: moment.title, url: moment.url ?? "", text: moment.excerpt,
+    text_positions: [], confidence: 0,
+  })), [screenMoments]);
+  const startMomentSearch = useCallback(async (filters?: Partial<MomentSearchScope>) => {
+    if (!canSearchMoments || (momentRequest.current && !filters)) return;
+    momentRequest.current?.abort();
+    const controller = new AbortController();
+    momentRequest.current = controller;
+    setSelectedMomentId(undefined);
+    setExpandedAudioId(undefined);
+    setMomentSearch({ phase: "finding", moments: [] });
+    focusInput();
+    const scope = { screenOnly: contentFilter === "screen", app: appFilter, domain: domainFilter, date: timeFilter, ...filters };
+    try {
+      const result = await searchWithScreenpipeAuto(query, scope, controller.signal, moments => {
+        if (!controller.signal.aborted) setMomentSearch({ phase: "searching", moments });
+      });
+      if (!controller.signal.aborted) setMomentSearch(result);
+    } catch {
+      if (!controller.signal.aborted) setMomentSearch({ phase: "error", moments: [] });
+    } finally {
+      if (momentRequest.current === controller) momentRequest.current = null;
+    }
+  }, [appFilter, canSearchMoments, contentFilter, domainFilter, focusInput, query, timeFilter]);
+
   const [speakerTimeFilter, setSpeakerTimeFilter] = useState<string | null>(null);
 
   // Pagination
@@ -852,9 +916,9 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
       if (!buckets.has(key)) {
         const dateKey = format(d, "yyyy-MM-dd");
         let label: string;
-        if (isToday(d)) label = format(d, "h a");
-        else if (isYesterday(d)) label = "yesterday " + format(d, "h a");
-        else label = format(d, "MMM d");
+        if (isToday(d)) label = new Intl.DateTimeFormat(uiLocale, {"hour":"numeric"}).format(d);
+        else if (isYesterday(d)) label = ui("Yesterday") + " " + new Intl.DateTimeFormat(uiLocale, {"hour":"numeric"}).format(d);
+        else label = new Intl.DateTimeFormat(uiLocale, {"month":"short","day":"numeric"}).format(d);
         buckets.set(key, { label, dateKey, timestamp: t.timestamp, count: 1 });
       } else {
         buckets.get(key)!.count++;
@@ -864,7 +928,6 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
       .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
       .slice(0, 10);
   }, [speakerTranscriptions]);
-
 
 
   // Compute app distribution from speaker transcription frames
@@ -900,19 +963,22 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
   // Facet chips must describe the verified results that the grid can actually
   // show. Raw FTS facets include accessibility-only candidates that screenshot
   // verification intentionally removes.
+  const facetResults = useMemo(() => momentSearch
+    ? momentFrames.filter(frame => readyThumbnailFrameIds.has(frame.frame_id))
+    : searchResults, [momentSearch, momentFrames, readyThumbnailFrameIds, searchResults]);
   const appCounts = useMemo(() => {
     const source = timeFilter
-      ? searchResults.filter(r => matchesTimeFilter(r.timestamp))
-      : searchResults;
+      ? facetResults.filter(r => matchesTimeFilter(r.timestamp))
+      : facetResults;
     const counts = new Map<string, number>();
     for (const r of source) {
       counts.set(r.app_name, (counts.get(r.app_name) || 0) + 1);
     }
     return [...counts.entries()].sort((a, b) => b[1] - a[1]);
-  }, [searchResults, timeFilter, matchesTimeFilter]);
+  }, [facetResults, timeFilter, matchesTimeFilter]);
 
   const domainCounts = useMemo(() => {
-    let source = searchResults;
+    let source = facetResults;
     if (appFilter) source = source.filter(r => r.app_name === appFilter);
     if (timeFilter) source = source.filter(r => matchesTimeFilter(r.timestamp));
 
@@ -926,7 +992,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
     return [...counts.entries()]
       .sort((a, b) => b[1] - a[1])
       .slice(0, 8);
-  }, [appFilter, matchesTimeFilter, searchResults, timeFilter]);
+  }, [appFilter, matchesTimeFilter, facetResults, timeFilter]);
 
   // Same rule as the app and domain chips: count only results the grid can
   // show, narrowed by the other active filters but not by the time filter
@@ -937,8 +1003,8 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
   const resultSource = selectedApp ? appFrames : searchResults;
 
   const timeRanges = useMemo(
-    () => buildResultTimeRanges(resultSource, { appFilter, domainFilter }),
-    [appFilter, domainFilter, resultSource],
+    () => buildResultTimeRanges(momentSearch ? facetResults : resultSource, { appFilter, domainFilter }),
+    [appFilter, domainFilter, momentSearch, facetResults, resultSource],
   );
 
   const filteredResults = useMemo(() => {
@@ -1974,12 +2040,90 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
     );
   }, [navigateToResult, queryTokens, setHighlight, query, setCurrentResultIndex, trackSearchResultSelected]);
 
+  const backToKeywordSearch = useCallback(() => {
+    cancelMomentSearch();
+    gridNavModeRef.current = false;
+    focusInput();
+  }, [cancelMomentSearch, focusInput]);
+  const toggleAudioMoment = useCallback((id: string) => {
+    setSelectedMomentId(id);
+    setExpandedAudioId(current => current === id ? undefined : id);
+  }, []);
+  const openMoment = useCallback((moment: SearchMoment) => {
+    if (moment.kind === "audio") {
+      void navigateToResult(moment.timestamp);
+      return;
+    }
+    const ready = readyThumbnailFrameIdsRef.current;
+    if (!ready.has(moment.frameId)) return;
+    // Timeline's result strip is chronological, even when the grid is ranked.
+    const navigationResults = momentFrames
+      .filter(candidate => ready.has(candidate.frame_id))
+      .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+    void navigateToResult(moment.timestamp, moment.frameId, momentSearchTerms(query), JSON.stringify(navigationResults), query);
+  }, [navigateToResult, query, momentFrames]);
+
   // Keyboard navigation — uses refs for data arrays to avoid re-mounting when results change
   useEffect(() => {
     if (!isOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const inputFocused = document.activeElement === inputElRef.current;
+      const commandEnter = e.key === "Enter" && (e.metaKey || e.ctrlKey);
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      // The text caret owns horizontal movement until it reaches the edge
+      // or vertical navigation moves selection into the grid.
+      const caretOwnsHorizontal = (key: string) => {
+        const el = inputElRef.current;
+        if (!inputFocused || !el || gridNavModeRef.current) return false;
+        const start = el.selectionStart ?? 0;
+        const end = el.selectionEnd ?? start;
+        if (start !== end) return true;
+        return key === "ArrowLeft" ? start > 0 : end < el.value.length;
+      };
+      if (standalone && (e.isComposing || (e.key === "Enter" && target?.closest("[data-find-moments]")))) return;
+      if (momentSearch) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          backToKeywordSearch();
+        } else if (inputFocused) {
+          if (commandEnter) {
+            e.preventDefault();
+            void startMomentSearch();
+          } else if (e.key === "Enter" && selectedMoment) {
+            e.preventDefault();
+            if (selectedMoment.kind === "audio" && expandedAudioId !== selectedMoment.id) {
+              toggleAudioMoment(selectedMoment.id);
+            } else {
+              openMoment(selectedMoment);
+            }
+          } else {
+            const vertical = e.key === "ArrowDown" || e.key === "ArrowUp";
+            const horizontal = (e.key === "ArrowLeft" || e.key === "ArrowRight") && selectedMoment?.kind === "screen";
+            if (!selectedMoment || (!vertical && !horizontal) || (horizontal && caretOwnsHorizontal(e.key))) return;
+            e.preventDefault();
+            gridNavModeRef.current = true;
+            const index = orderedMoments.findIndex(moment => moment.id === selectedMoment.id);
+            const direction = e.key === "ArrowUp" || e.key === "ArrowLeft" ? -1 : 1;
+            const rowIndex = index + frameColumns() * direction;
+            const step = vertical && selectedMoment.kind === "screen" && orderedMoments[rowIndex]?.kind === "screen"
+              ? rowIndex : index + direction;
+            const next = orderedMoments[Math.max(0, Math.min(orderedMoments.length - 1, step))];
+            if (next.id !== selectedMoment.id) {
+              setSelectedMomentId(next.id);
+              setExpandedAudioId(undefined);
+              gridRef.current?.querySelector(`[data-moment-id="${next.id}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+            }
+          }
+        }
+        return;
+      }
+      if (commandEnter && canSearchMoments && inputFocused && !gridNavModeRef.current) {
+        e.preventDefault();
+        void startMomentSearch();
+        return;
+      }
+
 
       // Speaker drill-down mode
       if (selectedSpeaker) {
@@ -2025,24 +2169,6 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
       };
       const isFrameAt = (i: number) => items[i]?.kind === "frame";
 
-      // When the input has focus the caret comes first: ←/→ only reach the frame
-      // grid once the caret can't move any further in that direction (or there
-      // is no text to move through). Handing every ←/→ to the grid whenever the
-      // selection was a frame made the caret unusable in the Screen scope, where
-      // a frame is selected from the first result onward — you could only fix a
-      // typo with Backspace.
-      const caretOwnsHorizontal = (key: string) => {
-        const el = inputElRef.current;
-        if (!inputFocused || !el) return false;
-        // Already navigating the grid — the caret stops competing until the
-        // next keystroke edits the query.
-        if (gridNavModeRef.current) return false;
-        const start = el.selectionStart ?? 0;
-        const end = el.selectionEnd ?? start;
-        // A selection is always the caret's to collapse.
-        if (start !== end) return true;
-        return key === "ArrowLeft" ? start > 0 : end < el.value.length;
-      };
       const framesOwnHorizontal = isFrameAt(navIndexRef.current);
       if ((e.key === "ArrowLeft" || e.key === "ArrowRight")
         && (!framesOwnHorizontal || caretOwnsHorizontal(e.key))) {
@@ -2131,7 +2257,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
       window.removeEventListener("keydown", handleKeyDown);
       document.removeEventListener("keydown", captureEscape, true);
     };
-  }, [isOpen, selectedSpeaker, selectedApp, handleBackFromApp, onClose, navigateToResult, handleSelectResult, handleSendToAI, handleBackFromSpeaker, handleOpenChatResult, trackSearchResultSelected, embedded, frameColumns]);
+  }, [isOpen, selectedSpeaker, selectedApp, handleBackFromApp, onClose, navigateToResult, handleSelectResult, handleSendToAI, handleBackFromSpeaker, handleOpenChatResult, trackSearchResultSelected, embedded, frameColumns, standalone, momentSearch, selectedMoment, orderedMoments, expandedAudioId, toggleAudioMoment, startMomentSearch, backToKeywordSearch, openMoment, canSearchMoments]);
 
   // Scroll selected row into view (only on arrow-key navigation, not on new page load)
   const prevNavIndex = useRef(navIndex);
@@ -2380,20 +2506,29 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
       // At roughly 25% of the control height they stay softened, not pill-shaped.
       <div className="flex items-center gap-0.5 shrink-0 rounded-lg bg-muted/60 p-0.5">
         {([
-          { key: "all" as ContentFilter, label: "all", icon: null },
-          { key: "screen" as ContentFilter, label: "screen", icon: Monitor },
-          { key: "input" as ContentFilter, label: "keys", icon: Keyboard },
-          { key: "chats" as ContentFilter, label: "chats", icon: MessageSquare },
+          { key: "all" as ContentFilter, label: ui("All"), icon: null },
+          { key: "screen" as ContentFilter, label: ui("Screen"), icon: Monitor },
+          { key: "input" as ContentFilter, label: ui("Keys"), icon: Keyboard },
+          { key: "chats" as ContentFilter, label: ui("Chats"), icon: MessageSquare },
         ] as const).map(({ key, label, icon: Icon }) => {
           const isActive = contentFilter === key;
           return (
             <button
               key={key}
-              title={key === "input" ? "keyboard & clipboard" : label}
+              title={key === "input" ? ui("Keyboard & clipboard") : label}
               aria-pressed={isActive}
-              onClick={() => { setContentFilter(key); setNavIndex(0); }}
+              onClick={() => {
+                if (key === contentFilter) return;
+                if (momentSearch) {
+                  if (key === "all" || key === "screen") void startMomentSearch({ screenOnly: key === "screen" });
+                  else backToKeywordSearch();
+                }
+                setContentFilter(key);
+                setNavIndex(0);
+              }}
               className={cn(
-                "inline-flex h-7 min-w-[58px] items-center justify-center gap-1.5 rounded-md px-2.5 text-xs capitalize transition-colors",
+                "inline-flex h-7 items-center justify-center gap-1.5 rounded-md text-xs capitalize transition-colors",
+                canSearchMoments ? "min-w-[43px] px-2" : "min-w-[58px] px-2.5",
                 isActive
                   ? "bg-background text-foreground shadow-sm"
                   : "text-muted-foreground hover:text-foreground",
@@ -2416,7 +2551,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
         <>
           <span>↑↓ navigate</span>
           <span>⏎ go to timeline</span>
-          <span>esc back</span>
+          <span>Esc back</span>
         </>
       );
     }
@@ -2424,22 +2559,259 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
       return (
         <>
           <span>↑↓ navigate</span>
-          <span>esc back</span>
+          <span>Esc back</span>
         </>
       );
     }
-    if (!activeNavItem) return <span>type to search</span>;
+    if (!activeNavItem) return <span>Type to search</span>;
     return (
       <>
-        <span>{activeNavItem.kind === "frame" ? "←→↑↓ navigate" : "↑↓ navigate"}</span>
+        <span>{activeNavItem.kind === "frame" ? ui("←→↑↓ navigate") : ui("↑↓ navigate")}</span>
         {/* Every non-chat row resolves to a moment — a frame, or the instant a
             line was typed or copied — and Enter opens the main timeline there. */}
-        <span>{activeNavItem.kind === "chat" ? "⏎ open chat" : "⏎ go to timeline"}</span>
+        <span>{activeNavItem.kind === "chat" ? ui("⏎ open chat") : ui("⏎ go to timeline")}</span>
         {activeNavItem.kind === "frame" && (
           <span className="flex items-center gap-1" suppressHydrationWarning>
             <MessageSquare className="w-2.5 h-2.5" />
-            {isMac ? "⌘⏎" : "Ctrl+⏎"} ask AI
+            {isMac ? "⌘⏎" : ui("Ctrl+⏎")} ask AI
           </span>
+        )}
+      </>
+    );
+  };
+
+  const renderFrameCard = ({
+    result, index, navIndex, momentId, isActive, active, group, highlightTerms, onSelect, onHover, onUnavailable,
+  }: {
+    result: Pick<SearchMatch, "frame_id" | "timestamp" | "app_name" | "window_name" | "url" | "text_positions">;
+    index: number;
+    navIndex?: number;
+    momentId?: string;
+    isActive: boolean;
+    active: boolean;
+    group?: SearchMatchGroup;
+    highlightTerms: string[];
+    onSelect: () => void;
+    onHover?: () => void;
+    onUnavailable?: (frameId: number) => void;
+  }) => {
+    const groupSize = group?.group_size ?? 1;
+    const thumbnailReady = readyThumbnailFrameIds.has(result.frame_id);
+    return (
+      <div
+        key={result.frame_id}
+        data-index={index}
+        data-frame-id={result.frame_id}
+        data-timestamp={result.timestamp}
+        data-nav-index={navIndex}
+        data-moment-id={momentId}
+        onClick={() => {
+          if (thumbnailReady) onSelect();
+        }}
+        onMouseEnter={() => { if (thumbnailReady) onHover?.(); }}
+        aria-disabled={!thumbnailReady}
+        data-thumbnail-ready={thumbnailReady ? "true" : "false"}
+        // No scale/shadow on selection: transforming the active
+        // card nudged its neighbours and made arrow-key movement
+        // feel like the grid was breathing. Colour only.
+        className={cn(
+          "rounded-md overflow-hidden border transition-colors",
+          thumbnailReady ? "cursor-pointer" : "cursor-wait",
+          isActive
+            ? "border-foreground bg-muted"
+            : "border-border hover:border-foreground/50"
+        )}
+      >
+        <div className="relative">
+          <NearViewport
+            active={active}
+            className="aspect-video bg-muted relative overflow-hidden"
+          >
+            <FrameThumbnail
+              key={result.frame_id}
+              frameId={result.frame_id}
+              alt={`${result.app_name} - ${result.window_name}`}
+              onUnavailable={onUnavailable}
+              onStatusChange={handleThumbnailStatusChange}
+              exact
+            />
+            {highlightTerms.length > 0 && (
+              <ThumbnailHighlightOverlay
+                frameId={result.frame_id}
+                highlightTerms={highlightTerms}
+                textPositions={result.text_positions}
+              />
+            )}
+          </NearViewport>
+          {groupSize > 1 && (
+            <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 text-[10px] font-medium bg-black/70 text-white rounded">
+              {groupSize} frames
+            </span>
+          )}
+        </div>
+        {/* Fixed one-line caption. The old block stacked time
+            over app and grew a third line when selected, so the
+            whole row of cards reflowed as you arrowed through.
+            Window title and URL moved to the tooltip. */}
+        <div
+          className="flex items-center gap-2 px-2 py-1.5 bg-card"
+          title={[result.window_name, result.url].filter(Boolean).join(" — ")}
+        >
+          <span className="text-[11px] font-mono text-muted-foreground shrink-0">
+            {groupSize > 1 && group
+              ? `${formatRelativeTime(group.start_time, uiLocale)} – ${formatRelativeTime(group.end_time, uiLocale)}`
+              : formatRelativeTime(result.timestamp, uiLocale)}
+          </span>
+          <p className="text-xs text-foreground truncate">
+            {result.app_name}
+          </p>
+        </div>
+      </div>
+    );
+  };
+
+  const selectAppFacet = (app: string) => {
+    const next = appFilter === app ? null : app;
+    setAppFilter(next);
+    if (next) setDomainFilter(null);
+    setNavIndex(0);
+    if (momentSearch) void startMomentSearch({ app: next, domain: next ? null : domainFilter });
+  };
+
+  const selectDomainFacet = (domain: string) => {
+    const next = domainFilter === domain ? null : domain;
+    setDomainFilter(next);
+    setNavIndex(0);
+    if (momentSearch) void startMomentSearch({ domain: next });
+  };
+
+  const renderScreenFacets = (hasUrls: boolean) => {
+    const withActiveFacet = (values: [string, number][], active: string | null): [string, number][] =>
+      momentSearch && active && !values.some(([value]) => value === active) ? [...values, [active, 0]] : values;
+    const dateRanges: ResultTimeRange[] = momentSearch && timeFilter && !timeRanges.some(range => range.dateKey === timeFilter)
+      ? [...timeRanges, { dateKey: timeFilter, count: 0, label: timeFilter, timestamp: timeFilter }]
+      : timeRanges;
+    return (
+      <div className="flex items-center gap-2 mt-1 mb-3 overflow-x-auto scrollbar-hide pb-1 empty:hidden">
+        {/* App filter chips */}
+        {(appCounts.length > 1 || (momentSearch && appFilter)) && (
+          <div className="flex gap-2 shrink-0">
+            {withActiveFacet(appCounts, appFilter).map(([app, count]) => (
+              <button
+                key={app}
+                onClick={() => selectAppFacet(app)}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border px-2.5 text-[11px] transition-colors",
+                  appFilter === app
+                    ? "border-foreground bg-muted text-foreground"
+                    : "border-border text-muted-foreground hover:border-foreground/40"
+                )}
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={`http://localhost:11435/app-icon?name=${encodeURIComponent(app)}`}
+                  className="w-4 h-4 rounded-sm object-contain"
+                  alt=""
+                  onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
+                />
+                {app} ({count})
+                {appFilter === app && <X className="w-3 h-3" />}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Domain filter chips — hide when a non-browser app is selected
+            (non-browser apps don't have URLs so domain chips are irrelevant) */}
+        {((domainCounts.length > 1 && (!appFilter || hasUrls)) || (momentSearch && domainFilter)) && (
+          <div className="flex gap-2 shrink-0">
+            {withActiveFacet(domainCounts, domainFilter).map(([domain, count]) => (
+              <button
+                key={domain}
+                onClick={() => selectDomainFacet(domain)}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border px-2.5 text-[11px] transition-colors",
+                  domainFilter === domain
+                    ? "border-foreground bg-muted text-foreground"
+                    : "border-border text-muted-foreground hover:border-foreground/40"
+                )}
+              >
+                {domain} ({count})
+                {domainFilter === domain && <X className="w-3 h-3" />}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Date filter chips. These share the one scrollable facet row
+            with apps and sites instead of owning a third row, but they
+            are not the same kind of control: selecting a day re-queries
+            the backend with start_time/end_time so pagination reaches
+            older frames for that day. The day headings in this scope only
+            group what is already loaded, so they don't replace this. */}
+        {(timeRanges.length > 1 || (momentSearch && timeFilter)) && (
+          <div className="flex gap-2 shrink-0">
+            {dateRanges.map((range) => (
+              <button
+                key={range.dateKey}
+                onClick={() => {
+                  const date = timeFilter === range.dateKey ? null : range.dateKey;
+                  applyTimeFilter(date);
+                  if (momentSearch) void startMomentSearch({ date });
+                }}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border px-2.5 text-[11px] transition-colors",
+                  timeFilter === range.dateKey
+                    ? "border-foreground bg-muted text-foreground"
+                    : "border-border text-muted-foreground hover:border-foreground/40"
+                )}
+              >
+                <Clock className="w-3 h-3" />
+                {range.label} ({range.count})
+                {timeFilter === range.dateKey && <X className="w-3 h-3" />}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderMomentResults = (state: MomentSearchState) => {
+    const busy = state.phase === "finding" || state.phase === "searching";
+    return (
+      <>
+        {state.partial && <p role="status" className="px-2 pt-2 text-xs text-muted-foreground">{ui("Some captures could not be searched")}</p>}
+        {!busy && !orderedMoments.length && (
+          <EmptyMessage
+            title={state.phase === "error" ? ui("Could not search captures") : ui("No strong matches")}
+            hint={state.phase === "error" ? ui("Your query is still available in keyword search.") : ui("Try a wider date range or a detail you remember.")}
+          />
+        )}
+        {contentFilter === "all" && screenMoments.length > 0 && <SectionLabel>{ui("Screen")}</SectionLabel>}
+        {renderScreenFacets(momentFrames.some(result => Boolean(result.url)))}
+        {screenMoments.length > 0 && (
+          <div>
+            <div data-frame-grid className="grid gap-2.5" style={FRAME_GRID_STYLE}>
+              {screenMoments.map((moment, index) => renderFrameCard({
+                result: momentFrames[index],
+                index, momentId: moment.id, isActive: selectedMoment?.id === moment.id,
+                active: true, highlightTerms: [],
+                onSelect: () => openMoment(moment),
+                onHover: () => setSelectedMomentId(moment.id),
+              }))}
+            </div>
+          </div>
+        )}
+        {audioMoments.length > 0 && (
+          <div>
+            <SectionLabel>{ui("Audio")}</SectionLabel>
+            {audioMoments.map(moment => (
+              <SearchAudioResult key={moment.id} moment={moment} time={formatRelativeTime(moment.timestamp, uiLocale)}
+                selected={selectedMoment?.id === moment.id} expanded={expandedAudioId === moment.id}
+                onSelect={() => toggleAudioMoment(moment.id)} onOpen={() => openMoment(moment)} />
+            ))}
+          </div>
         )}
       </>
     );
@@ -2470,7 +2842,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
 
           {!isLoadingTranscriptions && speakerTranscriptions.length === 0 && (
             <div className="py-12 text-center text-sm text-muted-foreground">
-              no transcriptions found for {selectedSpeaker.name}
+              No transcriptions found for {selectedSpeaker.name}
             </div>
           )}
 
@@ -2486,7 +2858,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                     : "border-border text-muted-foreground hover:border-foreground/40"
                 )}
               >
-                all ({speakerTranscriptions.length})
+                All ({speakerTranscriptions.length})
               </button>
               {speakerAppCounts.map(([app, count]) => (
                 <button
@@ -2525,7 +2897,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                 )}
               >
                 <Clock className="w-3 h-3" />
-                all dates
+                All dates
               </button>
               {speakerTimeRanges.map((range) => (
                 <button
@@ -2597,12 +2969,12 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                     )}
                     <div className="p-2 bg-card">
                       <p className="text-xs text-foreground line-clamp-2 leading-relaxed mb-1">
-                        {t.transcription || "(empty)"}
+                        {t.transcription || ui("(empty)")}
                       </p>
                       <div className="flex items-center gap-2 text-xs text-muted-foreground">
                         <span className="flex items-center gap-1 font-mono">
                           <Clock className="w-3 h-3" />
-                          {t.timestamp ? formatRelativeTime(t.timestamp) : "unknown"}
+                          {t.timestamp ? formatRelativeTime(t.timestamp, uiLocale) : ui("Unknown")}
                         </span>
                         <span className="flex items-center gap-0.5">
                           {t.is_input ? <Mic className="w-2.5 h-2.5" /> : <Volume2 className="w-2.5 h-2.5" />}
@@ -2621,7 +2993,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
               {isLoadingMoreTranscriptions ? (
                 <Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />
               ) : (
-                <span className="text-xs text-muted-foreground">scroll for more</span>
+                <span className="text-xs text-muted-foreground">Scroll for more</span>
               )}
             </div>
           )}
@@ -2648,7 +3020,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
 
           {selectedApp && !isLoadingAppFrames && appFrames.length === 0 && (
             <EmptyMessage
-              title={`No screen history for ${selectedApp.name}`}
+              title={ui("No screen history for {value1}", { value1: selectedApp.name })}
               hint="Frames may have been removed by a retention policy"
             />
           )}
@@ -2656,7 +3028,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
           {/* Empty state */}
           {showMinChars && (
             <EmptyMessage
-              title="Keep typing"
+              title={ui("Keep typing")}
               hint={`Search needs at least ${MIN_QUERY_CHARS} characters`}
             />
           )}
@@ -2667,7 +3039,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
               land. Five rows everywhere: a different count per scope was the
               other half of the height jump. */}
           {showSkeleton && (
-            <div className="space-y-2 py-1" aria-busy="true" aria-label="searching">
+            <div className="space-y-2 py-1" aria-busy="true" aria-label={ui("Searching")}>
               {Array.from({ length: 5 }).map((_, i) => (
                 <div
                   key={i}
@@ -2682,10 +3054,10 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
 
           {showSearchError && (
             <EmptyMessage
-              title="Search failed"
+              title={ui("Search failed")}
               hint={searchError ?? "Something went wrong reaching your history"}
               action={{
-                label: "Try again",
+                label: ui("Try again"),
                 onClick: () => {
                   resetSearch();
                   // The keyword effect keys off the epoch, so bumping it reruns
@@ -2708,7 +3080,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
               action={
                 contentFilter === "all"
                   ? undefined
-                  : { label: "Search everything instead", onClick: () => { setContentFilter("all"); setNavIndex(0); } }
+                  : { label: ui("Search everything instead"), onClick: () => { setContentFilter("all"); setNavIndex(0); } }
               }
             />
           )}
@@ -2716,7 +3088,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
           {/* Tag autocomplete pills */}
           {isTagSearch && allTags.length > 0 && (
             <div className="mb-4">
-              <SectionLabel>tags</SectionLabel>
+              <SectionLabel>Tags</SectionLabel>
               <div className="flex flex-wrap gap-1.5 mb-3">
                 {allTags.map((t) => {
                   const tagQuery = query.slice(1).trim().toLowerCase();
@@ -2794,7 +3166,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                     title={frame.tag_names.join(", ")}
                   >
                     <span className="text-[11px] font-mono text-muted-foreground shrink-0">
-                      {formatRelativeTime(frame.timestamp)}
+                      {formatRelativeTime(frame.timestamp, uiLocale)}
                     </span>
                     <p className="text-xs text-foreground truncate">
                       {frame.app_name || frame.tag_names[0]}
@@ -2818,8 +3190,8 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
           {isTagSearch && !isSearchingTags && tagResults.length === 0 && allTags.length === 0 && (
             <div className="py-12 text-center text-sm text-muted-foreground">
               {query.slice(1).trim()
-                ? <>no tags matching &quot;{query.slice(1).trim()}&quot;</>
-                : "no tags found"}
+                ? <>No tags matching &quot;{query.slice(1).trim()}&quot;</>
+                : ui("No tags found")}
             </div>
           )}
 
@@ -2829,7 +3201,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
               a browse whereas a person row needs their name to be known. */}
           {isEntitySearch && appSuggestions.length > 0 && (
             <div className="mb-4">
-              <SectionLabel>apps</SectionLabel>
+              <SectionLabel>Apps</SectionLabel>
               <div className="space-y-1">
                 {appSuggestions.map((app) => (
                   <button
@@ -2868,8 +3240,8 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
             && speakerResults.length === 0 && appSuggestions.length === 0 && (
             <div className="py-12 text-center text-sm text-muted-foreground">
               {entityFilter
-                ? <>no apps or people matching &quot;{entityFilter}&quot;</>
-                : "no apps or people found"}
+                ? <>No apps or people matching &quot;{entityFilter}&quot;</>
+                : ui("No apps or people found")}
             </div>
           )}
 
@@ -2910,7 +3282,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
           {/* People section */}
           {speakerResults.length > 0 && (
             <div className="mb-4">
-              <SectionLabel>people</SectionLabel>
+              <SectionLabel>People</SectionLabel>
               <div className="flex gap-2 flex-wrap">
                 {speakerResults.map((speaker) => (
                   <button
@@ -2938,7 +3310,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
           {/* Inline chat section in "All" view — appears instantly (in-memory filter) while screen results load */}
           {contentFilter === "all" && debouncedQuery.trim().length >= MIN_QUERY_CHARS && chatsFreshForQuery && filteredChats.length > 0 && !isTagSearch && !isEntitySearch && (
             <div className="mb-4">
-              <SectionLabel>chats</SectionLabel>
+              <SectionLabel>Chats</SectionLabel>
               <div className="flex flex-col">
                 {filteredChats.slice(0, 5).map((chat) => {
                   const ts = new Date(chat.lastUserMessageAt ?? chat.updatedAt).toISOString();
@@ -2958,7 +3330,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                       <MessageSquare className="h-3.5 w-3.5 text-muted-foreground/40 shrink-0" />
                       <span className="text-sm truncate">{chat.title}</span>
                       <span className="ml-auto text-[11px] text-muted-foreground font-mono shrink-0">
-                        {formatRelativeTime(ts)}
+                        {formatRelativeTime(ts, uiLocale)}
                       </span>
                     </button>
                   );
@@ -2966,7 +3338,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
               </div>
               {filteredChats.length > 5 && (
                 <SeeAllRow
-                  label={`See all ${filteredChats.length} chats`}
+                  label={ui("See all {value1} chats", { value1: filteredChats.length })}
                   onClick={() => { setContentFilter("chats"); setNavIndex(0); }}
                 />
               )}
@@ -2984,7 +3356,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                   so the two can't both fire. */}
               {!isLoadingChats && filteredChats.length === 0 && !debouncedQuery.trim() && (
                 <EmptyMessage
-                  title="No chats yet"
+                  title={ui("No chats yet")}
                   hint="Ask about anything you've seen, said, or heard to start one"
                 />
               )}
@@ -3032,7 +3404,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
           {/* Screen results skeleton — keyword search still in flight but UI events already loaded */}
           {contentFilter !== "chats" && isSearching && searchResults.length === 0 && contentFilter !== "input" && uiEventResults.length > 0 && (
             <div className="mb-4">
-              <SectionLabel>screen</SectionLabel>
+              <SectionLabel>Screen</SectionLabel>
               <div
                 className="grid gap-2.5"
                 style={{
@@ -3056,7 +3428,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
           {uiEventResults.length > 0 && contentFilter !== "screen" && contentFilter !== "chats" && (
             <div className={cn(contentFilter === "all" && "mb-4")}>
               {contentFilter === "all" && (
-                <SectionLabel>keyboard &amp; clipboard</SectionLabel>
+                <SectionLabel>Keyboard &amp; clipboard</SectionLabel>
               )}
               {/* In its own scope these group by day like the chats list does;
                   in "All" the five-row preview stays flat so the section reads
@@ -3109,7 +3481,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
               })()}
               {contentFilter === "all" && uiEventResults.length > 5 && (
                 <SeeAllRow
-                  label={`See all ${uiEventResults.length} keyboard & clipboard`}
+                  label={ui("See all {value1} keyboard & clipboard", { value1: uiEventResults.length })}
                   onClick={() => { setContentFilter("input"); setNavIndex(0); }}
                 />
               )}
@@ -3123,99 +3495,18 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                   only this section, so the heading is what scopes them — it
                   used to appear only when speaker or keyboard results happened
                   to exist, leaving the chips looking like global filters. */}
-              {contentFilter === "all" && <SectionLabel>screen</SectionLabel>}
+              {contentFilter === "all" && <SectionLabel>Screen</SectionLabel>}
 
-              {/* Facets on one scrollable row. Apps, sites and dates each had
-                  their own full-width row before, so up to three rows of chips
-                  pushed the actual results below the fold. */}
-              <div className="flex items-center gap-2 mt-1 mb-3 overflow-x-auto scrollbar-hide pb-1 empty:hidden">
-              {/* App filter chips */}
-              {appCounts.length > 1 && (
-                <div className="flex gap-2 shrink-0">
-                  {appCounts.map(([app, count]) => (
-                    <button
-                      key={app}
-                      onClick={() => { const newApp = appFilter === app ? null : app; setAppFilter(newApp); if (newApp) setDomainFilter(null); setNavIndex(0); }}
-                      className={cn(
-                        "inline-flex h-7 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border px-2.5 text-[11px] transition-colors",
-                        appFilter === app
-                          ? "border-foreground bg-muted text-foreground"
-                          : "border-border text-muted-foreground hover:border-foreground/40"
-                      )}
-                    >
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={`http://localhost:11435/app-icon?name=${encodeURIComponent(app)}`}
-                        className="w-4 h-4 rounded-sm object-contain"
-                        alt=""
-                        onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
-                      />
-                      {app} ({count})
-                      {appFilter === app && <X className="w-3 h-3" />}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {/* Domain filter chips — hide when a non-browser app is selected
-                  (non-browser apps don't have URLs so domain chips are irrelevant) */}
-              {domainCounts.length > 1 && (!appFilter || filteredResults.some(r => r.url)) && (
-                <div className="flex gap-2 shrink-0">
-                  {domainCounts.map(([domain, count]) => (
-                    <button
-                      key={domain}
-                      onClick={() => { setDomainFilter(domainFilter === domain ? null : domain); setNavIndex(0); }}
-                      className={cn(
-                        "inline-flex h-7 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border px-2.5 text-[11px] transition-colors",
-                        domainFilter === domain
-                          ? "border-foreground bg-muted text-foreground"
-                          : "border-border text-muted-foreground hover:border-foreground/40"
-                      )}
-                    >
-                      {domain} ({count})
-                      {domainFilter === domain && <X className="w-3 h-3" />}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {/* Date filter chips. These share the one scrollable facet row
-                  with apps and sites instead of owning a third row, but they
-                  are not the same kind of control: selecting a day re-queries
-                  the backend with start_time/end_time so pagination reaches
-                  older frames for that day. The day headings in this scope only
-                  group what is already loaded, so they don't replace this. */}
-              {timeRanges.length > 1 && (
-                <div className="flex gap-2 shrink-0">
-                  {timeRanges.map((range) => (
-                    <button
-                      key={range.dateKey}
-                      onClick={() => applyTimeFilter(timeFilter === range.dateKey ? null : range.dateKey)}
-                      className={cn(
-                        "inline-flex h-7 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border px-2.5 text-[11px] transition-colors",
-                        timeFilter === range.dateKey
-                          ? "border-foreground bg-muted text-foreground"
-                          : "border-border text-muted-foreground hover:border-foreground/40"
-                      )}
-                    >
-                      <Clock className="w-3 h-3" />
-                      {range.label} ({range.count})
-                      {timeFilter === range.dateKey && <X className="w-3 h-3" />}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              </div>
+              {renderScreenFacets(filteredResults.some(result => Boolean(result.url)))}
 
               {/* Sits under the chips, because the chips are the cause: the
                   query has results, an applied facet is hiding them. */}
               {facetsHidEverything && (
                 <EmptyMessage
-                  title="No results with these filters"
+                  title={ui("No results with these filters")}
                   hint={`${searchResults.length} screen results for "${trimmedQuery}" are hidden`}
                   action={{
-                    label: "Clear filters",
+                    label: ui("Clear filters"),
                     onClick: () => {
                       setAppFilter(null);
                       setDomainFilter(null);
@@ -3232,98 +3523,21 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                   contiguous — grouping doesn't reorder anything. In "All" the
                   grid stays flat: it's a section of a blended list there. */}
               {(() => {
-                const renderCard = (result: (typeof filteredResults)[number], index: number) => {
+                const renderCard = (result: SearchMatch, index: number) => {
                   const navKey = `frame:${index}`;
-                  const pos = navPositions.get(navKey);
-                  const isActive = isNavActive(navKey);
-                  const group = filteredGroups[index];
-                  const groupSize = group?.group_size ?? 1;
-                  const thumbnailReady = readyThumbnailFrameIds.has(result.frame_id);
-
-                  return (
-                    <div
-                      key={result.frame_id}
-                      data-index={index}
-                      data-frame-id={result.frame_id}
-                      data-timestamp={result.timestamp}
-                      data-nav-index={pos}
-                      onClick={() => {
-                        if (thumbnailReady) handleSelectResult(result);
-                      }}
-                      onMouseEnter={() => thumbnailReady && pos !== undefined && setNavIndex(pos)}
-                      aria-disabled={!thumbnailReady}
-                      data-thumbnail-ready={thumbnailReady ? "true" : "false"}
-                      // No scale/shadow on selection: transforming the active
-                      // card nudged its neighbours and made arrow-key movement
-                      // feel like the grid was breathing. Colour only.
-                      className={cn(
-                        "rounded-md overflow-hidden border transition-colors",
-                        thumbnailReady ? "cursor-pointer" : "cursor-wait",
-                        isActive
-                          ? "border-foreground bg-muted"
-                          : "border-border hover:border-foreground/50"
-                      )}
-                    >
-                      <div className="relative">
-                        <NearViewport
-                          active={query.trim() === searchQuery.trim()}
-                          className="aspect-video bg-muted relative overflow-hidden"
-                        >
-                          <FrameThumbnail
-                            key={result.frame_id}
-                            frameId={result.frame_id}
-                            alt={`${result.app_name} - ${result.window_name}`}
-                            onUnavailable={removeSearchResult}
-                            onStatusChange={handleThumbnailStatusChange}
-                            exact
-                          />
-                          {queryTokens.length > 0 && (
-                            <ThumbnailHighlightOverlay
-                              frameId={result.frame_id}
-                              highlightTerms={queryTokens}
-                              textPositions={result.text_positions}
-                            />
-                          )}
-                        </NearViewport>
-                        {groupSize > 1 && (
-                          <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 text-[10px] font-medium bg-black/70 text-white rounded">
-                            {groupSize} frames
-                          </span>
-                        )}
-                      </div>
-                      {/* Fixed one-line caption. The old block stacked time
-                          over app and grew a third line when selected, so the
-                          whole row of cards reflowed as you arrowed through.
-                          Window title and URL moved to the tooltip. */}
-                      <div
-                        className="flex items-center gap-2 px-2 py-1.5 bg-card"
-                        title={[result.window_name, result.url].filter(Boolean).join(" — ")}
-                      >
-                        <span className="text-[11px] font-mono text-muted-foreground shrink-0">
-                          {groupSize > 1 && group
-                            ? `${formatRelativeTime(group.start_time)} – ${formatRelativeTime(group.end_time)}`
-                            : formatRelativeTime(result.timestamp)}
-                        </span>
-                        <p className="text-xs text-foreground truncate">
-                          {result.app_name}
-                        </p>
-                      </div>
-                    </div>
-                  );
+                  const position = navPositions.get(navKey);
+                  return renderFrameCard({
+                    result, index, navIndex: position, isActive: isNavActive(navKey),
+                    active: query.trim() === searchQuery.trim(), group: filteredGroups[index], highlightTerms: queryTokens,
+                    onSelect: () => void handleSelectResult(result),
+                    onHover: position === undefined ? undefined : () => setNavIndex(position),
+                    onUnavailable: removeSearchResult,
+                  });
                 };
-
-                // Flat 200px floor, deliberately not a percentage. A `30%`
-                // floor caps the grid at three columns and spends extra width
-                // enlarging cards; users asked for the opposite — a wider
-                // window should show *more* results, and the grid should break
-                // into columns early rather than sitting at two oversized
-                // cards. auto-fit (not auto-fill) collapses empty tracks so a
-                // lone result has no gap beside it.
-                const cellStyle = { gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))" } as const;
 
                 if (contentFilter !== "screen") {
                   return (
-                    <div data-frame-grid className="grid gap-2.5" style={cellStyle}>
+                    <div data-frame-grid className="grid gap-2.5" style={FRAME_GRID_STYLE}>
                       {filteredResults.map(renderCard)}
                     </div>
                   );
@@ -3340,7 +3554,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                 return filled.map((bucket) => (
                   <div key={bucket} className="mb-1">
                     {filled.length > 1 && <SectionLabel>{CHAT_BUCKET_LABELS[bucket]}</SectionLabel>}
-                    <div data-frame-grid className="grid gap-2.5" style={cellStyle}>
+                    <div data-frame-grid className="grid gap-2.5" style={FRAME_GRID_STYLE}>
                       {buckets[bucket].map(({ result, index }) => renderCard(result, index))}
                     </div>
                   </div>
@@ -3358,7 +3572,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                       onClick={loadMoreOcr}
                       className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-foreground/50 hover:text-foreground"
                     >
-                      load more
+                      Load more
                     </button>
                   )}
                 </div>
@@ -3379,7 +3593,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                   onClick={loadMoreOcr}
                   className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-foreground/50 hover:text-foreground"
                 >
-                  search more frames
+                  Search more frames
                 </button>
               </div>
             )}
@@ -3393,7 +3607,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                 <div>
                   {/* No icon here — the chip in the search bar already names
                       this list as chats, and each row carries its own icon. */}
-                  <SectionLabel>recent</SectionLabel>
+                  <SectionLabel>Recent</SectionLabel>
                   <div className="flex flex-col">
                     {visibleRecentChats.map((chat) => {
                       const ts = new Date(chat.lastUserMessageAt ?? chat.updatedAt).toISOString();
@@ -3413,7 +3627,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                           <MessageSquare className="h-3.5 w-3.5 text-muted-foreground/40 shrink-0" />
                           <span className="text-sm truncate">{chat.title}</span>
                           <span className="ml-auto text-[11px] text-muted-foreground font-mono shrink-0">
-                            {formatRelativeTime(ts)}
+                            {formatRelativeTime(ts, uiLocale)}
                           </span>
                         </button>
                       );
@@ -3424,7 +3638,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
               {/* Suggestion chips from recent screen activity */}
               {suggestions.length > 0 && (
                 <div>
-                  <SectionLabel>from your recent activity</SectionLabel>
+                  <SectionLabel>From your recent activity</SectionLabel>
                   <div className="flex flex-wrap gap-2">
                     {suggestions.map((suggestion) => (
                       <button
@@ -3447,7 +3661,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                   name what this searches and what typing will do. */}
               {!visibleRecentChats.length && !suggestionsLoading && !isLoadingChats && (
                 <EmptyMessage
-                  title="Nothing recent yet"
+                  title={ui("Nothing recent yet")}
                   hint="Start typing to search everything you've seen, said, or heard"
                 />
               )}
@@ -3474,6 +3688,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
         <div className={cn(
           "flex items-center gap-3 px-5 border-b border-border/50",
           standalone ? "py-3.5" : "py-3 px-4",
+          canSearchMoments && "gap-2 px-4",
         )}
         data-tauri-drag-region={standalone ? true : undefined}
         >
@@ -3486,6 +3701,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
             type="text"
             value={query}
             onChange={(e) => {
+              if (momentSearch) cancelMomentSearch();
               setQuery(e.target.value);
               setSearchEpoch((epoch) => epoch + 1);
               if (selectedSpeaker) {
@@ -3496,17 +3712,19 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                 setHasMoreTranscriptions(true);
               }
             }}
-            placeholder="search memory & chats... (# tags, @ apps & people)"
+            onPointerDown={() => { gridNavModeRef.current = false; }}
+            placeholder={ui("Search memory & chats... (# tags, @ apps & people)")}
             className={cn(
               "min-w-[120px] flex-1 bg-transparent text-foreground placeholder:text-muted-foreground/60 outline-none",
-              standalone ? "text-base" : "text-sm",
+              standalone && !canSearchMoments ? "text-base" : "text-sm",
             )}
             {...searchInputBehaviorProps}
           />
-          {(isSearching || isSearchingTags) && <Loader2 className="w-4 h-4 text-muted-foreground animate-spin" />}
+          {!momentSearch && (isSearching || isSearchingTags) && <Loader2 className="w-4 h-4 text-muted-foreground animate-spin" />}
           {query && (
             <button
               onClick={() => {
+                cancelMomentSearch();
                 setQuery("");
                 setSearchEpoch((epoch) => epoch + 1);
               }}
@@ -3523,7 +3741,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
           key={contentFilter}
           ref={gridRef}
           data-testid="search-results"
-          data-search-state={resultsState}
+          data-search-state={momentSearch?.phase ?? resultsState}
           className={cn(
             "min-h-0 overflow-y-auto overscroll-contain touch-pan-y",
             // Standalone: height follows content up to the cap, so the card (and
@@ -3540,9 +3758,9 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
             if (isAtTop || isAtBottom) e.preventDefault();
           }}
           onTouchMove={(e) => e.stopPropagation()}
-          onScroll={handleScroll}
+          onScroll={momentSearch ? undefined : handleScroll}
         >
-          {renderResults()}
+          {momentSearch ? renderMomentResults(momentSearch) : renderResults()}
         </div>
 
         {/* Footer — compact keyboard hints */}
@@ -3551,9 +3769,42 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
           standalone ? "bg-muted/20" : "bg-muted/30 py-2",
         )}>
           <div className="flex items-center gap-4">
-            {renderFooterHints()}
+            {momentSearch ? selectedMoment && <>
+              <span>{selectedMoment.kind === "screen" ? ui("←→↑↓ navigate") : ui("↑↓ navigate")}</span>
+              <span>{selectedMoment.kind === "audio" && expandedAudioId !== selectedMoment.id ? ui("↵ preview audio") : ui("⏎ go to timeline")}</span>
+            </>
+              : canSearchMoments && !activeNavItem ? <span>{ui("Keyword search")}</span> : renderFooterHints()}
           </div>
-          <span>esc close</span>
+          <div className="flex shrink-0 items-center gap-3">
+            {momentSearch && (
+              <>
+                <span role="status" className="flex items-center gap-1.5">
+                  {momentSearch.phase === "finding" || momentSearch.phase === "searching" ? (
+                    <>
+                      <Loader2 aria-hidden="true" size={12} className="shrink-0 motion-safe:animate-spin" />
+                      {ui("Searching…")}
+                    </>
+                  ) : {
+                    complete: ui("AI results"),
+                    fallback: momentSearch.quotaReached ? ui("AI limit reached · Related matches") : ui("Related matches"),
+                    error: ui("Search unavailable"),
+                  }[momentSearch.phase]}
+                </span>
+                <button type="button" onClick={backToKeywordSearch}
+                  className="rounded border border-border px-2 py-1.5 text-foreground hover:bg-muted">
+                  {ui("Keyword search")}
+                </button>
+              </>
+            )}
+            {canSearchMoments && !momentSearch && (
+              <button type="button" data-find-moments onClick={() => void startMomentSearch()}
+                title={ui("Search with Screenpipe Auto using relevant text from your captures")}
+                className="inline-flex items-center gap-1.5 rounded border border-border px-2 py-1.5 text-foreground hover:bg-muted">
+                <Sparkles size={12}/>{ui("Find with AI")} <kbd className="rounded bg-muted px-1">{isMac ? "⌘↵" : "Ctrl+↵"}</kbd>
+              </button>
+            )}
+            <span>Esc {momentSearch ? ui("back") : ui("close")}</span>
+          </div>
         </div>
       </div>
     );
@@ -3596,7 +3847,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
                 setHasMoreTranscriptions(true);
               }
             }}
-            placeholder="Search memory & chats... (# tags, @ apps & people)"
+            placeholder={ui("Search memory & chats... (# tags, @ apps & people)")}
             className="min-w-[120px] flex-1 bg-transparent text-foreground placeholder:text-muted-foreground text-sm outline-none"
             {...searchInputBehaviorProps}
           />
@@ -3645,7 +3896,7 @@ export function SearchModal({ isOpen, onClose, onNavigateToTimestamp, embedded =
           <div className="flex items-center gap-4">
             {renderFooterHints()}
           </div>
-          <span>esc {selectedSpeaker || selectedApp ? "back" : "close"}</span>
+          <span>Esc {selectedSpeaker || selectedApp ? ui("back") : ui("close")}</span>
         </div>
       </div>
     </div>

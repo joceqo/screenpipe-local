@@ -27,6 +27,46 @@ function tailItem() {
 }
 
 describe('AI gateway Tail Worker', () => {
+	it('exports canceled authentication work without inventing a response status', async () => {
+		const item = tailItem();
+		const { response, ...requestOnly } = item.event;
+		const canceled = { ...item, outcome: 'canceled', event: requestOnly, logs: [
+			{ message: ['screenpipe.ai-gateway-auth-stage {"stage":"clerk_verification"}'] },
+			{ message: ['screenpipe.ai-gateway-auth-stage {"stage":"entitlement_fetch"}'] },
+			{ message: ['private upstream payload'] },
+		] };
+		const event = normalizeTailItem(canceled)!;
+		expect(event).toMatchObject({ outcome: 'failure', severity: 'error', worker_outcome: 'canceled',
+			auth_stage: 'entitlement_fetch', path: '/v1/chat/completions' });
+		expect(event.status_code).toBeUndefined();
+		expect(shouldKeepAuditEvent(event)).toBe(true);
+		expect(normalizeTailItem({ ...canceled, outcome: 'ok' })).toBeNull();
+		expect(normalizeTailItem({ ...canceled, event: { ...requestOnly, response: { status: 0 } } })).toBeNull();
+		let pending: Promise<unknown> | undefined;
+		let body: unknown;
+		worker.tail([canceled], { AI_GATEWAY_DRAIN_KEY: 'synthetic-drain', COLLECTOR: {
+			async fetch(request: Request) {
+				body = await request.json();
+				return Response.json({ accepted: 1, forwarded: 1 });
+			},
+		} }, { waitUntil(promise) { pending = promise; } });
+		await pending;
+		expect(body).toMatchObject([{ outcome: 'failure', worker_outcome: 'canceled', auth_stage: 'entitlement_fetch' }]);
+		expect(JSON.stringify(body)).not.toContain('status_code');
+		expect(JSON.stringify(body)).not.toContain('private');
+		expect(JSON.stringify(body)).not.toContain('must-not-cross');
+	});
+
+	it('retains direct rescue attribution without forwarding arbitrary failure text', () => {
+		const item = tailItem();
+		item.event.response.status = 200;
+		item.logs = [{ message: [`screenpipe.ai-gateway-route ${JSON.stringify({
+			served_model: 'gpt-6-luna', gateway_mode: 'direct', fallback_model: 'gpt-6-luna', fallback_reason: 'account_allowance',
+		})}`] }];
+		expect(normalizeTailItem(item)).toMatchObject({ outcome: 'success', gateway_mode: 'direct', fallback_model: 'gpt-6-luna', fallback_reason: 'account_allowance' });
+		item.logs = [{ message: [`screenpipe.ai-gateway-route ${JSON.stringify({ fallback_reason: 'private provider payload' })}`] }];
+		expect(normalizeTailItem(item)?.fallback_reason).toBeUndefined();
+	});
 	it('exports a strict content-free request audit event', () => {
 		const event = normalizeTailItem(tailItem());
 		expect(event).toMatchObject({

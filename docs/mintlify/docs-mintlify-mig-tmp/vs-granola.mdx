@@ -1,66 +1,42 @@
 ---
-title: "screenpipe vs Granola - full screen memory vs meeting notes"
-sidebarTitle: "vs granola"
-description: "Compare screenpipe and Granola: local 24/7 screen plus audio capture vs a cloud AI meeting notepad — features, pricing, and Google Workspace requirements."
-icon: "scale-balanced"
+title: "Screenpipe vs Granola: private local meeting notes"
+sidebarTitle: "Vs. Granola"
+description: "Compare Screenpipe local transcription and summaries with Granola cloud meeting notes, botless capture, and shared-screen snapshots."
+icon: "scale"
 ---
 
-screenpipe captures your entire screen and audio 24/7, locally. Granola is an AI meeting notepad that enhances your rough notes with audio transcripts — meetings only, cloud-dependent, requires Google Workspace.
+{/* screenpipe — AI that knows everything you've seen, said, or heard */}
+{/* https://screenpipe.com */}
 
-## comparison
+Screenpipe supports local meeting transcription and summaries when configured with local Whisper and a local AI model. Granola captures meeting audio without a bot and uses cloud transcription and AI providers. Both can help with meeting notes; choose based on the data path and context you need.
 
-| feature | screenpipe | granola |
-|---------|-----------|---------|
-| **scope** | 24/7 screen + audio | meetings only |
-| **screen capture** | all monitors, accessibility-first text + OCR fallback | none |
-| **data storage** | 100% local | cloud-based |
-| **source access** | source-available, auditable | no |
-| **platforms** | macOS, Windows, Linux | macOS, Windows |
-| **works offline** | yes | no |
-| **requires Google Workspace** | no | yes |
-| **price** | see [current pricing](https://screenpi.pe/onboarding) | subscription |
+## Comparison
 
-## why screenpipe?
+| Criterion | Screenpipe | Granola |
+| --- | --- | --- |
+| Capture | Enabled screen and audio sources across apps | Meeting audio and notes; shared-screen snapshots on supported Mac setups |
+| Botless capture | Yes | Yes |
+| Transcription and summaries | Local engines and models available; hosted providers optional | Cloud transcription and AI providers |
+| Storage | Local history; sync and external exports are separate options | Cloud-stored notes and transcripts |
+| Screen context | Permitted app history before, during, and after calls | Supported shared meeting content |
+| Developer access | Local REST API and MCP | API and MCP for meeting context, with plan-dependent access |
 
-### captures everything, not just meetings
+## When local processing matters
 
-meetings are ~20% of knowledge work. Granola covers that slice. screenpipe captures the other 80% — Slack, code reviews, research, emails, browsing — plus meetings.
+If your requirement is to keep audio, transcripts, and summaries on the computer, follow [private meeting notes](/private-meeting-notes). Select a local model for each chat or task and keep cloud transcription, cloud fallbacks, sync, remote analysis, and external exports off for that workflow.
 
-### local-first, no cloud dependency
+Granola records without a bot, then uses cloud providers for transcription and summaries. Its security page explains those providers and their data handling. Review those terms against your team's requirements.
 
-all data stays on your device. no third-party servers, no cloud processing. your security team can audit the local capture and storage code.
+## When Granola may fit better
 
-### no vendor lock-in
+Granola focuses on meeting notes, templates, and shared meeting context. Screenpipe adds continuous screen and audio history while recording is enabled, but local AI needs setup and enough machine resources. Compare a representative transcript and summary before deciding.
 
-screenpipe works with any email provider, any calendar, any meeting tool. no Google Workspace requirement. choose your own AI model — Claude, GPT, Ollama, or local models.
+## Sources
 
-### extensible platform
+Privacy and shared-screen documentation checked October 12, 2026:
 
-45+ app integrations and 16+ pipes in the store. full REST API and MCP server for building custom workflows on top of your captured data.
+- [Granola security](https://www.granola.ai/security): transcription, AI providers, and data handling.
+- [Granola shared-screen snapshots](https://docs.granola.ai/help-center/taking-notes/capture-shared-screens): supported capture scope.
+- [Screenpipe privacy data flow](/privacy-data-flow): local and external processing paths.
 
-## get started
-
-[download the desktop app](https://screenpi.pe)
-
----
-
-## more comparisons
-
-- [screenpipe vs Granola (full comparison)](https://screenpipe.com/compare/granola) - in-depth analysis
-- [screenpipe vs Otter.ai](https://screenpi.pe/blog/screenpipe-vs-otter-ai-2026) - cloud transcription comparison
-- [screenpipe vs Fathom](https://screenpi.pe/blog/screenpipe-vs-fathom-2026) - meeting tool comparison
-- [all comparisons](https://screenpi.pe/compare) - see how screenpipe stacks up
-
-## frequently asked questions
-
-### is screenpipe a good alternative to Granola?
-
-yes. screenpipe captures everything Granola does (meeting audio and transcription) plus your entire screen activity 24/7. it runs locally, is source-available and auditable, and doesn't require Google Workspace. while Granola enhances your manual notes with AI, screenpipe captures everything automatically — no note-taking required.
-
-### does screenpipe capture screen content during meetings?
-
-yes. unlike Granola (audio-only), screenpipe captures everything shown on screen — shared slides, spreadsheets, URLs in chat, documents — alongside the full audio transcript. when someone says "look at row 14," screenpipe has both the words and the actual screen content.
-
-### how does screenpipe pricing compare to Granola?
-
-screenpipe plan details change over time, so use the [current pricing page](https://screenpi.pe/onboarding) as the source of truth. the durable difference is scope: Granola is meeting notes, while screenpipe captures your screen, audio, apps, pipes, MCP tools, and connections across the workday.
+See the [full Granola comparison](https://screenpipe.com/compare/granola), [Fireflies comparison](/vs-fireflies), and [Grain comparison](/vs-grain). Check each vendor's current plans for pricing and integration availability.

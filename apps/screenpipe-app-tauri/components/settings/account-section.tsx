@@ -5,28 +5,33 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { SettingsField } from "./settings-search";
 
+export const accountSessionSearchIndex: SettingsField[] = [
+  { label: msg("Sign in to Screenpipe", {}), keywords: ["login", "log in", "sign in"] },
+  { label: msg("Logout", {}), keywords: ["signout", "sign out", "log out"] },
+];
+
 /** Settings search index for this section. Co-located with the component so adding a field here means updating one file. See `SettingsField` in `./settings-search` for the schema. */
 export const searchIndex: SettingsField[] = [
   // Mirrors the labels actually rendered by AccountSection below. Keep in sync
   // when you add/remove a control — phantom entries route users to a page that
   // doesn't contain the field.
-  { label: "Sign in to Screenpipe", keywords: ["login", "log in", "sign in"] },
-  { label: "Logout", keywords: ["signout", "sign out", "log out"] },
-  { label: "Screenpipe Business", keywords: ["subscription", "billing", "plan", "pro", "business", "max", "ultra", "upgrade", "manage"] },
-  { label: "Data Sync", keywords: ["allow data sync", "cloud", "account"] },
-  { label: "Device name", keywords: ["data sync", "hostname", "computer"] },
-  { label: "sync scheduled tasks across devices", keywords: ["scheduled sync", "pipe sync", "sync"] },
-  { label: "memories sync across devices", keywords: ["memories sync", "sync", "facts"] },
-  { label: "connection sync across devices", keywords: ["connection sync", "sync", "slack", "notion"] },
-  { label: "restart remote sync", keywords: ["reset sync", "older key", "new device", "decryption"] },
+  ...accountSessionSearchIndex,
+  { label: msg("Screenpipe Business", {}), keywords: ["subscription", "billing", "plan", "pro", "business", "max", "ultra", "upgrade", "manage"] },
+  { label: msg("Data sync", {}), keywords: ["allow data sync", "sync this device", "cloud", "account", "upload"] },
+  { label: msg("AI connections", {}), keywords: ["codex", "claude", "connect"] },
+  { label: msg("Device name", {}), keywords: ["data sync", "hostname", "computer"] },
+  { label: msg("Tasks and memories", {}), keywords: ["scheduled sync", "pipe sync", "memories sync", "facts"] },
+  { label: msg("Connected accounts", {}), keywords: ["connection sync", "sync", "slack", "notion"] },
+  { label: msg("Restart remote sync", {}), keywords: ["reset sync", "older key", "new device", "decryption"] },
 ];
+import { SwitchToPersonalAccount } from "@/components/switch-to-personal-account";
+import { AccountDataSyncCard, SyncPreferenceRow } from "./account-data-sync-card";
 import { Button } from "@/components/ui/button";
 import { useSettings } from "@/lib/hooks/use-settings";
 import {
   UserCog,
   ExternalLinkIcon,
   Sparkles,
-  RefreshCw,
   Lock,
   ShieldCheck,
 } from "lucide-react";
@@ -36,13 +41,15 @@ import { openExternalUrl } from "@/lib/open-external-url";
 import {
   planDisplayName,
   canUseDataSync,
+  getEnterpriseAccount,
   isSignedInCloudSubscriber,
+  isBusinessSubscriptionPlan,
   type AppUser,
 } from "@/lib/app-entitlement";
 import { useManagedPolicy } from "@/lib/hooks/use-managed-policy";
 import { Card } from "../ui/card";
 import { Input } from "@/components/ui/input";
-import { Switch } from "@/components/ui/switch";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { syncFetchOrThrow } from "@/lib/sync-fetch";
@@ -77,6 +84,10 @@ import {
   isLegacySyncKeyMismatch,
   SyncKeyRecovery,
 } from "./sync-key-recovery";
+import { useGT } from "gt-react";
+import { msg } from "gt-react";
+import { useUiLocale } from "@/lib/i18n/provider";
+
 
 const ACCOUNT_URL = screenpipeWebUrl("/account", "https://screenpipe.com");
 const BILLING_URL = screenpipeWebUrl("/account/billing", "https://screenpipe.com");
@@ -106,27 +117,6 @@ function hasExistingStripeSubscriptionPlan(plan: string | null | undefined): boo
   return normalized !== "none" && normalized !== "lifetime";
 }
 
-function isBusinessSubscriptionPlan(plan: string | null | undefined): boolean {
-  // `cloud_subscribed` can remain true in persisted settings after the server
-  // resolves an old one-time license as Lifetime. Explicit plan truth must win
-  // or Lifetime/Basic users land in the Business-active branch with no upgrade
-  // action. Keep the no-plan fallback for older Business responses that only
-  // carried the cloud flag.
-  if (!plan) return true;
-  return [
-    "pro",
-    "business",
-    "pro_max",
-    "business_max",
-    "pro_ultra",
-    "business_ultra",
-    "team",
-    "enterprise",
-    "monthly",
-    "annual",
-  ].includes(plan.toLowerCase());
-}
-
 function analyticsDistinctId(enabled: boolean): string | undefined {
   if (!enabled) return undefined;
   try {
@@ -150,20 +140,124 @@ function syncErrorDescription(e: unknown): string {
   const msg = (e instanceof Error ? e.message : String(e)) || "";
   // WebKit ("Load failed"), Chromium ("Failed to fetch"), Firefox ("NetworkError")
   if (/load failed|failed to fetch|networkerror|network request failed/i.test(msg)) {
-    return "screenpipe server isn't reachable — give it a few seconds after launch and try again";
+    return "Screenpipe server isn't reachable — give it a few seconds after launch and try again";
   }
   return msg;
 }
 
+function AccountSessionHeader({ sessionOnly = false }: { sessionOnly?: boolean }) {
+  const ui = useGT();
+  const { settings, updateSettings } = useSettings();
+  const { isManagedDeployment, isManagedAuthenticated } = useManagedPolicy();
+
+  return (
+    <div className="flex items-center justify-between">
+      <p className="text-sm text-muted-foreground" data-testid="account-login-status">
+        {settings.user?.token
+          ? ui("Logged in as {value1}", { value1: settings.user.email })
+          : isManagedDeployment
+            ? isManagedAuthenticated
+              ? ui("Enterprise device access active")
+              : ui("Enterprise access verification required")
+            : ui("Not logged in")}
+      </p>
+      <div className="flex gap-2">
+        {settings.user?.token ? (
+          <>
+            {!sessionOnly && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => openExternalUrl(ACCOUNT_URL)}
+              >
+                <UserCog className="w-4 h-4 mr-1.5" />
+                Web account
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              data-testid="account-logout-button"
+              onClick={async () => {
+                await updateSettings({ user: null as any });
+                try {
+                  await commands.setCloudToken(null);
+                } catch (error) {
+                  console.warn("failed to clear cloud token on logout:", error);
+                }
+                // Restart Pi without the signed-out account's token.
+                try {
+                  await commands.piUpdateConfig(null, null);
+                } catch {}
+                toast({ title: ui("Logged out") });
+              }}
+            >
+              {ui("Logout")}
+            </Button>
+          </>
+        ) : (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => commands.openLoginWindow(null, null)}
+          >
+            Login <ExternalLinkIcon className="w-3.5 h-3.5 ml-1.5" />
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ManagedWorkspaceAccountCard() {
+  const ui = useGT();
+  const { isManagedAuthenticated, policy } = useManagedPolicy();
+
+  return (
+    <Card className="p-5" data-testid="account-enterprise-managed-card">
+      <div className="flex items-center gap-2">
+        <ShieldCheck className="h-5 w-5 text-primary" />
+        <h3 className="text-lg font-semibold">Screenpipe Enterprise</h3>
+        <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full font-medium">
+          {isManagedAuthenticated ? ui("Active") : ui("Verification required")}
+        </span>
+      </div>
+      <p className="text-sm text-muted-foreground mt-2">
+        {policy.orgName
+          ? ui("{value1} manages this deployment and its recording policy.", { value1: policy.orgName })
+          : ui("Your organization manages this deployment and its recording policy.")}
+      </p>
+      <p className="text-xs text-muted-foreground mt-3">
+        {isManagedAuthenticated
+          ? ui("Enterprise access has been verified for this session.")
+          : ui("Verify the enterprise key or sign in with an authorized organization account to enable recording.")}
+      </p>
+      <div className="mt-3 empty:hidden"><SwitchToPersonalAccount /></div>
+    </Card>
+  );
+}
+
+export function ManagedAccountSessionSection() {
+  return (
+    <div className="space-y-6">
+      <AccountSessionHeader sessionOnly />
+      <ManagedWorkspaceAccountCard />
+    </div>
+  );
+}
+
 export function AccountSection() {
+  const uiLocale = useUiLocale();
+  const ui = useGT();
   const { settings, updateSettings, loadUser } = useSettings();
   const { isServerDown } = useHealthCheck();
-  const [pipeSyncing, setPipeSyncing] = useState(false);
-  const [memoriesSyncing, setMemoriesSyncing] = useState(false);
-  const [connectionsSyncing, setConnectionsSyncing] = useState(false);
   const [showSyncKeyRecovery, setShowSyncKeyRecovery] = useState(false);
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const [dataSyncSaving, setDataSyncSaving] = useState(false);
+  const [dataSyncError, setDataSyncError] = useState<string | null>(null);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [devicesError, setDevicesError] = useState(false);
+  const [devicesRevision, setDevicesRevision] = useState(0);
   const [syncedDevices, setSyncedDevices] = useState<SyncedDevice[]>([]);
   const [upgradeSource, setUpgradeSource] = useState("app-account-section");
   const upgradeCardRef = useRef<HTMLDivElement>(null);
@@ -173,6 +267,7 @@ export function AccountSection() {
     (selection: BusinessUpgradeSelection) => Promise<void>
   >(async () => {});
   const subscriptionPlan = settings.user?.subscription_plan ?? null;
+  const isLifetimePlan = subscriptionPlan?.toLowerCase() === "lifetime";
   const hasNamedPlan = !!subscriptionPlan && subscriptionPlan !== "none";
   const appUser = settings.user as AppUser | null;
   const hasExpiringProfilePlan = getUserPlanExpiration(appUser) !== null;
@@ -184,7 +279,9 @@ export function AccountSection() {
     !hasExpiringProfilePlan;
 
   const setDataSyncEnabled = async (checked: boolean) => {
+    if (dataSyncSaving) return false;
     setDataSyncSaving(true);
+    setDataSyncError(null);
     try {
       const token = await commands.getCloudToken();
       if (!token) throw new Error("sign in again to change data sync");
@@ -243,12 +340,15 @@ export function AccountSection() {
         dataSyncAccountId: checked ? accountId! : "",
         ...(checked ? { dataSyncEnabledAt: new Date().toISOString() } : {}),
       });
+      return true;
     } catch (error) {
+      setDataSyncError("Could not update syncing on this device. Try again.");
       toast({
-        title: "Data sync was not changed",
+        title: ui("Data sync was not changed"),
         description: error instanceof Error ? error.message : String(error),
         variant: "destructive",
       });
+      return false;
     } finally {
       setDataSyncSaving(false);
     }
@@ -283,22 +383,25 @@ export function AccountSection() {
     }
 
     let cancelled = false;
-    void commands.getCloudToken().then(async (token) => {
-      if (!token) return;
+    setDevicesLoading(true);
+    setDevicesError(false);
+    void (async () => {
+      const token = await commands.getCloudToken();
+      if (!token) throw new Error("not signed in");
       const response = await tauriFetchWithDeadline(`${DATA_SYNC_URL}/devices`, {
         headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => null);
-      if (!response?.ok || cancelled) return;
-      const body = await response.json().catch(() => null);
-      if (!cancelled && Array.isArray(body?.devices)) {
-        setSyncedDevices(body.devices);
-      }
+      });
+      if (!response.ok) throw new Error("devices unavailable");
+      const body = await response.json();
+      if (!Array.isArray(body?.devices)) throw new Error("devices unavailable");
+      if (!cancelled) setSyncedDevices(body.devices);
+    })().catch(() => {
+      if (!cancelled) setDevicesError(true);
+    }).finally(() => {
+      if (!cancelled) setDevicesLoading(false);
     });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [settings.dataSyncEnabled]);
+    return () => { cancelled = true; };
+  }, [settings.dataSyncEnabled, devicesRevision]);
   /** Capacity levels change an existing subscription, so they are proration on
    *  the web billing page rather than a new in-app checkout. */
   const openCapacityBilling = async (
@@ -350,13 +453,13 @@ export function AccountSection() {
                 loadUser(settings.user.token!);
               }
               toast({
-                title: "stripe connected!",
-                description: "your account is now set up for payments",
+                title: ui("Stripe connected!"),
+                description: ui("Your account is now set up for payments"),
               });
             } else if (url.includes("/refresh")) {
               toast({
-                title: "stripe setup incomplete",
-                description: "please complete the stripe onboarding process",
+                title: ui("Stripe setup incomplete"),
+                description: ui("Please complete the stripe onboarding process"),
               });
             }
           }
@@ -432,8 +535,8 @@ export function AccountSection() {
               source: upgradeSource,
             });
             toast({
-              title: "subscription activated",
-              description: "Screenpipe Business is ready",
+              title: ui("Subscription activated"),
+              description: ui("Screenpipe Business is ready"),
             });
             return;
           }
@@ -559,7 +662,7 @@ export function AccountSection() {
         startSubscriptionPolling();
       } catch (error) {
         toast({
-          title: "failed to start checkout",
+          title: ui("Failed to start checkout"),
           description: String(error),
           variant: "destructive",
         });
@@ -606,108 +709,67 @@ export function AccountSection() {
   // Consumer build collapses org/license-derived team/enterprise → "Business";
   // only the enterprise build shows the real org label. Mirrors plan_display_name
   // in src-tauri/src/tray.rs.
-  const { isManagedDeployment, isManagedAuthenticated, policy } = useManagedPolicy();
+  const { isManagedDeployment } = useManagedPolicy();
 
   const reportSyncFailure = (error: unknown) => {
     if (isLegacySyncKeyMismatch(error)) {
       setShowSyncKeyRecovery(true);
     }
     toast({
-      title: "sync failed",
+      title: ui("Sync failed"),
       description: syncErrorDescription(error),
       variant: "destructive",
     });
   };
 
+  const businessTeam = appUser?.business_team === true ||
+    getEnterpriseAccount(appUser)?.team_id?.startsWith("recording-beta:") === true;
+  const hasActivePreferencesSync = !!(settings.pipeSyncEnabled ||
+    settings.memoriesSyncEnabled || settings.connectionsSyncEnabled);
+  // Keep an off switch for personal sync a user already enabled.
+  const showPreferenceSync = !isManagedDeployment && isSignedInBusinessSubscriber &&
+    (!businessTeam || hasActivePreferencesSync);
+  const showHistorySync = canUseDataSync(appUser) && (!businessTeam || !!settings.dataSyncEnabled);
+  const tasksEnabled = !!settings.pipeSyncEnabled;
+  const memoriesEnabled = !!settings.memoriesSyncEnabled;
+
+  const updateSyncPreferences = async (updates: Partial<Pick<typeof settings,
+    "pipeSyncEnabled" | "memoriesSyncEnabled" | "connectionsSyncEnabled"
+  >>) => {
+    try {
+      await updateSettings(updates);
+    } catch (error) {
+      reportSyncFailure(error);
+    }
+  };
+
+  const syncPreferenceNow = async (category: "pipes" | "memories" | "connections", title: string) => {
+    try {
+      await syncFetchOrThrow(`/sync/${category}/pull`, { method: "POST" });
+      await syncFetchOrThrow(`/sync/${category}/push`, { method: "POST" });
+      toast({ title });
+    } catch (error) {
+      reportSyncFailure(error);
+    }
+  };
+
   return (
     <div className="space-y-6">
-      {/* Header + login status */}
-      <div className="flex items-center justify-between">
-        <p className="text-sm text-muted-foreground" data-testid="account-login-status">
-          {settings.user?.token
-            ? `logged in as ${settings.user.email}`
-            : isManagedDeployment
-              ? isManagedAuthenticated
-                ? "enterprise device access active"
-                : "enterprise access verification required"
-              : "not logged in"}
-        </p>
-        <div className="flex gap-2">
-          {settings.user?.token ? (
-            <>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => openExternalUrl(ACCOUNT_URL)}
-              >
-                <UserCog className="w-4 h-4 mr-1.5" />
-                web account
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                data-testid="account-logout-button"
-                onClick={async () => {
-                  await updateSettings({ user: null as any });
-                  try {
-                    await commands.setCloudToken(null);
-                  } catch (e) {
-                    console.warn("failed to clear cloud token on logout:", e);
-                  }
-                  // Restart Pi with null token so it stops using the old
-                  // account's quota. Next message will auto-start as anonymous.
-                  try {
-                    await commands.piUpdateConfig(null, null);
-                  } catch {}
-                  toast({ title: "logged out" });
-                }}
-              >
-                logout
-              </Button>
-            </>
-          ) : (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => commands.openLoginWindow(null, null)}
-            >
-              login <ExternalLinkIcon className="w-3.5 h-3.5 ml-1.5" />
-            </Button>
-          )}
-        </div>
-      </div>
+      <AccountSessionHeader />
 
       {/* Subscribed view — requires a session token, not just cloud_subscribed,
           so a token-hydration failure can't render this "active" card under a
           "not logged in" header (see isSignedInCloudSubscriber). */}
       {isManagedDeployment ? (
-        <Card className="p-5" data-testid="account-enterprise-managed-card">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="h-5 w-5 text-primary" />
-            <h3 className="text-lg font-semibold">Screenpipe Enterprise</h3>
-            <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full font-medium">
-              {isManagedAuthenticated ? "active" : "verification required"}
-            </span>
-          </div>
-          <p className="text-sm text-muted-foreground mt-2">
-            {policy.orgName
-              ? `${policy.orgName} manages this deployment and its recording policy.`
-              : "Your organization manages this deployment and its recording policy."}
-          </p>
-          <p className="text-xs text-muted-foreground mt-3">
-            {isManagedAuthenticated
-              ? "Enterprise access has been verified for this session."
-              : "Verify the enterprise key or sign in with an authorized organization account to enable recording."}
-          </p>
-        </Card>
+        <ManagedWorkspaceAccountCard />
       ) : isSignedInBusinessSubscriber ? (
         <>
           <Card className="p-5" data-testid="account-cloud-active-card">
           <div className="flex items-center justify-between mb-4">
             <div className="flex items-center gap-2">
               <Sparkles className="h-5 w-5 text-primary" />
-              <h3 className="text-lg font-semibold">Screenpipe {hasNamedPlan ? planDisplayName(subscriptionPlan, isManagedDeployment) : "Business"}</h3>
-              <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full font-medium">active</span>
+              <h3 className="text-lg font-semibold">Screenpipe {hasNamedPlan ? planDisplayName(subscriptionPlan, isManagedDeployment) : ui("Business")}</h3>
+              <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full font-medium">Active</span>
             </div>
           </div>
           {/* What this account already has. The plan grid below repeats some
@@ -744,195 +806,7 @@ export function AccountSection() {
             />
           </div>
 
-          {/* Pipe sync */}
-          <div className="mt-4 pt-4 border-t border-border/50">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm font-medium">sync scheduled tasks across devices</p>
-                <p className="text-xs text-muted-foreground">
-                  sync your scheduled tasks & configs to all devices linked to your account
-                </p>
-              </div>
-              <div className="flex items-center gap-3">
-                <div className="flex items-center gap-1.5">
-                  <Switch
-                    id="pipe-sync-toggle"
-                    checked={!!settings.pipeSyncEnabled}
-                    onCheckedChange={async (checked) => {
-                      await updateSettings({ pipeSyncEnabled: checked });
-                      toast({
-                        title: checked ? "scheduled task sync enabled" : "scheduled task sync disabled",
-                        description: checked
-                          ? "scheduled tasks will sync across your devices"
-                          : "scheduled tasks will no longer sync",
-                      });
-                    }}
-                  />
-                  <Label htmlFor="pipe-sync-toggle" className="text-xs text-muted-foreground cursor-pointer sr-only">
-                    sync
-                  </Label>
-                </div>
-                {settings.pipeSyncEnabled && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="text-xs uppercase tracking-wide"
-                    title={
-                      isServerDown
-                        ? "screenpipe server is starting up — try again in a moment"
-                        : undefined
-                    }
-                    disabled={pipeSyncing || isServerDown}
-                    onClick={async () => {
-                      setPipeSyncing(true);
-                      try {
-                        await syncFetchOrThrow("/sync/pipes/pull", { method: "POST" });
-                        await syncFetchOrThrow("/sync/pipes/push", { method: "POST" });
-                        toast({ title: "scheduled tasks synced" });
-                      } catch (e) {
-                        reportSyncFailure(e);
-                      } finally {
-                        setPipeSyncing(false);
-                      }
-                    }}
-                  >
-                    <RefreshCw className={`h-3 w-3 mr-1 ${pipeSyncing ? "animate-spin" : ""}`} />
-                    sync now
-                  </Button>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Memories sync — independent toggle. A user might keep pipes
-              device-local but want their memories everywhere, or vice versa. */}
-          <div className="mt-4 pt-4 border-t border-border/50">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm font-medium">memories sync across devices</p>
-                <p className="text-xs text-muted-foreground">
-                  sync your memories (facts, preferences, decisions) across devices
-                </p>
-              </div>
-              <div className="flex items-center gap-3">
-                <div className="flex items-center gap-1.5">
-                  <Switch
-                    id="memories-sync-toggle"
-                    checked={!!settings.memoriesSyncEnabled}
-                    onCheckedChange={async (checked) => {
-                      await updateSettings({ memoriesSyncEnabled: checked });
-                      toast({
-                        title: checked ? "memories sync enabled" : "memories sync disabled",
-                        description: checked
-                          ? "memories will sync across your devices"
-                          : "memories will no longer sync",
-                      });
-                    }}
-                  />
-                  <Label htmlFor="memories-sync-toggle" className="text-xs text-muted-foreground cursor-pointer sr-only">
-                    sync
-                  </Label>
-                </div>
-                {settings.memoriesSyncEnabled && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="text-xs uppercase tracking-wide"
-                    title={
-                      isServerDown
-                        ? "screenpipe server is starting up — try again in a moment"
-                        : undefined
-                    }
-                    disabled={memoriesSyncing || isServerDown}
-                    onClick={async () => {
-                      setMemoriesSyncing(true);
-                      try {
-                        await syncFetchOrThrow("/sync/memories/pull", { method: "POST" });
-                        await syncFetchOrThrow("/sync/memories/push", { method: "POST" });
-                        toast({ title: "memories synced" });
-                      } catch (e) {
-                        reportSyncFailure(e);
-                      } finally {
-                        setMemoriesSyncing(false);
-                      }
-                    }}
-                  >
-                    <RefreshCw className={`h-3 w-3 mr-1 ${memoriesSyncing ? "animate-spin" : ""}`} />
-                    sync now
-                  </Button>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Connection sync — independent toggle. Off by default and kept
-              separate from pipes/memories on purpose: this syncs connected-
-              account credentials (OAuth tokens, API keys), so enabling it is a
-              distinct, informed choice. Credentials are end-to-end encrypted in
-              the sync blob; the server never sees them in plaintext. */}
-          <div className="mt-4 pt-4 border-t border-border/50">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm font-medium">connection sync across devices</p>
-                <p className="text-xs text-muted-foreground">
-                  sync connected accounts (slack, notion…) to your devices — credentials are end-to-end encrypted
-                </p>
-              </div>
-              <div className="flex items-center gap-3">
-                <div className="flex items-center gap-1.5">
-                  <Switch
-                    id="connections-sync-toggle"
-                    checked={!!settings.connectionsSyncEnabled}
-                    onCheckedChange={async (checked) => {
-                      await updateSettings({ connectionsSyncEnabled: checked });
-                      toast({
-                        title: checked ? "connection sync enabled" : "connection sync disabled",
-                        description: checked
-                          ? "connected accounts will sync across your devices"
-                          : "connected accounts will no longer sync",
-                      });
-                    }}
-                  />
-                  <Label htmlFor="connections-sync-toggle" className="text-xs text-muted-foreground cursor-pointer sr-only">
-                    sync
-                  </Label>
-                </div>
-                {settings.connectionsSyncEnabled && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="text-xs uppercase tracking-wide"
-                    title={
-                      isServerDown
-                        ? "screenpipe server is starting up — try again in a moment"
-                        : undefined
-                    }
-                    disabled={connectionsSyncing || isServerDown}
-                    onClick={async () => {
-                      setConnectionsSyncing(true);
-                      try {
-                        await syncFetchOrThrow("/sync/connections/pull", { method: "POST" });
-                        await syncFetchOrThrow("/sync/connections/push", { method: "POST" });
-                        toast({ title: "connections synced" });
-                      } catch (e) {
-                        reportSyncFailure(e);
-                      } finally {
-                        setConnectionsSyncing(false);
-                      }
-                    }}
-                  >
-                    <RefreshCw className={`h-3 w-3 mr-1 ${connectionsSyncing ? "animate-spin" : ""}`} />
-                    sync now
-                  </Button>
-                )}
-              </div>
-            </div>
-          </div>
           </Card>
-          <SyncKeyRecovery
-            visible={showSyncKeyRecovery}
-            onRecovered={() => setShowSyncKeyRecovery(false)}
-          />
           {hasExpiringProfilePlan && (
             <div ref={upgradeCardRef}>
               <BusinessUpgradeCard
@@ -953,7 +827,7 @@ export function AccountSection() {
             <UserCog className="h-10 w-10 text-muted-foreground mb-4" />
             <h3 className="text-lg font-semibold mb-1">Sign in to Screenpipe</h3>
             <p className="text-sm text-muted-foreground mb-6">
-              free account — no credit card required
+              Free account — no credit card required
             </p>
             <Button
               className="w-full max-w-xs bg-foreground text-background hover:bg-background hover:text-foreground transition-colors duration-150"
@@ -976,27 +850,6 @@ export function AccountSection() {
             />
           </div>
 
-          {/* Locked pipe sync toggle — not logged in */}
-          <Card className="p-4 opacity-75">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm font-medium">sync scheduled tasks across devices</p>
-                <p className="text-xs text-muted-foreground">
-                  sync your scheduled tasks & configs to all devices linked to your account
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <Switch disabled checked={false} />
-                <button
-                  onClick={() => focusUpgradeCard("locked-pipe-sync")}
-                  className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full font-medium flex items-center gap-1 hover:bg-primary/20 transition-colors cursor-pointer"
-                >
-                  <Lock className="h-3 w-3" />
-                  Business
-                </button>
-              </div>
-            </div>
-          </Card>
         </>
       ) : (
         /* Logged in, no cloud (Basic plan or free): show active plan + Business upsell */
@@ -1010,15 +863,21 @@ export function AccountSection() {
                   Screenpipe {planDisplayName(subscriptionPlan, isManagedDeployment)}
                 </h3>
                 <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full font-medium">
-                  active
+                  Active
                 </span>
               </div>
               <p className="text-sm text-muted-foreground mt-2">
-                local capture, search &amp; timeline. add cloud sync, cloud AI &amp; 50+
-                integrations with Business below.
+                {isLifetimePlan
+                  ? ui("One-time purchase. Local capture, search & timeline are included.")
+                  : ui("Local capture, search & timeline. Add cross-device sync, frontier AI models & higher limits with Business below.")}
               </p>
 
               <div className="mt-4">
+                {isLifetimePlan && (
+                  <p className="text-sm text-muted-foreground mb-3">
+                    Optional subscriptions
+                  </p>
+                )}
                 <AccountPlanOptions
                   current={accountPlanForEntitlement(subscriptionPlan, true)}
                   entitlementPlan={subscriptionPlan}
@@ -1039,7 +898,7 @@ export function AccountSection() {
                 <h3 className="text-lg font-semibold">Screenpipe Free</h3>
               </div>
               <p className="text-sm text-muted-foreground mt-2">
-                local capture, search &amp; timeline are included. choose a plan
+                Local capture, search &amp; timeline are included. Choose a plan
                 for more AI, longer history, and cloud sync.
               </p>
               <div className="mt-4">
@@ -1063,33 +922,11 @@ export function AccountSection() {
             />
           </div>
 
-          {/* Locked pipe sync toggle — gated to Business (cloud) */}
-          <Card className="p-4 opacity-75">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm font-medium">sync scheduled tasks across devices</p>
-                <p className="text-xs text-muted-foreground">
-                  sync your scheduled tasks & configs to all devices linked to your account
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <Switch disabled checked={false} />
-                <button
-                  onClick={() => focusUpgradeCard("locked-pipe-sync")}
-                  className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full font-medium flex items-center gap-1 hover:bg-primary/20 transition-colors cursor-pointer"
-                >
-                  <Lock className="h-3 w-3" />
-                  Business
-                </button>
-              </div>
-            </div>
-          </Card>
-
           {/* Free-tier note — only for true free (no plan); named plans show the active card above */}
           {!hasNamedPlan && (
             <div className="px-3 py-2 rounded-lg border border-border/50">
               <p className="text-xs text-muted-foreground">
-                <span className="font-medium text-foreground">free tier:</span>{" "}
+                <span className="font-medium text-foreground">Free tier:</span>{" "}
                 local whisper transcription (uses ~2GB RAM)
               </p>
             </div>
@@ -1098,65 +935,122 @@ export function AccountSection() {
         </>
       )}
 
-      {canUseDataSync(appUser) && (
-        <Card className="p-4" data-testid="account-data-sync-setting">
-          <div className="space-y-4">
-            <div className="flex items-center justify-between gap-6">
-              <div>
-                <p className="text-sm font-medium">Data Sync</p>
-                <p className="text-xs text-muted-foreground">
-                  Sync screenpipe data from this device to your account
-                </p>
-              </div>
-              <Switch
-                id="data-sync-toggle"
-                aria-label="Data Sync"
-                checked={settings.dataSyncEnabled ?? false}
-                disabled={dataSyncSaving}
-                onCheckedChange={(checked) => void setDataSyncEnabled(checked)}
-              />
-            </div>
-
-            {settings.dataSyncEnabled && (
-              <div className="space-y-2 border-t border-border/50 pt-4">
-                <Label htmlFor="data-sync-device-name">Device name</Label>
-                <Input
-                  id="data-sync-device-name"
-                  aria-label="Device name"
-                  maxLength={96}
-                  value={settings.dataSyncDeviceName ?? ""}
-                  onChange={(event) =>
-                    void updateSettings({
-                      dataSyncDeviceName: event.currentTarget.value,
-                    })
-                  }
-                />
-                <p className="text-xs text-muted-foreground">
-                  Synced data will be grouped under this name
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  Ask Screenpipe: “What was I doing on {settings.dataSyncDeviceName || "this device"} this morning?”
-                </p>
-                <div className="space-y-1 pt-2">
-                  <p className="text-xs font-medium">Synced devices</p>
-                  {syncedDevices.length === 0 ? (
-                    <p className="text-xs text-muted-foreground">
-                      This device will appear after its first upload
+      {(showPreferenceSync || showHistorySync) && (
+        <AccountDataSyncCard
+          history={showHistorySync ? {
+            enabled: settings.dataSyncEnabled ?? false,
+            saving: dataSyncSaving,
+            error: dataSyncError,
+            onRetry: () => void setDataSyncEnabled(!settings.dataSyncEnabled),
+            onEnabledChange: setDataSyncEnabled,
+            deviceName: settings.dataSyncDeviceName ?? "",
+            onDeviceNameChange: (name) => void updateSettings({ dataSyncDeviceName: name }),
+            devices: syncedDevices,
+            devicesLoading,
+            devicesError,
+            onRetryDevices: () => setDevicesRevision((value) => value + 1),
+            locale: uiLocale,
+            onOpenExternal: openExternalUrl,
+            onConfigureClient: async (client) => {
+              const { installCloudMcp } = await import("@/lib/ai-tools-mcp");
+              await installCloudMcp(client);
+            },
+          } : undefined}
+        >
+          {showPreferenceSync && (
+            <>
+              <div className="space-y-2 border-t pt-4">
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <Label htmlFor="tasks-memories-sync" className="font-sans">
+                      {ui("Tasks and memories")}
+                    </Label>
+                    <p id="tasks-memories-sync-description" className="text-xs text-muted-foreground">
+                      {ui("Sync scheduled tasks, saved facts, preferences, and decisions across devices.")}
                     </p>
-                  ) : (
-                    syncedDevices.map((device) => (
-                      <p
-                        className="text-xs text-muted-foreground"
-                        key={device.device_id}
-                      >
-                        {device.device_name} · last synced{" "}
-                        {new Date(device.last_synced_at).toLocaleString()}
-                      </p>
-                    ))
-                  )}
+                  </div>
+                  <Checkbox
+                    id="tasks-memories-sync"
+                    className="mr-3 mt-1"
+                    aria-describedby="tasks-memories-sync-description"
+                    checked={tasksEnabled === memoriesEnabled ? tasksEnabled : "indeterminate"}
+                    onCheckedChange={(checked) => {
+                      const enabled = checked === true;
+                      void updateSyncPreferences({
+                        pipeSyncEnabled: enabled,
+                        memoriesSyncEnabled: enabled,
+                      });
+                    }}
+                  />
                 </div>
+                <details className="text-xs">
+                  <summary className="w-fit cursor-pointer text-muted-foreground">
+                    {ui("Manage tasks and memories separately")}
+                  </summary>
+                  <div className="mt-3 space-y-3 border-l pl-3">
+                    <SyncPreferenceRow
+                      id="pipe-sync-toggle"
+                      label={ui("Scheduled tasks")}
+                      enabled={tasksEnabled}
+                      onEnabledChange={(checked) => updateSyncPreferences({ pipeSyncEnabled: checked })}
+                      onSync={() => syncPreferenceNow("pipes", ui("Scheduled tasks synced"))}
+                      isServerDown={isServerDown}
+                    />
+                    <SyncPreferenceRow
+                      id="memories-sync-toggle"
+                      label={ui("Memories")}
+                      enabled={memoriesEnabled}
+                      onEnabledChange={(checked) => updateSyncPreferences({ memoriesSyncEnabled: checked })}
+                      onSync={() => syncPreferenceNow("memories", ui("Memories synced"))}
+                      isServerDown={isServerDown}
+                    />
+                  </div>
+                </details>
               </div>
-            )}
+              <div className="border-t pt-4">
+                <SyncPreferenceRow
+                  id="connections-sync-toggle"
+                  label={ui("Connected accounts")}
+                  description={ui("Sync accounts like Slack and Notion across devices. Credentials are end-to-end encrypted.")}
+                  enabled={!!settings.connectionsSyncEnabled}
+                  onEnabledChange={(checked) => updateSyncPreferences({ connectionsSyncEnabled: checked })}
+                  onSync={() => syncPreferenceNow("connections", ui("Connections synced"))}
+                  isServerDown={isServerDown}
+                />
+              </div>
+              <SyncKeyRecovery
+                visible={showSyncKeyRecovery}
+                onRecovered={() => setShowSyncKeyRecovery(false)}
+              />
+            </>
+          )}
+        </AccountDataSyncCard>
+      )}
+      {!businessTeam && !isManagedDeployment && !showPreferenceSync && !showHistorySync && (
+        <Card className="p-4" data-testid="account-data-sync-locked">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <p className="text-sm font-medium">{ui("Data sync")}</p>
+              <p className="text-xs text-muted-foreground">
+                {ui("Sync device history, scheduled tasks, memories, and connected accounts across devices.")}
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label={ui("Explore Business for data sync")}
+              data-testid="locked-data-sync-upgrade-button"
+              onClick={() => {
+                posthog.capture("desktop_upgrade_entry_clicked", {
+                  source: "locked-data-sync",
+                  target_plan: "business",
+                });
+                focusUpgradeCard("locked-data-sync");
+              }}
+              className="flex shrink-0 items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-primary/20"
+            >
+              <Lock className="h-3 w-3" aria-hidden="true" />
+              {ui("Business")}
+            </button>
           </div>
         </Card>
       )}

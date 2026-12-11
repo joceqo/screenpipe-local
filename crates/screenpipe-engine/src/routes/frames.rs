@@ -34,7 +34,10 @@ use tokio::{
 use tokio_util::io::ReaderStream;
 use tracing::{debug, error};
 
-use crate::{server::AppState, video_utils::extract_frame_from_video};
+use crate::{
+    server::AppState,
+    video_utils::{confirmed_missing_video, extract_frame_from_video},
+};
 
 use tokio::time::timeout;
 
@@ -69,6 +72,35 @@ async fn require_frame_history_access(
     {
         if !state.history_access.allows(timestamp, Utc::now()) {
             return Err(history_forbidden());
+        }
+    }
+    Ok(())
+}
+
+async fn require_image_release(
+    state: &Arc<AppState>,
+    frame_id: i64,
+) -> Result<(), (StatusCode, JsonResponse<Value>)> {
+    if state.db.protected_reads_enabled() {
+        let policy = state.db.release_policy().await.map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                JsonResponse(json!({"code":"privacy_pending"})),
+            )
+        })?;
+        if policy.images
+            && !state
+                .db
+                .release_ready("image", &frame_id.to_string())
+                .await
+                .unwrap_or(false)
+        {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                JsonResponse(
+                    json!({"error":"Image privacy processing is pending","code":"privacy_pending","retryable":true}),
+                ),
+            ));
         }
     }
     Ok(())
@@ -588,6 +620,7 @@ pub async fn get_frame_thumbnail(
     Query(query): Query<FrameThumbnailQuery>,
 ) -> Result<Response<Body>, (StatusCode, JsonResponse<Value>)> {
     require_frame_history_access(&state, frame_id).await?;
+    require_image_release(&state, frame_id).await?;
     if !(MIN_THUMBNAIL_WIDTH..=MAX_THUMBNAIL_WIDTH).contains(&query.width) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -728,6 +761,9 @@ async fn thumbnail_for_candidate(
     width: u32,
     quality: u8,
 ) -> anyhow::Result<ThumbnailResult> {
+    require_image_release(state, candidate.frame_id)
+        .await
+        .map_err(|_| anyhow::anyhow!("image privacy processing pending"))?;
     let metadata = tokio::fs::metadata(&candidate.file_path).await?;
     if !metadata.is_file() {
         anyhow::bail!("thumbnail source is not a regular file");
@@ -893,6 +929,19 @@ pub async fn get_frame_data(
     Query(query): Query<FrameDataQuery>,
 ) -> Result<Response<Body>, (StatusCode, JsonResponse<Value>)> {
     require_frame_history_access(&state, frame_id).await?;
+    if let Err(error) = require_image_release(&state, frame_id).await {
+        // Retention can remove the media and its release state together.
+        // Resolve exact missing media without ever serving unreleased pixels.
+        if !query.fallback
+            && matches!(
+                state.db.exact_frame_media_location_absent(frame_id).await,
+                Ok(true)
+            )
+        {
+            return Err(frame_media_unavailable(frame_id));
+        }
+        return Err(error);
+    }
     let start_time = Instant::now();
 
     match timeout(Duration::from_secs(5), async {
@@ -903,7 +952,7 @@ pub async fn get_frame_data(
         // was removed: it only worked on OCR-fallback frames and was a second
         // unreliable path. Screenshot redaction relies on the image model.)
         // Try to get frame from cache if enabled.
-        if let Some(cache) = &state.frame_image_cache {
+        if let Some(cache) = state.frame_image_cache.as_ref().filter(|_| !state.db.protected_reads_enabled()) {
             let cache_result = cache.try_lock();
             match cache_result {
                 Ok(mut cache) => {
@@ -948,155 +997,198 @@ pub async fn get_frame_data(
             }
         }
 
-        // If not in cache or cache disabled, get from database
-        match state.db.get_frame(frame_id).await {
-            Ok(Some((file_path, offset_index, is_snapshot))) => {
-                // Synced frame from another device — no local file exists.
-                // Return metadata (OCR text, app/window context) instead of 410.
-                if file_path.starts_with("cloud://") {
-                    let ocr_text = state
-                        .db
-                        .get_frame_ocr_text_json(frame_id)
-                        .await
-                        .ok()
-                        .flatten();
-                    let timestamp = state.db.get_frame_timestamp(frame_id).await.ok().flatten();
-                    let (acc_text, _) = state
-                        .db
-                        .get_frame_accessibility_data(frame_id)
-                        .await
-                        .unwrap_or((None, None));
+        // Compaction commits the same frame's MP4 location before removing its
+        // JPEG. A reader can hold the old path across that commit. Re-resolve
+        // this exact ID once before classifying a missing file; never borrow
+        // another frame for an exact export.
+        for attempt in 0..2 {
+            return match state.db.get_frame(frame_id).await {
+                Ok(Some((file_path, offset_index, is_snapshot))) => {
+                    if !query.fallback && file_path.is_empty() {
+                        return Err(frame_media_unavailable(frame_id));
+                    }
+                    // Synced frame from another device — no local file exists.
+                    // Return metadata (OCR text, app/window context) instead of 410.
+                    if file_path.starts_with("cloud://") {
+                        let ocr_text = state
+                            .db
+                            .get_frame_ocr_text_json(frame_id)
+                            .await
+                            .ok()
+                            .flatten();
+                        let timestamp = state.db.get_frame_timestamp(frame_id).await.ok().flatten();
+                        let (acc_text, _) = state
+                            .db
+                            .get_frame_accessibility_data(frame_id)
+                            .await
+                            .unwrap_or((None, None));
 
-                    let metadata = json!({
-                        "error": "Frame is on a remote device",
-                        "error_type": "remote_device",
-                        "frame_id": frame_id,
-                        "timestamp": timestamp,
-                        // Neutral name for the frame's text, consistent with the
-                        // rest of the API. `ocr_text` is a deprecated alias.
-                        "text": acc_text,
-                        "ocr_text": ocr_text,
-                        "accessibility_text": acc_text,
-                    });
-                    return Err((StatusCode::NOT_FOUND, JsonResponse(metadata)));
-                }
+                        let metadata = json!({
+                            "error": "Frame is on a remote device",
+                            "error_type": "remote_device",
+                            "frame_id": frame_id,
+                            "timestamp": timestamp,
+                            // Neutral name for the frame's text, consistent with the
+                            // rest of the API. `ocr_text` is a deprecated alias.
+                            "text": acc_text,
+                            "ocr_text": ocr_text,
+                            "accessibility_text": acc_text,
+                        });
+                        return Err((StatusCode::NOT_FOUND, JsonResponse(metadata)));
+                    }
 
-                if is_snapshot {
-                    // Snapshot frame — serve JPEG directly (no ffmpeg needed)
-                    match serve_file(&file_path).await {
-                        Ok(resp) => {
-                            // Cache snapshot path
-                            if let Some(cache) = &state.frame_image_cache {
-                                if let Ok(mut cache) = cache.try_lock() {
-                                    cache.put(frame_id, (file_path.clone(), Instant::now()));
+                    if is_snapshot {
+                        // Snapshot frame — serve JPEG directly (no ffmpeg needed)
+                        match serve_file(&file_path).await {
+                            Ok(resp) => {
+                                // Cache snapshot path
+                                if let Some(cache) = &state.frame_image_cache {
+                                    if let Ok(mut cache) = cache.try_lock() {
+                                        cache.put(frame_id, (file_path.clone(), Instant::now()));
+                                    }
                                 }
+                                debug!(
+                                    "Snapshot frame {} served in {:?}",
+                                    frame_id,
+                                    start_time.elapsed()
+                                );
+                                return Ok(resp);
                             }
-                            debug!(
-                                "Snapshot frame {} served in {:?}",
-                                frame_id,
-                                start_time.elapsed()
-                            );
-                            return Ok(resp);
+                            Err((status, body)) => {
+                                if status != StatusCode::NOT_FOUND {
+                                    return Err((status, JsonResponse(json!({
+                                        "error": "Snapshot could not be read",
+                                        "error_type": "snapshot_read_failed",
+                                        "io_error_kind": body.0.get("io_error_kind"),
+                                        "frame_id": frame_id
+                                    }))));
+                                }
+                                if attempt == 0 {
+                                    continue;
+                                }
+                                if query.fallback {
+                                    if let Some(fallback) = try_nearest_frame(&state, frame_id).await {
+                                        return Ok(fallback);
+                                    }
+                                }
+                                return Err((
+                                    StatusCode::NOT_FOUND,
+                                    JsonResponse(json!({
+                                        "error": "Exact snapshot file is missing after rechecking its location",
+                                        "error_type": "snapshot_missing",
+                                        "frame_id": frame_id
+                                    })),
+                                ));
+                            }
                         }
-                        Err(_) => {
-                            // Snapshot file missing (compacted/deleted) — try nearest frame
+                    }
+
+                    // Legacy video-chunk frame — extract via ffmpeg
+                    match try_extract_and_serve_frame(&state, frame_id, &file_path, offset_index)
+                        .await
+                    {
+                        Ok(response) => {
+                            debug!("Frame {} extracted in {:?}", frame_id, start_time.elapsed());
+                            Ok(response)
+                        }
+                        Err(e) => {
+                            if !query.fallback && confirmed_missing_video(&e) {
+                                if attempt == 0 {
+                                    continue;
+                                }
+                                return Err((
+                                    StatusCode::GONE,
+                                    JsonResponse(json!({
+                                        "error": "Exact video file is missing after rechecking its location",
+                                        "error_type": "video_file_missing",
+                                        "frame_id": frame_id
+                                    })),
+                                ));
+                            }
+                            // Extraction failed — try the nearest valid frame as fallback
                             debug!(
-                                "Snapshot file missing for frame {}, trying nearest frame",
-                                frame_id
+                                "Frame {} extraction failed ({}), trying nearest frame",
+                                frame_id, e
                             );
                             if query.fallback {
                                 if let Some(fallback) = try_nearest_frame(&state, frame_id).await {
                                     return Ok(fallback);
                                 }
                             }
-                            return Err((
-                                StatusCode::NOT_FOUND,
-                                JsonResponse(json!({
-                                    "error": "Snapshot file missing and no nearby frame available",
-                                    "error_type": "snapshot_missing",
-                                    "frame_id": frame_id
-                                })),
-                            ));
-                        }
-                    }
-                }
 
-                // Legacy video-chunk frame — extract via ffmpeg
-                match try_extract_and_serve_frame(&state, frame_id, &file_path, offset_index)
-                    .await
-                {
-                    Ok(response) => {
-                        debug!("Frame {} extracted in {:?}", frame_id, start_time.elapsed());
-                        Ok(response)
-                    }
-                    Err(e) => {
-                        // Extraction failed — try the nearest valid frame as fallback
-                        debug!(
-                            "Frame {} extraction failed ({}), trying nearest frame",
-                            frame_id, e
-                        );
-                        if query.fallback {
-                            if let Some(fallback) = try_nearest_frame(&state, frame_id).await {
-                                return Ok(fallback);
+                            // No fallback found either
+                            let err_str = e.to_string();
+                            if err_str.contains("FFPROBE_NOT_FOUND") {
+                                error!("ffprobe not found — frame extraction will fail for all compacted frames: {}", err_str);
+                                Err((
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    JsonResponse(json!({
+                                        "error": "ffprobe not found - install ffprobe alongside ffmpeg to extract frames from compacted videos",
+                                        "error_type": "ffprobe_not_found",
+                                        "frame_id": frame_id,
+                                        "file_path": file_path,
+                                        "details": err_str
+                                    })),
+                                ))
+                            } else if err_str.contains("VIDEO_CORRUPTED")
+                                || err_str.contains("VIDEO_NOT_FOUND")
+                            {
+                                Err((
+                                    StatusCode::GONE,
+                                    JsonResponse(json!({
+                                        "error": "Frame unavailable - video file corrupted or missing",
+                                        "error_type": "video_corrupted",
+                                        "frame_id": frame_id,
+                                        "file_path": file_path,
+                                        "details": err_str
+                                    })),
+                                ))
+                            } else {
+                                error!("Failed to extract frame {}: {}", frame_id, e);
+                                Err((
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    JsonResponse(json!({
+                                        "error": format!("Failed to extract frame: {}", e),
+                                        "frame_id": frame_id,
+                                        "file_path": file_path
+                                    })),
+                                ))
                             }
                         }
-
-                        // No fallback found either
-                        let err_str = e.to_string();
-                        if err_str.contains("FFPROBE_NOT_FOUND") {
-                            error!("ffprobe not found — frame extraction will fail for all compacted frames: {}", err_str);
-                            Err((
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                JsonResponse(json!({
-                                    "error": "ffprobe not found - install ffprobe alongside ffmpeg to extract frames from compacted videos",
-                                    "error_type": "ffprobe_not_found",
-                                    "frame_id": frame_id,
-                                    "file_path": file_path,
-                                    "details": err_str
-                                })),
-                            ))
-                        } else if err_str.contains("VIDEO_CORRUPTED")
-                            || err_str.contains("VIDEO_NOT_FOUND")
-                        {
-                            Err((
-                                StatusCode::GONE,
-                                JsonResponse(json!({
-                                    "error": "Frame unavailable - video file corrupted or missing",
-                                    "error_type": "video_corrupted",
-                                    "frame_id": frame_id,
-                                    "file_path": file_path,
-                                    "details": err_str
-                                })),
-                            ))
-                        } else {
-                            error!("Failed to extract frame {}: {}", frame_id, e);
-                            Err((
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                JsonResponse(json!({
-                                    "error": format!("Failed to extract frame: {}", e),
-                                    "frame_id": frame_id,
-                                    "file_path": file_path
-                                })),
-                            ))
-                        }
                     }
                 }
-            }
-            Ok(None) => Err((
-                StatusCode::NOT_FOUND,
-                JsonResponse(json!({
-                    "error": "Frame not found",
-                    "frame_id": frame_id
-                })),
-            )),
-            Err(e) => Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                JsonResponse(json!({
-                    "error": format!("Database error: {}", e),
-                    "frame_id": frame_id
-                })),
-            )),
+                Ok(None) => {
+                    // Text privacy can also hide a frame's row even after its
+                    // image is released. A protected lookup alone cannot prove
+                    // deletion.
+                    if !query.fallback
+                        && state.db.protected_reads_enabled()
+                        && !matches!(
+                            state.db.exact_frame_media_location_absent(frame_id).await,
+                            Ok(true)
+                        )
+                    {
+                        return Err((
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            JsonResponse(json!({
+                                "error": "Exact frame location could not be verified",
+                                "code": "privacy_pending",
+                                "retryable": true
+                            })),
+                        ));
+                    }
+                    Err(frame_media_unavailable(frame_id))
+                }
+                Err(e) => Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    JsonResponse(json!({
+                        "error": format!("Database error: {}", e),
+                        "frame_id": frame_id
+                    })),
+                )),
+            };
         }
+        unreachable!("the second exact-frame lookup returns a result")
     })
     .await
     {
@@ -1112,6 +1204,17 @@ pub async fn get_frame_data(
             ))
         }
     }
+}
+
+fn frame_media_unavailable(frame_id: i64) -> (StatusCode, JsonResponse<Value>) {
+    (
+        StatusCode::NOT_FOUND,
+        JsonResponse(json!({
+            "error": "Frame has no available media location",
+            "error_type": "frame_media_unavailable",
+            "frame_id": frame_id
+        })),
+    )
 }
 
 /// Query parameters for finding the next valid frame
@@ -1167,6 +1270,9 @@ async fn try_nearest_frame(state: &Arc<AppState>, frame_id: i64) -> Option<Respo
         };
 
         for (candidate_id, file_path, offset_index, _timestamp, is_snapshot) in candidates {
+            if require_image_release(state, candidate_id).await.is_err() {
+                continue;
+            }
             if is_snapshot {
                 // Snapshot frame — only serve regular files.
                 if matches!(tokio::fs::metadata(&file_path).await, Ok(metadata) if metadata.is_file())
@@ -1368,12 +1474,20 @@ pub struct FrameContextResponse {
     pub text_source: String,
 }
 
+#[derive(OaSchema, Deserialize, Default)]
+pub struct FrameContextQuery {
+    /// Include icon-only controls and structural ancestors for automation.
+    /// The default reading view keeps its compact text-bearing nodes.
+    pub include_empty: Option<bool>,
+}
+
 /// Get frame context: accessibility text, tree nodes, and extracted URLs.
 /// Falls back to OCR data for legacy frames without accessibility data.
 #[oasgen]
 pub async fn get_frame_context(
     State(state): State<Arc<AppState>>,
     Path(frame_id): Path<i64>,
+    Query(query): Query<FrameContextQuery>,
 ) -> Result<JsonResponse<FrameContextResponse>, (StatusCode, JsonResponse<Value>)> {
     require_frame_history_access(&state, frame_id).await?;
     // Try to get accessibility data; gracefully handle missing columns (pre-migration DBs)
@@ -1409,7 +1523,7 @@ pub async fn get_frame_context(
                         .to_string();
                     let depth = node_val.get("depth").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
 
-                    if !text.is_empty() {
+                    if !text.is_empty() || query.include_empty.unwrap_or(false) {
                         let bounds = node_val.get("bounds").and_then(|b| {
                             Some(AccessibilityNodeBounds {
                                 left: b.get("left")?.as_f64()? as f32,
@@ -1742,6 +1856,7 @@ pub async fn run_frame_ocr(
     Query(params): Query<FrameOcrQuery>,
 ) -> Result<JsonResponse<FrameTextResponse>, (StatusCode, JsonResponse<Value>)> {
     require_frame_history_access(&state, frame_id).await?;
+    require_image_release(&state, frame_id).await?;
     // Check if OCR data already exists — avoid redundant work
     match state.db.get_frame_text_positions(frame_id).await {
         Ok(existing) if !existing.is_empty() => {
@@ -1957,7 +2072,10 @@ pub(crate) async fn serve_file(path: &str) -> Result<Response, (StatusCode, Json
             };
             Err((
                 status,
-                JsonResponse(json!({"error": format!("Failed to open file: {}", e)})),
+                JsonResponse(json!({
+                    "error": format!("Failed to open file: {}", e),
+                    "io_error_kind": format!("{:?}", e.kind())
+                })),
             ))
         }
     }

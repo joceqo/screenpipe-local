@@ -5,38 +5,41 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Building2, CreditCard, Download, KeyRound, LogIn, RefreshCw } from "lucide-react";
+import { Building2, CreditCard, LogIn, RefreshCw } from "lucide-react";
 import posthog from "posthog-js";
 import { open as openUrl } from "@tauri-apps/plugin-shell";
-import {
-  arch as getOsArch,
-  platform as getOsPlatform,
-} from "@tauri-apps/plugin-os";
 import { Button } from "@/components/ui/button";
+import { AlertDialog, AlertDialogContent, AlertDialogDescription, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import {
   AppUser,
-  ENTERPRISE_BUILDS_URL,
-  ENTERPRISE_DOWNLOAD_URL,
+  BUSINESS_RECORDING_UPGRADE_URL,
+  getDeviceLimitStatus,
   getEnterpriseAccount,
   getLocalPlanPolicy,
+  getOrgSeatAvailable,
   getPaidPlanPolicyDeadlineMs,
   hasAppEntitlement,
-  hasConsumerAppSubscription,
   isDevBillingBypassEnabled,
   isDevLoginSkipEnabled,
   isDevLoginEnabled,
+  isDeviceLimitExceeded,
   isTokenHydrationCandidate,
   isTokenHydrationPending,
   needsAppEntitlementRefresh,
   normalizePlanLabel,
   PRICING_URL,
+  TEAM_SEAT_REQUEST_URL,
   TOKEN_HYDRATION_GRACE_MS,
 } from "@/lib/app-entitlement";
 import { useSettings } from "@/lib/hooks/use-settings";
 import { useManagedPolicy } from "@/lib/hooks/use-managed-policy";
+import { invalidateEnterpriseBuildStatus } from "@/lib/hooks/use-is-enterprise-build";
 import { isPrimaryWindow } from "@/lib/utils/is-primary-window";
 import { commands } from "@/lib/utils/tauri";
-import { EnterpriseLicensePrompt } from "@/components/enterprise-license-prompt";
+import { SwitchToPersonalAccount } from "@/components/switch-to-personal-account";
+import { StartupLoader } from "@/components/startup-loader";
+import { useGT } from "gt-react";
+
 
 const E2E_ACCOUNT_USER_KEY = "screenpipe_e2e_account_user";
 const E2E_ACCOUNT_USER_EVENT = "screenpipe-e2e-seed-account-user";
@@ -51,30 +54,8 @@ export type StartupAuthenticationStatus =
   | "logged_out"
   | "not_required";
 
-function getDownloadPlatform(): string | null {
-  try {
-    const os = getOsPlatform();
-    if (os === "windows")
-      return getOsArch() === "aarch64" ? "windows-arm" : "windows";
-    if (os === "macos")
-      return getOsArch() === "aarch64" ? "macos-arm" : "macos-intel";
-    if (os === "linux") return "linux";
-  } catch {}
-  return null;
-}
-
-function getEnterpriseDownloadUrl() {
-  try {
-    const url = new URL(ENTERPRISE_DOWNLOAD_URL);
-    url.searchParams.set("token", "verified");
-    url.searchParams.set("channel", "enterprise");
-    const platform = getDownloadPlatform();
-    if (platform) url.searchParams.set("platform", platform);
-    return url.toString();
-  } catch {
-    return ENTERPRISE_BUILDS_URL;
-  }
-}
+export const StartupAuthenticationContext =
+  React.createContext<StartupAuthenticationStatus>("authenticated");
 
 function EntitlementShell({
   title,
@@ -89,8 +70,8 @@ function EntitlementShell({
     <div className="min-h-screen w-full bg-background text-foreground flex items-center justify-center px-6">
       <div className="w-full max-w-[440px] border border-border bg-background px-8 py-7 shadow-sm">
         <div className="mb-7">
-          <p className="font-mono text-[10px] uppercase tracking-[0.28em] text-muted-foreground">
-            screenpipe
+          <p className="font-mono text-[10px] normal-case tracking-[0.28em] text-muted-foreground">
+            Screenpipe
           </p>
           <h1 className="mt-3 text-2xl font-semibold tracking-tight">
             {title}
@@ -112,6 +93,8 @@ export function AppEntitlementGate({
   children: React.ReactNode;
   authenticationStatus?: StartupAuthenticationStatus;
 }) {
+
+  const ui = useGT();
   const { settings, updateSettings, loadUser, isSettingsLoaded } =
     useSettings();
   const {
@@ -122,19 +105,19 @@ export function AppEntitlementGate({
     authenticationError,
     isManagedAuthenticated,
     selectAuthenticationMethod,
-    submitLicenseKey,
-    policy: managedPolicy,
+    retryRecordingAuthorization,
   } = useManagedPolicy();
-  // When the org policy requires account sign-in, the license key can't
-  // authenticate — don't offer it. Best-effort: known from the last fetched
-  // or cached policy, and always known right after a key was refused.
-  const licenseKeyAllowed = !managedPolicy?.requireAccountLogin;
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [seatRequestSubmitting, setSeatRequestSubmitting] = useState(false);
+  const [seatRequestSent, setSeatRequestSent] = useState(false);
+  const [seatRequestError, setSeatRequestError] = useState<string | null>(null);
+  const [isClaimingDevice, setIsClaimingDevice] = useState(false);
   const [devToken, setDevToken] = useState("");
   const [devSubmitting, setDevSubmitting] = useState(false);
   const [devError, setDevError] = useState<string | null>(null);
   const stoppedForGateRef = useRef(false);
+  const businessUpgradeButtonRef = useRef<HTMLButtonElement>(null);
   const recorderStoppedByGateRef = useRef(false);
   const prevGateRef = useRef<boolean | null>(null);
   const prevEnterpriseAuthenticatedRef = useRef<boolean | null>(null);
@@ -156,12 +139,19 @@ export function AppEntitlementGate({
   // them; computing it last could observe "expired" after they observed paid.
   const paidPolicyDeadlineMs = getPaidPlanPolicyDeadlineMs(user, Date.now());
   const isEntitled = hasAppEntitlement(user);
-  const hasConsumerSubscription = hasConsumerAppSubscription(user);
   const localPlanPolicy = getLocalPlanPolicy(user);
   const needsRefresh = needsAppEntitlementRefresh(user);
   const enterpriseAccount = getEnterpriseAccount(user);
+  const orgSeatAvailable = getOrgSeatAvailable(user);
+  const deviceLimitStatus = getDeviceLimitStatus(user);
+  const deviceLimitExceeded = isDeviceLimitExceeded(user);
   const isOnboardingRoute =
     typeof window !== "undefined" && window.location.pathname === "/onboarding";
+
+  useEffect(() => {
+    setSeatRequestSent(orgSeatAvailable?.request_status === "pending");
+    setSeatRequestError(null);
+  }, [orgSeatAvailable?.team_id, orgSeatAvailable?.license_id, orgSeatAvailable?.request_status]);
 
   // loadUser is re-created on every render (it is NOT memoized), so the
   // background re-verify poll below can't depend on its identity without
@@ -243,8 +233,13 @@ export function AppEntitlementGate({
   // read failure, getCloudToken() may return nothing while verified plan truth
   // remains in store.bin. Keep retrying locally, but gate unknown evidence
   // immediately so restarting the webview cannot reset an access grace period.
+  // A device key can authorize managed recording independently of the
+  // person using the desktop. Opening the desktop still requires a session.
+  const needsManagedAccountSession =
+    isManagedDeployment && isManagedAuthenticated && !user?.token;
   const shouldGateForEnterpriseLogin =
-    isManagedDeployment && authenticationState === "account";
+    isManagedDeployment &&
+    (authenticationState === "account" || needsManagedAccountSession);
   const shouldGateForConsumerLogin =
     !devBypass &&
     !devLoginSkip &&
@@ -262,19 +257,45 @@ export function AppEntitlementGate({
     !devLoginSkip &&
     !isManagedDeployment &&
     Boolean(user?.token) &&
-    enterpriseAccount?.requires_enterprise_app === true &&
-    (!hasConsumerSubscription ||
-      enterpriseAccount.restrict_consumer_build_access === true);
+    enterpriseAccount?.requires_enterprise_app === true;
+  const shouldGateForOrgSeat =
+    !devBypass &&
+    !devLoginSkip &&
+    !isManagedDeployment &&
+    Boolean(user?.token) &&
+    !shouldGateForEnterpriseApp &&
+    localPlanPolicy === "verified-free" &&
+    Boolean(orgSeatAvailable);
+  const shouldGateForDeviceLimit =
+    !devBypass &&
+    !devLoginSkip &&
+    !isManagedDeployment &&
+    Boolean(user?.token) &&
+    !shouldGateForEnterpriseApp &&
+    deviceLimitExceeded;
+  const shouldGateForBasicDomain =
+    !devBypass && !devLoginSkip && !isManagedDeployment &&
+    Boolean(user?.token) && !shouldGateForEnterpriseApp &&
+    user?.subscription_plan === "standard" &&
+    user.recording_block_reason === "basic_domain_limit";
   const shouldGateForEntitlement = shouldGateForUnknownConsumerPolicy;
+  // Onboarding owns ordinary consumer sign-in and Enterprise-build auth.
+  // Once build detection confirms this is the consumer app, however, a
+  // restricted enterprise member or a shadow-seat corporate signup must not
+  // advance into standalone consumer setup.
   const shouldGate = authenticationStatus === "not_required"
     ? false
     : isOnboardingRoute
-    ? false
+    ? isManagedDeploymentResolved &&
+      (shouldGateForEnterpriseApp || shouldGateForOrgSeat || shouldGateForBasicDomain)
     : !isManagedDeploymentResolved
       ? true
       : isManagedDeployment
-        ? !isManagedAuthenticated
+        ? !isManagedAuthenticated || needsManagedAccountSession
         : shouldGateForEnterpriseApp ||
+          shouldGateForOrgSeat ||
+          shouldGateForBasicDomain ||
+          shouldGateForDeviceLimit ||
           shouldGateForConsumerLogin ||
           shouldGateForUnknownConsumerPolicy;
   const enterpriseAuthenticationPending =
@@ -330,9 +351,13 @@ export function AppEntitlementGate({
         ? "enterprise_login_required"
         : shouldGateForEnterpriseApp
           ? "enterprise_app_required"
-          : shouldGateForConsumerLogin
-            ? "consumer_login_required"
-            : "plan_verification_required",
+          : shouldGateForOrgSeat
+            ? "org_seat_available"
+            : shouldGateForDeviceLimit
+              ? "device_limit_exceeded"
+              : shouldGateForConsumerLogin
+                ? "consumer_login_required"
+                : "plan_verification_required",
       plan: user?.subscription_plan ?? null,
       app_entitled: user?.app_entitled ?? null,
       // Diagnostics for the enterprise post-update loop (SCR-132).
@@ -342,7 +367,11 @@ export function AppEntitlementGate({
         ? "enterprise_login"
         : shouldGateForEnterpriseApp
           ? "enterprise_app"
-          : "entitlement",
+          : shouldGateForOrgSeat
+            ? "org_seat"
+            : shouldGateForDeviceLimit
+              ? "device_limit"
+              : "entitlement",
     });
   }, [
     isSettingsLoaded,
@@ -351,6 +380,8 @@ export function AppEntitlementGate({
     shouldGateForConsumerLogin,
     shouldGateForUnknownConsumerPolicy,
     shouldGateForEnterpriseApp,
+    shouldGateForOrgSeat,
+    shouldGateForDeviceLimit,
     isManagedDeployment,
     authenticationStatus,
     enterpriseAuthenticationPending,
@@ -395,15 +426,18 @@ export function AppEntitlementGate({
     // "checking access" shell, but that transient state must never stop the
     // recorder. Otherwise opening the overlay can tear down the local API just
     // before the consumer/enterprise result arrives.
-    if (!isSettingsLoaded || !isManagedDeploymentResolved) return;
+    if (
+      !isSettingsLoaded ||
+      !isManagedDeploymentResolved ||
+      isManagedDeployment
+    )
+      return;
     if (!shouldGate) {
       stoppedForGateRef.current = false;
       return;
     }
-    // Enterprise credentials are restored asynchronously in every webview.
-    // `checking` means "verification in progress", not "access denied". The
-    // old behavior stopped the recorder here, then failed to resume because an
-    // already-entitled enterprise account never flips `isEntitled` false→true.
+    // Consumer credentials are restored asynchronously in every webview.
+    // `checking` means "verification in progress", not "access denied".
     if (enterpriseAuthenticationPending) return;
     // Only the primary content window owns recorder lifecycle. Search, overlay,
     // notification, and settings webviews still render the gate but must never
@@ -459,6 +493,37 @@ export function AppEntitlementGate({
     }
   }, [loadUser, user?.token]);
 
+  // Long-running Basic sessions must also learn about a new domain decision.
+  // The gated state uses the existing bounded upgrade retry below instead.
+  useEffect(() => {
+    const token = user?.token;
+    if (!isSettingsLoaded || shouldGate || isManagedDeployment || devBypass ||
+        !token || user?.subscription_plan !== "standard" || !isPrimaryWindow()) return;
+    const timer = setInterval(() => {
+      void loadUserRef.current(token).catch(() => {});
+    }, 5 * 60_000);
+    return () => clearInterval(timer);
+  }, [devBypass, isManagedDeployment, isSettingsLoaded, shouldGate, user?.subscription_plan, user?.token]);
+
+  const claimThisDevice = useCallback(async () => {
+    const token = user?.token;
+    if (!token) return;
+    setIsClaimingDevice(true);
+    setRefreshError(null);
+    try {
+      await loadUser(token, false, { claimDevice: true });
+      posthog.capture("app_entitlement_device_claimed", {
+        plan: user?.subscription_plan ?? null,
+        limit: deviceLimitStatus?.limit ?? null,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "could not activate this device";
+      setRefreshError(message);
+    } finally {
+      setIsClaimingDevice(false);
+    }
+  }, [deviceLimitStatus?.limit, loadUser, user?.subscription_plan, user?.token]);
+
   const useDifferentAccount = useCallback(async () => {
     await updateSettings({ user: null as any });
     try {
@@ -474,13 +539,37 @@ export function AppEntitlementGate({
     commands.openLoginWindow(true, null);
   }, [updateSettings]);
 
-  const downloadEnterpriseApp = useCallback(() => {
-    const url = getEnterpriseDownloadUrl();
-    posthog.capture("app_entitlement_enterprise_download_clicked", {
-      org_name: enterpriseAccount?.org_name ?? null,
-    });
-    openUrl(url).catch(() => window.open(url, "_blank"));
-  }, [enterpriseAccount?.org_name]);
+  const requestOrgSeat = useCallback(async () => {
+    const token = user?.token;
+    if (!token) return;
+    setSeatRequestSubmitting(true);
+    setSeatRequestError(null);
+    try {
+      const response = await fetch(TEAM_SEAT_REQUEST_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw new Error(body?.error || `request failed (${response.status})`);
+      }
+      setSeatRequestSent(true);
+      posthog.capture("app_entitlement_org_seat_requested", {
+        org_name: orgSeatAvailable?.org_name ?? null,
+        domain: orgSeatAvailable?.domain ?? null,
+      });
+      await loadUser(token, false).catch(() => {});
+    } catch (err) {
+      setSeatRequestError(
+        err instanceof Error ? err.message : "could not send seat request",
+      );
+    } finally {
+      setSeatRequestSubmitting(false);
+    }
+  }, [loadUser, orgSeatAvailable?.domain, orgSeatAvailable?.org_name, user?.token]);
 
   // Dev/preview only: deep links do not reach the `bun tauri dev` binary on
   // macOS, so paste the login token (or the whole screenpipe://...api_key=...
@@ -522,8 +611,9 @@ export function AppEntitlementGate({
     // signed in, and gated *specifically* on a missing entitlement — not on a
     // required enterprise login (no token), and not while failing open on a
     // transient token loss (that path has its own re-hydration loop above).
-    if (!isSettingsLoaded || devBypass || !shouldGate || isEntitled) return;
-    if (!user?.token || !shouldGateForEntitlement) return;
+    if (!isSettingsLoaded || devBypass || !shouldGate) return;
+    if (!user?.token || (!shouldGateForBasicDomain && (isEntitled || !shouldGateForEntitlement))) return;
+    if (shouldGateForBasicDomain && !isPrimaryWindow()) return;
     const token = user.token;
 
     let cancelled = false;
@@ -571,6 +661,7 @@ export function AppEntitlementGate({
     isEntitled,
     user?.token,
     shouldGateForEntitlement,
+    shouldGateForBasicDomain,
   ]);
 
   // Resume capture when a mandatory login/app-routing gate clears. Consumer
@@ -600,9 +691,8 @@ export function AppEntitlementGate({
     })();
   }, []);
 
-  // A genuine enterprise gate (missing/invalid account or key) is allowed to
-  // stop capture. If the user then authenticates successfully, resume even
-  // though their paid entitlement was already true before the gate appeared.
+  // Report access recovery, but leave Enterprise capture startup to native
+  // verification so hiding or destroying this webview cannot abandon it.
   useEffect(() => {
     if (!isSettingsLoaded || !isManagedDeployment) {
       prevEnterpriseAuthenticatedRef.current = null;
@@ -611,21 +701,20 @@ export function AppEntitlementGate({
     const previouslyAuthenticated = prevEnterpriseAuthenticatedRef.current;
     prevEnterpriseAuthenticatedRef.current = isManagedAuthenticated;
     if (previouslyAuthenticated !== false || !isManagedAuthenticated) return;
-    if (!recorderStoppedByGateRef.current) return;
     posthog.capture("enterprise_auth_recording_restored", {
       authentication_state: authenticationState,
     });
-    resumeRecordingAfterGate(true);
+    // Native credential verification owns Enterprise capture startup. A
+    // webview restart here can race it, or disappear halfway through stop/start.
   }, [
     authenticationState,
     isManagedDeployment,
     isManagedAuthenticated,
     isSettingsLoaded,
-    resumeRecordingAfterGate,
   ]);
 
   useEffect(() => {
-    if (!isSettingsLoaded || devBypass) return;
+    if (!isSettingsLoaded || devBypass || isManagedDeployment) return;
     if (skipNextResumeForE2ESeedRef.current) {
       prevGateRef.current = shouldGate;
       if (!shouldGate) skipNextResumeForE2ESeedRef.current = false;
@@ -641,6 +730,7 @@ export function AppEntitlementGate({
   }, [
     devBypass,
     isSettingsLoaded,
+    isManagedDeployment,
     resumeRecordingAfterGate,
     shouldGate,
     user?.subscription_plan,
@@ -648,8 +738,8 @@ export function AppEntitlementGate({
 
   const devLoginBlock = isDevLoginEnabled() ? (
     <div className="mt-5 border-t border-border pt-4">
-      <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-muted-foreground mb-2">
-        dev login
+      <p className="font-mono text-[10px] normal-case tracking-[0.2em] text-muted-foreground mb-2">
+        Dev login
       </p>
       <input
         value={devToken}
@@ -657,7 +747,7 @@ export function AppEntitlementGate({
         onKeyDown={(e) => {
           if (e.key === "Enter") void devLogin();
         }}
-        placeholder="paste token or screenpipe://…api_key=…"
+        placeholder={ui("paste token or screenpipe://…api_key=…")}
         spellCheck={false}
         className="w-full border border-border bg-background px-3 py-2 font-mono text-[11px] outline-none focus:border-foreground"
       />
@@ -667,7 +757,7 @@ export function AppEntitlementGate({
         className="mt-2 w-full"
         disabled={devSubmitting || !devToken.trim()}
       >
-        {devSubmitting ? "signing in…" : "dev sign in"}
+        {devSubmitting ? ui("Signing in…") : ui("Dev sign in")}
       </Button>
       {devError && (
         <p className="mt-1 font-mono text-[11px] leading-5 text-destructive">
@@ -679,62 +769,60 @@ export function AppEntitlementGate({
 
   if (!isSettingsLoaded) {
     return (
-      <EntitlementShell
-        title="loading"
-        description="checking local settings before starting screenpipe."
-      >
-        <div className="h-10 w-full animate-pulse bg-muted" />
-      </EntitlementShell>
+      <StartupLoader
+        label={ui("Starting Screenpipe…")}
+        vision={ui("Turn what people know into what computers can scale")}
+      />
     );
   }
 
   if (!shouldGate) {
-    return <>{children}</>;
+    return (
+      <StartupAuthenticationContext.Provider value={authenticationStatus}>
+        {children}
+      </StartupAuthenticationContext.Provider>
+    );
   }
 
   if (!isManagedDeploymentResolved) {
     if (managedDeploymentResolutionError) {
       return (
         <EntitlementShell
-          title="couldn't check access"
-          description="screenpipe could not confirm which build is installed. it will retry automatically."
+          title={ui("Couldn't check access")}
+          description={ui("Screenpipe could not confirm which build is installed. It will retry automatically.")}
         >
           <Button
             onClick={() => window.location.reload()}
             variant="secondary"
             className="w-full"
           >
-            reload and retry
+            Reload and retry
           </Button>
         </EntitlementShell>
       );
     }
     return (
-      <EntitlementShell
-        title="checking access"
-        description="checking which screenpipe build is installed on this device."
-      >
-        <div className="h-10 w-full animate-pulse bg-muted" />
-      </EntitlementShell>
+      <StartupLoader
+        label={ui("Starting Screenpipe…")}
+        vision={ui("Turn what people know into what computers can scale")}
+      />
     );
   }
 
   if (isManagedDeployment && authenticationState === "checking") {
     return (
-      <EntitlementShell
-        title="checking enterprise access"
-        description="checking this device for an existing account or enterprise key."
-      >
-        <div className="h-10 w-full animate-pulse bg-muted" />
-      </EntitlementShell>
+      <StartupLoader
+        label={ui("Starting Screenpipe…")}
+        vision={ui("Turn what people know into what computers can scale")}
+      />
     );
   }
 
-  if (isManagedDeployment && authenticationState === "choice") {
+  if (isManagedDeployment && (authenticationState === "choice" || authenticationState === "license_key")) {
     return (
       <EntitlementShell
-        title="enterprise access"
-        description="use your organization account or the enterprise key provided by your administrator."
+        title={ui("Enterprise access")}
+        description={ui("Sign in with your workspace account.")}
       >
         <div className="flex flex-col gap-3">
           <Button
@@ -745,70 +833,42 @@ export function AppEntitlementGate({
             className="w-full gap-2"
           >
             <LogIn className="h-4 w-4" />
-            sign in with enterprise account
+            Sign in
           </Button>
-          {licenseKeyAllowed && (
-            <Button
-              onClick={() => selectAuthenticationMethod("license_key")}
-              variant="outline"
-              className="w-full gap-2"
-            >
-              <KeyRound className="h-4 w-4" />
-              use enterprise key
-            </Button>
-          )}
+          <SwitchToPersonalAccount />
         </div>
         {devLoginBlock}
       </EntitlementShell>
     );
   }
 
-  if (isManagedDeployment && authenticationState === "license_key") {
-    return (
-      <EntitlementShell
-        title="enterprise key"
-        description={authenticationError || "enter the key provided by your administrator."}
-      >
-        <EnterpriseLicensePrompt
-          embedded
-          onSubmit={submitLicenseKey}
-          onSignIn={() => {
-            selectAuthenticationMethod("account");
-            openLogin();
-          }}
-        />
-      </EntitlementShell>
-    );
-  }
-
   if (isManagedDeployment && shouldGateForEnterpriseLogin) {
     const signedIn = Boolean(user?.token);
+    const retry = signedIn ? retryRecordingAuthorization : null;
     return (
       <EntitlementShell
-        title={signedIn ? "account not authorized" : "sign in required"}
+        title={retry ? ui("Couldn’t enable recording") : signedIn ? ui("Account not authorized") : ui("Sign in required")}
         description={
           authenticationError ||
-          "sign in with an account associated with the enterprise organization."
+          ui("Sign in with an account associated with the enterprise organization.")
         }
       >
         <div className="flex flex-col gap-3">
+          {retry && (
+            <Button onClick={retry} className="w-full gap-2">
+              <RefreshCw className="h-4 w-4" />
+              {ui("Retry recording setup")}
+            </Button>
+          )}
           <Button
+            variant={retry ? "outline" : "default"}
             onClick={signedIn ? useDifferentAccount : openLogin}
             className="w-full gap-2"
           >
             <LogIn className="h-4 w-4" />
-            {signedIn ? "use different account" : "sign in"}
+            {signedIn ? ui("Use different account") : ui("Sign in")}
           </Button>
-          {licenseKeyAllowed && (
-            <Button
-              onClick={() => selectAuthenticationMethod("license_key")}
-              variant="outline"
-              className="w-full gap-2"
-            >
-              <KeyRound className="h-4 w-4" />
-              use enterprise key
-            </Button>
-          )}
+          <SwitchToPersonalAccount />
         </div>
         {devLoginBlock}
       </EntitlementShell>
@@ -818,33 +878,173 @@ export function AppEntitlementGate({
   if (shouldGateForEnterpriseApp) {
     return (
       <EntitlementShell
-        title="enterprise app required"
-        description={`${email} belongs to ${enterpriseOrgName}. download the screenpipe enterprise app so this device follows workspace policy and uploads to your org storage.`}
+        title={ui("Workspace access required")}
+        description={ui("{value1} belongs to {value2}. Screenpipe is verifying your workspace’s recording and upload policies.", { value1: email, value2: enterpriseOrgName })}
       >
         <div className="flex flex-col gap-3">
-          <Button onClick={downloadEnterpriseApp} className="w-full gap-2">
-            <Download className="h-4 w-4" />
-            download enterprise app
-          </Button>
           <Button
-            onClick={() =>
-              openUrl(ENTERPRISE_BUILDS_URL).catch(() =>
-                window.open(ENTERPRISE_BUILDS_URL, "_blank"),
-              )
-            }
-            variant="outline"
+            onClick={() => {
+              invalidateEnterpriseBuildStatus();
+              void refreshUser();
+            }}
+            disabled={isRefreshing}
             className="w-full gap-2"
           >
-            <Building2 className="h-4 w-4" />
-            open enterprise builds
+            <RefreshCw className="h-4 w-4" />
+            {ui("Refresh workspace access")}
+          </Button>
+          {refreshError && (
+            <p role="alert" className="text-xs text-destructive">
+              {refreshError}
+            </p>
+          )}
+          <Button
+            onClick={useDifferentAccount}
+            variant="ghost"
+            className="w-full"
+          >
+            Use different account
+          </Button>
+        </div>
+        {devLoginBlock}
+      </EntitlementShell>
+    );
+  }
+
+  if (shouldGateForOrgSeat && orgSeatAvailable) {
+    const targetOrgName =
+      orgSeatAvailable.org_name || orgSeatAvailable.domain || "your organization";
+    return (
+      <EntitlementShell
+        title={
+          seatRequestSent
+            ? ui("Seat request sent")
+            : ui("Your team is already on Screenpipe")
+        }
+        description={
+          seatRequestSent
+            ? ui(
+                "We notified your {value1} admin about {value2}. Once they invite you, click Refresh access to unlock Screenpipe.",
+                { value1: targetOrgName, value2: email },
+              )
+            : ui(
+                "{value1} belongs to {value2}. Request a seat from your admin instead of starting a standalone free account.",
+                { value1: email, value2: targetOrgName },
+              )
+        }
+      >
+        <div className="flex flex-col gap-3">
+          {!seatRequestSent && (
+            <Button
+              onClick={() => void requestOrgSeat()}
+              disabled={seatRequestSubmitting}
+              className="w-full gap-2"
+            >
+              <Building2 className="h-4 w-4" />
+              {seatRequestSubmitting
+                ? ui("Sending request…")
+                : ui("Request a seat from your admin")}
+            </Button>
+          )}
+          <Button
+            onClick={() => void refreshUser()}
+            variant={seatRequestSent ? "default" : "outline"}
+            disabled={isRefreshing}
+            className="w-full gap-2"
+          >
+            <RefreshCw className={`h-4 w-4 ${isRefreshing ? "animate-spin" : ""}`} />
+            {isRefreshing ? ui("Checking…") : ui("Refresh access")}
           </Button>
           <Button
             onClick={useDifferentAccount}
             variant="ghost"
             className="w-full"
           >
-            use different account
+            {ui("Use different account")}
           </Button>
+          {(seatRequestError || refreshError) && (
+            <p className="font-mono text-[11px] leading-5 text-destructive">
+              {seatRequestError || refreshError}
+            </p>
+          )}
+        </div>
+        {devLoginBlock}
+      </EntitlementShell>
+    );
+  }
+
+  if (shouldGateForBasicDomain) {
+    return (
+      <div className="min-h-screen bg-background">
+        <AlertDialog open>
+          <AlertDialogContent
+            className="w-[calc(100%-2rem)] max-w-[420px] gap-5"
+            onEscapeKeyDown={(event) => event.preventDefault()}
+            onOpenAutoFocus={(event) => {
+              event.preventDefault();
+              businessUpgradeButtonRef.current?.focus();
+            }}
+          >
+            <div className="space-y-2">
+              <p className="font-mono text-xs text-muted-foreground">{ui("Recording paused")}</p>
+              <AlertDialogTitle>{ui("Upgrade to Business to keep recording")}</AlertDialogTitle>
+              <AlertDialogDescription>
+                {ui("Personal supports up to five people per work email domain. Your existing recordings are safe. Upgrade this account to Business to resume recording.")}
+              </AlertDialogDescription>
+            </div>
+            <div className="flex flex-col gap-2">
+              <Button ref={businessUpgradeButtonRef} onClick={() => {
+                openUrl(BUSINESS_RECORDING_UPGRADE_URL).catch(() => window.open(BUSINESS_RECORDING_UPGRADE_URL, "_blank"));
+              }}>{ui("Upgrade to Business")}</Button>
+              <Button variant="outline" disabled={isRefreshing} onClick={() => void refreshUser()}>
+                {isRefreshing ? ui("Checking…") : ui("Refresh access")}
+              </Button>
+              {refreshError && <p role="alert" className="text-sm text-destructive">{ui("Couldn’t verify access. Try again.")}</p>}
+            </div>
+          </AlertDialogContent>
+        </AlertDialog>
+      </div>
+    );
+  }
+
+  if (shouldGateForDeviceLimit) {
+    const deviceLimit = deviceLimitStatus?.limit ?? 1;
+    const deviceNoun = deviceLimit === 1 ? "active device" : "active devices";
+    return (
+      <EntitlementShell
+        title={ui("Device limit reached")}
+        description={ui(
+          "Your {value1} plan includes {value2} {value3}. Screenpipe is active on another device, so capture is paused here.",
+          { value1: planLabel, value2: String(deviceLimit), value3: deviceNoun },
+        )}
+      >
+        <div className="flex flex-col gap-3">
+          <Button onClick={openPricing} className="w-full gap-2">
+            <CreditCard className="h-4 w-4" />
+            {ui("Upgrade plan")}
+          </Button>
+          <Button
+            onClick={() => void claimThisDevice()}
+            variant="outline"
+            disabled={isClaimingDevice || isRefreshing}
+            className="w-full gap-2"
+          >
+            <RefreshCw className={`h-4 w-4 ${isClaimingDevice ? "animate-spin" : ""}`} />
+            {isClaimingDevice ? ui("Switching device…") : ui("Use this device instead")}
+          </Button>
+          <Button
+            onClick={() => void refreshUser()}
+            variant="ghost"
+            disabled={isRefreshing || isClaimingDevice}
+            className="w-full"
+          >
+            {isRefreshing ? ui("Checking…") : ui("Refresh status")}
+          </Button>
+          {refreshError && (
+            <p className="font-mono text-[11px] leading-5 text-destructive">
+              {refreshError}
+            </p>
+          )}
         </div>
         {devLoginBlock}
       </EntitlementShell>
@@ -854,13 +1054,16 @@ export function AppEntitlementGate({
   if (!user?.token) {
     return (
       <EntitlementShell
-        title="sign in required"
-        description="create or sign in to a screenpipe account to start the free plan."
+        title={ui("Sign in required")}
+        description={ui("Create or sign in to a screenpipe account to start the free plan.")}
       >
         <div className="flex flex-col gap-3">
           <Button onClick={openLogin} className="w-full gap-2">
             <LogIn className="h-4 w-4" />
-            sign in
+            Sign in
+          </Button>
+          <Button variant="outline" onClick={() => commands.openLoginWindow(true, null)}>
+            {ui("Use a different account")}
           </Button>
         </div>
         {devLoginBlock}
@@ -874,15 +1077,15 @@ export function AppEntitlementGate({
     <EntitlementShell
       title={
         needsRefresh || shouldVerifyPlan
-          ? "refresh access"
-          : "subscription required"
+          ? ui("Refresh access")
+          : ui("Subscription required")
       }
       description={
         needsRefresh
-          ? `${email} has saved app access, but screenpipe needs to verify it again before recording starts.`
+          ? ui("{value1} has saved app access, but screenpipe needs to verify it again before recording starts.", { value1: email })
           : shouldVerifyPlan
-            ? `screenpipe could not verify the plan for ${email}. refresh the account before recording starts.`
-          : `${email} is signed in, but ${planLabel} does not include active app access.`
+            ? ui("Screenpipe could not verify the plan for {value1}. refresh the account before recording starts.", { value1: email })
+          : ui("{value1} is signed in, but {value2} does not include active app access.", { value1: email, value2: planLabel })
       }
     >
       <div className="flex flex-col gap-3">
@@ -898,7 +1101,7 @@ export function AppEntitlementGate({
           ) : (
             <CreditCard className="h-4 w-4" />
           )}
-          {needsRefresh || shouldVerifyPlan ? "refresh access" : "choose plan"}
+          {needsRefresh || shouldVerifyPlan ? ui("refresh access") : ui("choose plan")}
         </Button>
         <Button
           onClick={needsRefresh || shouldVerifyPlan ? openPricing : refreshUser}
@@ -913,18 +1116,18 @@ export function AppEntitlementGate({
               className={`h-4 w-4 ${isRefreshing ? "animate-spin" : ""}`}
             />
           )}
-          {needsRefresh || shouldVerifyPlan ? "choose plan" : "refresh access"}
+          {needsRefresh || shouldVerifyPlan ? ui("choose plan") : ui("refresh access")}
         </Button>
         <Button
           onClick={useDifferentAccount}
           variant="ghost"
           className="w-full"
         >
-          use different account
+          Use different account
         </Button>
         {refreshError && (
           <p className="font-mono text-[11px] leading-5 text-destructive">
-            refresh failed
+            Refresh failed
           </p>
         )}
       </div>

@@ -26,13 +26,24 @@ describe("normalizeSidebarNavLayout", () => {
     }
   });
 
+  it.each([true, false])("drops Library from saved layouts when hidden is %s", (libraryHidden) => {
+    const layout = normalizeSidebarNavLayout({
+      order: ["timeline", "home", "brain", "meetings", "activity", "pipes", "connections"],
+      hidden: libraryHidden ? ["brain", "connections"] : ["connections"],
+    });
+    expect(layout.order).toEqual(["timeline", "home", "meetings", "activity", "pipes", "connections"]);
+    expect(layout.hidden).toEqual(["connections"]);
+    expect(resolveVisibleSidebarNavIds(layout, ALL)).not.toContain("brain");
+    expect(resolveHiddenSidebarNavIds(layout, ALL)).not.toContain("brain");
+  });
+
   it("drops ids that no longer exist", () => {
     const layout = normalizeSidebarNavLayout({
       order: ["timeline", "ghost", "home"],
       hidden: ["ghost", "brain"],
     });
     expect(layout.order).not.toContain("ghost");
-    expect(layout.hidden).toEqual(["brain"]);
+    expect(layout.hidden).toEqual([]);
   });
 
   it("keeps the user order and splices unknown-to-them ids at canonical spots", () => {
@@ -72,7 +83,7 @@ describe("normalizeSidebarNavLayout", () => {
 });
 
 describe("resolveVisibleSidebarNavIds", () => {
-  it("shows every row by default, meetings included", () => {
+  it("shows every available row in the default layout", () => {
     const visible = resolveVisibleSidebarNavIds(DEFAULT_SIDEBAR_NAV_LAYOUT, ALL);
     expect(visible).toEqual(ALL);
   });
@@ -98,7 +109,7 @@ describe("resolveVisibleSidebarNavIds", () => {
     expect(resolveHiddenSidebarNavIds(meetingsHidden, ALL)).toEqual(["meetings"]);
     // Policy-hidden ids are not offered as "show" targets.
     expect(
-      resolveHiddenSidebarNavIds(meetingsHidden, ["home", "brain"]),
+      resolveHiddenSidebarNavIds(meetingsHidden, ["home", "timeline"]),
     ).toEqual([]);
   });
 });
@@ -107,7 +118,7 @@ describe("reordering", () => {
   it("moves an item to an index among the visible rows", () => {
     const next = moveSidebarNavItem(DEFAULT_SIDEBAR_NAV_LAYOUT, ALL, "connections", 0);
     expect(resolveVisibleSidebarNavIds(next, ALL)).toEqual([
-      "connections", "home", "meetings", "timeline", "activity", "brain", "pipes",
+      "connections", "home", "meetings", "timeline", "activity", "pipes",
     ]);
   });
 
@@ -117,9 +128,9 @@ describe("reordering", () => {
       hidden: ["meetings"],
     });
     const next = moveSidebarNavItem(meetingsHidden, ALL, "connections", 0);
-    // meetings stays hidden and still sits between brain and pipes slots.
+    // The hidden Meetings row keeps its original slot.
     expect(next.hidden).toEqual(["meetings"]);
-    expect(next.order).toContain("meetings");
+    expect(next.order.indexOf("meetings")).toBe(ALL.indexOf("meetings"));
     expect(new Set(next.order)).toEqual(new Set(ALL));
   });
 
@@ -149,6 +160,15 @@ describe("reordering", () => {
 });
 
 describe("hide and show", () => {
+  it("preserves an explicitly hidden row on reload", () => {
+    const hidden = setSidebarNavItemHidden(DEFAULT_SIDEBAR_NAV_LAYOUT, ALL, "timeline", true);
+    const reloaded = normalizeSidebarNavLayout(JSON.parse(JSON.stringify(hidden)));
+    expect(resolveHiddenSidebarNavIds(reloaded, ALL)).toEqual(["timeline"]);
+    expect(isSidebarNavLayoutDefault(reloaded)).toBe(false);
+    const shown = setSidebarNavItemHidden(reloaded, ALL, "timeline", false);
+    expect(isSidebarNavLayoutDefault(shown)).toBe(true);
+  });
+
   it("shows meetings in the sidebar again after hiding it", () => {
     const meetingsHidden = normalizeSidebarNavLayout({
       order: ALL,

@@ -8,6 +8,7 @@
 mod native_actions;
 // Public so the generated command registry can name the handler by full path.
 pub(crate) mod overlay_anchor;
+pub(crate) mod starred_sessions;
 
 use crate::{
     analytics::{AnalyticsManager, Attribution},
@@ -24,7 +25,6 @@ use crate::window::GatedPanelPlacement;
 use crate::window::GatedWindowPlacement;
 use sha2::{Digest, Sha256};
 use tauri::{Emitter, Manager};
-#[cfg(not(target_os = "macos"))]
 use tauri_plugin_opener::OpenerExt;
 use tracing::{debug, error, info, warn};
 
@@ -70,8 +70,38 @@ mod tests {
         persist_recovered_enterprise_device_config, read_enterprise_config_from_path,
         notification_belongs_to_overlay, recovery_anchor_license_key, save_enterprise_team_config,
         scan_chat_entries_by_mtime, shortcut_overlay_hidden_by_choice,
-        should_resume_snoozed_overlay, EnterpriseFileConfig, RecoveredEnterpriseDeviceConfig,
+        should_resume_snoozed_overlay, suppress_shortcut_overlay_for_policy, EnterpriseFileConfig,
+        RecoveredEnterpriseDeviceConfig,
     };
+
+    #[test]
+    fn simplified_ui_cache_round_trips_without_becoming_fully_hidden() {
+        let mut json = serde_json::json!({"hide_app": true, "org": "example"}).as_object().unwrap().clone();
+        super::update_enterprise_ui_cache(&mut json, true, true);
+        assert_eq!(json["ui_mode"], "simplified");
+        assert_eq!(json["hide_app"], false);
+        assert_eq!(json["org"], "example");
+        super::update_enterprise_ui_cache(&mut json, true, false);
+        assert!(!json.contains_key("ui_mode"));
+        assert_eq!(json["hide_app"], true);
+        super::update_enterprise_ui_cache(&mut json, false, false);
+        assert_eq!(json["hide_app"], false);
+    }
+
+    #[test]
+    fn shortcut_reminder_star_hint_tracks_registered_settings() {
+        let mut settings = crate::store::SettingsStore::default();
+        let default_shortcut = settings.star_session_shortcut.clone();
+        assert_eq!(super::shortcut_reminder_payload(&settings)["star"], default_shortcut);
+        settings.star_session_shortcut.clear();
+        assert_eq!(super::shortcut_reminder_payload(&settings)["star"], default_shortcut);
+        settings.star_session_shortcut = "Alt+Shift+J".into();
+        assert_eq!(super::shortcut_reminder_payload(&settings)["star"], "Alt+Shift+J");
+        settings.disabled_shortcuts.push("starSessionShortcut".into());
+        assert_eq!(super::shortcut_reminder_payload(&settings)["star"], "");
+        settings.star_session_shortcut.clear();
+        assert_eq!(super::shortcut_reminder_payload(&settings)["star"], "");
+    }
 
     /// `get_local_api_config` must never await the server mutex.
     ///
@@ -135,6 +165,13 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_overlay_respects_app_visibility_policy() {
+        assert!(suppress_shortcut_overlay_for_policy(true, false));
+        assert!(!suppress_shortcut_overlay_for_policy(false, false));
+        assert!(!suppress_shortcut_overlay_for_policy(true, true));
+    }
+
+    #[test]
     fn only_the_matching_expired_snooze_may_restore_the_overlay() {
         assert!(should_resume_snoozed_overlay(true, Some(100), 100, 100));
         assert!(!should_resume_snoozed_overlay(false, Some(100), 100, 100));
@@ -151,6 +188,88 @@ mod tests {
         assert!(!notification_belongs_to_overlay(Some("capture_stall")));
         assert!(!notification_belongs_to_overlay(Some("pipe")));
         assert!(!notification_belongs_to_overlay(None));
+    }
+
+    #[test]
+    fn personal_account_switch_only_removes_requested_sign_in_enrollment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enterprise.json");
+        let db = dir.path().join("db.sqlite");
+        std::fs::write(&db, b"local history").unwrap();
+        let mut fields = serde_json::json!({"license_key": "test-key"});
+        fields["leave_workspace_on_restart"] = true.into();
+        let check = |fields: &serde_json::Value, allowed: bool, remains: bool| {
+            std::fs::write(&path, serde_json::to_vec(fields).unwrap()).unwrap();
+            super::finish_workspace_switch_at(&path, || allowed).unwrap();
+            assert_eq!(path.exists(), remains);
+        };
+        check(&fields, true, true); // Unattributed legacy or provisioned configuration.
+        fields["sign_in_enrollment"] = enterprise_license_key_sha256("old-key").into();
+        check(&fields, true, true);
+        fields["sign_in_enrollment"] = enterprise_license_key_sha256("test-key").into();
+        check(&fields, false, true); // A deployment source was added after sign-out.
+        fields["leave_workspace_on_restart"] = false.into();
+        check(&fields, true, true);
+        fields["leave_workspace_on_restart"] = true.into();
+        check(&fields, true, false);
+        super::finish_workspace_switch_at(&path, || true).unwrap();
+        assert_eq!(std::fs::read(db).unwrap(), b"local history");
+    }
+
+    #[cfg(not(feature = "enterprise-build"))]
+    #[test]
+    fn personal_account_switch_survives_a_process_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        for step in ["enroll", "protected", "restart", "again", "url-only"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "commands::tests::personal_account_switch_process_probe", "--ignored"])
+                .env("SCREENPIPE_DATA_DIR", dir.path())
+                .env("SCREENPIPE_SWITCH_TEST_STEP", step)
+                .env_remove("SCREENPIPE_ENTERPRISE_INGEST_URL")
+                .env_remove("SCREENPIPE_ENTERPRISE_LICENSE_KEY");
+            if step == "protected" {
+                command.env("SCREENPIPE_ENTERPRISE_LICENSE_KEY", "fixture-deployment-key");
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{step}: {}", String::from_utf8_lossy(&output.stdout));
+        }
+    }
+
+    #[test]
+    #[ignore = "driven by personal_account_switch_survives_a_process_restart"]
+    fn personal_account_switch_process_probe() {
+        let Ok(step) = std::env::var("SCREENPIPE_SWITCH_TEST_STEP") else { return; };
+        let path = screenpipe_core::paths::default_screenpipe_data_dir().join("enterprise.json");
+        match step.as_str() {
+            "enroll" => {
+                super::persist_sign_in_enrollment("fixture-workspace-key", None).unwrap();
+                assert!(super::can_switch_to_personal_account());
+                super::finish_workspace_switch().unwrap();
+                assert!(path.is_file());
+                crate::enterprise_config_file::update(&path, |fields| {
+                    fields.insert("leave_workspace_on_restart".into(), true.into());
+                    Ok(())
+                }).unwrap();
+            }
+            "protected" => {
+                assert!(!super::can_switch_to_personal_account());
+                super::finish_workspace_switch().unwrap();
+                assert!(path.is_file());
+            }
+            "restart" | "again" => {
+                super::finish_workspace_switch().unwrap();
+                assert!(!path.exists());
+                assert!(!crate::app_mode::for_settings(&Default::default()));
+            }
+            "url-only" => {
+                std::fs::write(&path, r#"{"ingest_url":"https://example.test/ingest"}"#).unwrap();
+                super::persist_sign_in_enrollment("test-mdm-key", None).unwrap();
+                assert_eq!(super::get_enterprise_license_key().as_deref(), Some("test-mdm-key"));
+                assert!(!super::can_switch_to_personal_account());
+            }
+            _ => unreachable!(),
+        }
     }
 
     /// The whole point of SCR-300: `gateway_url` is the ONE name the server,
@@ -539,6 +658,14 @@ pub fn get_app_server_config() -> serde_json::Value {
 #[specta::specta]
 pub fn start_database_recovery(app_handle: tauri::AppHandle) -> Result<(), String> {
     crate::db_recovery_notifications::start_quarantined_database_recovery(app_handle)
+}
+
+/// Restart the app after an explicit user action so an exact short-read
+/// quarantine can be verified in a fresh process before recording resumes.
+#[tauri::command]
+#[specta::specta]
+pub fn restart_database_verification(app_handle: tauri::AppHandle) -> Result<(), String> {
+    crate::db_recovery_notifications::restart_quarantined_database_verification(app_handle)
 }
 
 /// Pure JSON shape used by the cold-spawn fallback. Extracted so the contract
@@ -942,10 +1069,39 @@ fn persist_enterprise_device_config_inner(
     license_key: Option<&str>,
     ingest_url: Option<&str>,
     replaces_license_key: Option<&str>,
+    from_sign_in: bool,
 ) -> Result<(), String> {
     let dir = screenpipe_core::paths::default_screenpipe_data_dir();
     let path = dir.join("enterprise.json");
     crate::enterprise_config_file::update(&path, |json| {
+        if from_sign_in
+            && json
+                .get("license_key")
+                .and_then(|v| v.as_str())
+                .is_some_and(|old| Some(old) != license_key)
+        {
+            return Err("Workspace enrollment changed during sign-in".into());
+        }
+        // A URL-only provisioned device can still obtain its key by signing in.
+        // Keep that enrollment administrator-owned. Only a fresh account
+        // enrollment (or rotation of its original key) can be removed in-app.
+        let new_sign_in = from_sign_in
+            && !json.contains_key("license_key")
+            && !json.contains_key("ingest_url")
+            && user_controls_enrollment();
+        let account_rotation = replaces_license_key.is_some()
+            && sign_in_enrollment(json)
+            && json.get("license_key").and_then(|v| v.as_str()) == replaces_license_key;
+        if new_sign_in || account_rotation {
+            let key = license_key.ok_or("Missing workspace credential")?;
+            json.insert(
+                "sign_in_enrollment".into(),
+                enterprise_license_key_sha256(key).into(),
+            );
+        } else if !from_sign_in && license_key.is_some() {
+            json.remove("sign_in_enrollment");
+            json.remove("leave_workspace_on_restart");
+        }
         if let Some(key) = license_key {
             json.insert(
                 "license_key".to_string(),
@@ -981,7 +1137,128 @@ pub fn persist_enterprise_device_config(
     license_key: Option<&str>,
     ingest_url: Option<&str>,
 ) -> Result<(), String> {
-    persist_enterprise_device_config_inner(license_key, ingest_url, None)
+    persist_enterprise_device_config_inner(license_key, ingest_url, None, false)
+}
+
+pub(crate) fn persist_sign_in_enrollment(
+    key: &str,
+    ingest_url: Option<&str>,
+) -> Result<(), String> {
+    persist_enterprise_device_config_inner(Some(key), ingest_url, None, true)
+}
+
+fn sign_in_enrollment(fields: &serde_json::Map<String, serde_json::Value>) -> bool {
+    fields
+        .get("license_key")
+        .and_then(|v| v.as_str())
+        .filter(|key| !key.is_empty())
+        .is_some_and(|key| {
+            fields.get("sign_in_enrollment").and_then(|v| v.as_str())
+                == Some(enterprise_license_key_sha256(key).as_str())
+        })
+}
+
+fn user_controls_enrollment() -> bool {
+    if crate::app_mode::is_enterprise_package()
+        || read_enterprise_config_from_windows_registry().is_some()
+        || [
+            "SCREENPIPE_ENTERPRISE_LICENSE_KEY",
+            "SCREENPIPE_ENTERPRISE_INGEST_URL",
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    if !matches!(
+        dir.join("../Resources/enterprise.json").try_exists(),
+        Ok(false)
+    ) {
+        return false;
+    }
+    matches!(dir.join("enterprise.json").try_exists(), Ok(false))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn can_switch_to_personal_account() -> bool {
+    let path = screenpipe_core::paths::default_screenpipe_data_dir().join("enterprise.json");
+    std::fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .is_some_and(|fields| sign_in_enrollment(&fields))
+        && user_controls_enrollment()
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn switch_to_personal_account(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    if !can_switch_to_personal_account() {
+        return Err("This workspace enrollment is managed by your administrator.".into());
+    }
+    crate::search_only::prepare_restart()?;
+    set_cloud_token(None, app.clone(), app.state()).await?;
+    crate::store::SettingsStore::clear_workspace_session(&app)?;
+    let path = screenpipe_core::paths::default_screenpipe_data_dir().join("enterprise.json");
+    let changed = crate::enterprise_config_file::update(&path, |fields| {
+        if !sign_in_enrollment(fields) {
+            return Err("Workspace enrollment changed. Please try again.".into());
+        }
+        fields.insert(
+            "leave_workspace_on_restart".into(),
+            serde_json::Value::Bool(true),
+        );
+        Ok(())
+    })?;
+    if !changed {
+        return Ok(()); // Another window already requested this restart.
+    }
+    crate::process_exit::request_prepared_app_relaunch(
+        app,
+        "switch to personal account",
+        std::time::Duration::ZERO,
+    );
+    Ok(())
+}
+
+// Consume the request on the next launch, before policy or upload workers start.
+// All workers in the departing process continue to see the original workspace.
+pub(crate) fn finish_workspace_switch() -> Result<(), String> {
+    let path = screenpipe_core::paths::default_screenpipe_data_dir().join("enterprise.json");
+    finish_workspace_switch_at(&path, user_controls_enrollment)
+}
+
+fn finish_workspace_switch_at(
+    path: &std::path::Path,
+    allowed: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let Ok(fields) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&raw)
+    else {
+        return Ok(());
+    };
+    if fields
+        .get("leave_workspace_on_restart")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+        && sign_in_enrollment(&fields)
+        && allowed()
+    {
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 pub fn persist_recovered_enterprise_device_config(
@@ -996,7 +1273,12 @@ pub fn persist_recovered_enterprise_device_config(
         read_enterprise_config_from_deployment().and_then(|cfg| cfg.license_key);
     let recovery_anchor =
         recovery_anchor_license_key(bundled_license_key.as_deref(), replaced_license_key);
-    persist_enterprise_device_config_inner(Some(license_key), ingest_url, Some(recovery_anchor))
+    persist_enterprise_device_config_inner(
+        Some(license_key),
+        ingest_url,
+        Some(recovery_anchor),
+        false,
+    )
 }
 
 /// Save the enterprise license key to `~/.screenpipe/enterprise.json`.
@@ -1028,12 +1310,22 @@ pub fn save_enterprise_license_key(license_key: String) -> Result<(), String> {
 /// We only ever touch the user-writable file; a bundled MDM `enterprise.json`
 /// (checked first at boot) keeps precedence. To avoid littering consumer
 /// machines we skip writing a `false` when there's nothing to clear.
+fn update_enterprise_ui_cache(json: &mut serde_json::Map<String, serde_json::Value>, hidden: bool, simplified: bool) {
+    if simplified {
+        json.insert("ui_mode".into(), serde_json::json!("simplified"));
+    } else if json.get("ui_mode").and_then(|value| value.as_str()) == Some("simplified") {
+        json.remove("ui_mode");
+    }
+    if (hidden && !simplified) || json.contains_key("hide_app") {
+        json.insert("hide_app".into(), serde_json::json!(hidden && !simplified));
+    }
+}
+
 fn persist_enterprise_hide_app(hidden: bool) {
+    let simplified = crate::enterprise_policy::is_simplified_ui();
     let path = screenpipe_core::paths::default_screenpipe_data_dir().join("enterprise.json");
     match crate::enterprise_config_file::update(&path, |json| {
-        if hidden || json.contains_key("hide_app") {
-            json.insert("hide_app".to_string(), serde_json::Value::Bool(hidden));
-        }
+        update_enterprise_ui_cache(json, hidden, simplified);
         Ok(())
     }) {
         Ok(true) => info!(
@@ -1104,7 +1396,7 @@ pub fn get_cloud_token() -> Option<String> {
     if let Some(token) = crate::auth_token::cached_cloud_token() {
         return Some(token);
     }
-    let path = screenpipe_core::paths::default_screenpipe_data_dir().join("auth.json");
+    let path = crate::config::app_data_dir().join("auth.json");
     let raw = std::fs::read_to_string(&path).ok()?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
     parsed
@@ -1145,6 +1437,14 @@ pub async fn set_cloud_token(
     if supplied_non_empty && normalized.is_none() {
         return Err("invalid_cloud_session_token".to_string());
     }
+    let previous_token = state.cloud_token.load_full();
+    let account_changed = match (
+        previous_token.as_deref().and_then(crate::acquisition_handoff::subject),
+        normalized.as_deref().and_then(crate::acquisition_handoff::subject),
+    ) {
+        (Some(previous), Some(next)) => previous != next,
+        _ => previous_token.as_ref() != &normalized,
+    };
     let should_clear_pi_auth = normalized.is_none();
     // Unblock cloud calls for THIS session first — the ArcSwap + cache are the
     // runtime source of truth, so a failed durable write below never breaks an
@@ -1153,10 +1453,19 @@ pub async fn set_cloud_token(
         .cloud_token
         .store(std::sync::Arc::new(normalized.clone()));
 
+    // Entering managed mode must stop a personal recording before native
+    // organization/seat verification can grant the new account access.
+    if crate::app_mode::is_managed(&app)
+        && (account_changed || !crate::enterprise_policy::recording_authorized())
+    {
+        crate::enterprise_recording_access::revoke_enterprise_recording(&app).await?;
+    }
+
     // Sign-out: scrub the screenpipe token from pi's auth files before the
     // fallible secret-store write so the on-disk copies never outlive the
     // session even if persistence below fails.
     if should_clear_pi_auth {
+        state.deferred_account_start.cancel();
         if let Err(e) = crate::pi::clear_screenpipe_auth_token_files() {
             warn!("failed to clear pi screenpipe auth token: {}", e);
         }
@@ -1177,7 +1486,7 @@ pub async fn set_cloud_token(
         // Missing/corrupt settings are unattributed on consumer builds.
         state
             .history_access
-            .set_last_24_hours(!cfg!(feature = "enterprise-build"));
+            .set_last_24_hours(!crate::app_mode::is_managed(&app));
     }
     let pipe_manager = {
         let server = state.server.lock().await;
@@ -1198,10 +1507,16 @@ pub async fn set_cloud_token(
     // Err so the frontend won't strip the last plaintext copy of a token it
     // couldn't durably save (the caller ignores the Result for session purposes;
     // only the save-and-strip path checks it).
-    crate::auth_token::store_cloud_token(normalized.as_deref())
+    let persistence_result = crate::auth_token::store_cloud_token(normalized.as_deref())
         .await
-        .map_err(|e| format!("failed to persist cloud token to secret store: {e}"))?;
-    Ok(())
+        .map_err(|e| format!("failed to persist cloud token to secret store: {e}"));
+    if !should_clear_pi_auth {
+        // `loadUser` calls this after saving verified account data. Both
+        // in-process token caches are now updated, even if persistence failed.
+        // Resume native startup without relying on a frontend gate transition.
+        crate::recording::resume_deferred_account_start(app.clone());
+    }
+    persistence_result
 }
 
 /// Persist the user's enterprise admin status, team API token, and the org's
@@ -1921,12 +2236,11 @@ fn reset_existing_login_window<R: tauri::Runtime>(
 }
 
 /// Open the screenpipe.com login page.
-/// macOS: ASWebAuthenticationSession (system-managed sheet, forwards callback).
-/// Windows/Linux: in-app WebView that intercepts the screenpipe:// redirect.
+/// Normal login opens the user's default browser and returns through the
+/// versioned app-specific deep-link callback.
 ///
-/// `fresh_session` is used by "use different account": macOS asks
-/// ASWebAuthenticationSession for an ephemeral browser session instead of
-/// reusing Safari cookies, and Windows/Linux use a throwaway webview profile.
+/// `fresh_session` is used by "use different account": macOS uses an ephemeral
+/// ASWebAuthenticationSession and Windows/Linux use a throwaway webview profile.
 #[tauri::command]
 #[specta::specta]
 /// Returns the device code when this call started the browser device-code flow,
@@ -1946,12 +2260,40 @@ pub async fn open_login_window(
     let fresh_session = fresh_session.unwrap_or(false);
     #[cfg(target_os = "macos")]
     {
-        // ASWebAuthenticationSession intercepts the redirect itself (no OS
-        // scheme routing), but still use the same versioned build scheme as
-        // Windows/Linux so the website contract is identical everywhere.
         let callback_scheme = deep_link_scheme();
+        let login_url = login_url_with_intent(auth_mode, Some(callback_scheme))?;
+
+        // Normal sign-in belongs in the user's preferred browser. It already
+        // has their password manager, passkeys and Google/GitHub sessions, and
+        // it is also where a prior screenpipe.com acquisition cookie is most
+        // likely to live. The website returns the token through the versioned,
+        // build-specific scheme handled by the existing cold/warm deep-link
+        // paths.
+        //
+        // "Use different account" deliberately stays in an ephemeral Apple
+        // auth session so it cannot silently reuse the browser's current user.
+        if !fresh_session {
+            match app_handle
+                .opener()
+                .open_url(login_url.as_str(), None::<&str>)
+            {
+                Ok(()) => {
+                    info!("opened system browser for login");
+                    return Ok(String::new());
+                }
+                Err(e) => {
+                    // Keep the previous, reliable native auth path when macOS
+                    // cannot launch a default browser.
+                    warn!("could not open system browser, falling back to auth session: {e}");
+                }
+            }
+        }
+
+        // ASWebAuthenticationSession intercepts the redirect itself (no OS
+        // scheme routing). It remains the isolated-account path and the
+        // launch-failure fallback.
         let callback_url = match crate::auth_session::start_session(
-            login_url_with_intent(auth_mode, Some(callback_scheme))?,
+            login_url,
             callback_scheme.to_string(),
             fresh_session,
         )
@@ -2049,7 +2391,7 @@ pub async fn open_login_window(
             label.clone(),
             WebviewUrl::External(parsed_login_url),
         )
-        .title("sign in to screenpipe")
+        .title(crate::localization::ui_text("sign in to screenpipe"))
         .inner_size(460.0, 700.0)
         .focused_gated(true);
 
@@ -2135,7 +2477,7 @@ pub async fn open_google_calendar_auth_window(
     let parsed_url = auth_url.parse().map_err(|e| format!("invalid url: {e}"))?;
     let mut builder =
         WebviewWindowBuilder::new(&app_handle, label, WebviewUrl::External(parsed_url))
-            .title("connect google calendar")
+            .title(crate::localization::ui_text("connect google calendar"))
             .inner_size(500.0, 700.0)
             .focused_gated(true);
 
@@ -2732,33 +3074,193 @@ pub async fn get_onboarding_status(
     OnboardingStore::get(&app_handle).map(|o| o.unwrap_or_default())
 }
 
+// Preserve receipt identity on retry. The store cache may already contain
+// completion after a failed disk save, so emit after every successful save;
+// consumers can deduplicate retries by completion_id. Completion means saved
+// setup, not that the destination window opened successfully.
+fn mark_onboarding_completed(onboarding: &mut OnboardingStore) -> serde_json::Value {
+    if !onboarding.is_completed || onboarding.completed_at.is_none() {
+        onboarding.complete();
+    }
+    serde_json::json!({
+        "telemetry_schema_version": 2,
+        "owner": "native",
+        "completion_id": onboarding.completed_at,
+        "outcome": "saved",
+    })
+}
+
+fn onboarding_completion_failure(stage: &str, attempt_id: &str, error: &str) -> String {
+    let lower = error.to_lowercase();
+    let code = if lower.contains("permission denied") || lower.contains("access is denied")
+        || lower.contains("operation not permitted") {
+        "permission_denied"
+    } else if lower.contains("no space left") || lower.contains("disk full") {
+        "disk_full"
+    } else if lower.contains("deserialize") || lower.contains("invalid") {
+        "invalid_state"
+    } else {
+        "operation_failed"
+    };
+    let diagnostic = serde_json::json!({
+        "stage": stage, "attempt_id": attempt_id, "error_code": code,
+        "outcome": "retry_available"
+    });
+    // Error strings can contain paths or provider credentials. The fixed stage
+    // and cause are sufficient for support without retaining their raw text.
+    tracing::warn!("onboarding_completion_failed {}", diagnostic);
+    diagnostic.to_string()
+}
+
+#[cfg(test)]
+mod onboarding_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_a_failed_save_preserves_completion_time_and_receipt_identity() {
+        let mut onboarding = OnboardingStore::default();
+        let receipt = mark_onboarding_completed(&mut onboarding);
+        assert!(onboarding.is_completed);
+        let completed_at = onboarding.completed_at.clone();
+        assert_eq!(receipt["completion_id"], serde_json::json!(completed_at));
+        assert_eq!(mark_onboarding_completed(&mut onboarding), receipt);
+        assert_eq!(onboarding.completed_at, completed_at);
+    }
+
+    #[tokio::test]
+    async fn setup_failures_and_recovery_survive_rotation_and_support_redaction() {
+        let logs = tempfile::tempdir().unwrap();
+        let current = logs.path().join("screenpipe-app.2026-09-22.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::fs::File::create(&current).unwrap())
+            .finish();
+        let events: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../lib/__tests__/fixtures/onboarding-support-events.json"
+        ))
+        .unwrap();
+        let attempt_id = "00000000-0000-4000-8000-000000000001";
+        tracing::subscriber::with_default(subscriber, || {
+            for event in &events {
+                let mut properties = event["properties"].clone();
+                properties["attempt_id"] = serde_json::json!(attempt_id);
+                write_browser_log(
+                    "warn".into(),
+                    format!("{} {}", event["event"].as_str().unwrap(), properties),
+                );
+            }
+            write_browser_log(
+                "warn".into(),
+                serde_json::json!({
+                    "event": "trial_activation_assignment_failed", "reason": "load_error",
+                    "stage": "waiting_for_fresh_response", "attempt_id": attempt_id,
+                    "response_count": 2, "elapsed_ms": 10, "identity_matches": true,
+                    "fallback_variant": "control", "outcome": "continue_setup"
+                })
+                .to_string(),
+            );
+            let error = onboarding_completion_failure(
+                "persist",
+                attempt_id,
+                "Operation not permitted: /private/person@example.com/token=secret",
+            );
+            assert!(!error.contains("secret"));
+            assert!(!error.contains("person@example.com"));
+        });
+        std::fs::rename(
+            &current,
+            logs.path().join("screenpipe-app.2026-09-22.1.log"),
+        )
+        .unwrap();
+        std::fs::write(
+            &current,
+            "onboarding_completion_persisted outcome=saved\ncontact=person@example.com\n",
+        )
+        .unwrap();
+        let report =
+            crate::diagnostic_logs::collect_redacted_from_dirs(&[logs.path().to_path_buf()])
+                .await
+                .unwrap();
+        for expected in [
+            "onboarding_default_setup_failed",
+            "speaker-reconciliation",
+            "skill-learning",
+            "free_pipe_limit_reached",
+            "configure",
+            "permission_denied",
+            "digital-clone",
+            "onboarding_connection_cta_failed",
+            "authorization_denied",
+            "oauth_connect",
+            "onboarding_completion_failed",
+            "permission_denied",
+            "retry_available",
+            attempt_id,
+            "onboarding_completion_persisted",
+            "trial_activation_assignment_failed",
+            "load_error",
+            "waiting_for_fresh_response",
+            "continue_setup",
+        ] {
+            assert!(report.contains(expected), "missing {expected}: {report}");
+        }
+        assert!(!report.contains("person@example.com"));
+        assert!(!report.contains("secret"));
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn complete_onboarding(app_handle: tauri::AppHandle) -> Result<(), String> {
-    // Update the persistent store
+    let attempt_id = uuid::Uuid::new_v4().to_string();
+    let mut receipt = None;
+    let mut persisted = None;
     OnboardingStore::update(&app_handle, |onboarding| {
-        onboarding.complete();
+        receipt = Some(mark_onboarding_completed(onboarding));
+        persisted = Some(onboarding.clone());
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|error| onboarding_completion_failure("persist", &attempt_id, &error))?;
 
-    // Update the managed state in memory
-    if let Some(managed_store) = app_handle.try_state::<OnboardingStore>() {
-        // Get the current state and create an updated version
-        let mut updated_store = managed_store.inner().clone();
-        updated_store.complete();
-        // Replace the managed state with the updated version
-        app_handle.manage(updated_store);
+    if let Some(persisted) = persisted {
+        app_handle.manage(persisted);
+    }
+    info!(
+        "onboarding_completion_persisted attempt_id={} receipt={}",
+        attempt_id,
+        receipt.as_ref().unwrap_or(&serde_json::Value::Null)
+    );
+    // Capture only after persistence succeeds. The task belongs to the native
+    // process and survives the onboarding webview being destroyed below.
+    if let (Some(properties), Some(analytics)) = (
+        receipt,
+        app_handle.try_state::<std::sync::Arc<AnalyticsManager>>(),
+    ) {
+        let analytics = std::sync::Arc::clone(&analytics);
+        tauri::async_runtime::spawn(async move {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                analytics.send_event("onboarding_completed", Some(properties)),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "onboarding completion receipt failed"),
+                Err(_) => tracing::warn!("onboarding completion receipt timed out"),
+            }
+        });
     }
 
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-    close_window(app_handle.clone(), ShowRewindWindow::Onboarding).await?;
-    crate::first_run_summary::arm(&app_handle)?;
+    crate::first_run_summary::arm(&app_handle)
+        .map_err(|error| onboarding_completion_failure("arm_summary", &attempt_id, &error))?;
     let _ = refresh_tray_menu(app_handle.clone()).await;
 
     // Hidden UI applies to the main app, but incomplete onboarding remains
     // visible long enough to finish permissions. Once onboarding completes,
     // close that sole exemption without trying to open Home.
     if crate::enterprise_policy::is_app_ui_hidden() {
+        close_window(app_handle.clone(), ShowRewindWindow::Onboarding)
+            .await
+            .map_err(|error| onboarding_completion_failure("close_setup", &attempt_id, &error))?;
         info!("enterprise: onboarding completed; keeping main UI hidden");
         return Ok(());
     }
@@ -2773,7 +3275,13 @@ pub async fn complete_onboarding(app_handle: tauri::AppHandle) -> Result<(), Str
             page: Some("home".to_string()),
         },
     )
-    .await?;
+    .await
+    .map_err(|error| onboarding_completion_failure("open_home", &attempt_id, &error))?;
+
+    // Retain the retry UI until all fallible destination work succeeds.
+    close_window(app_handle.clone(), ShowRewindWindow::Onboarding)
+        .await
+        .map_err(|error| onboarding_completion_failure("close_setup", &attempt_id, &error))?;
 
     Ok(())
 }
@@ -2945,22 +3453,23 @@ pub async fn enable_keychain_encryption() -> Result<KeychainStatus, String> {
         "Keychain access denied or unavailable. Credentials will remain unencrypted.".to_string()
     })?;
 
-    let data_dir = screenpipe_core::paths::default_screenpipe_data_dir();
-    if let Err(e) = screenpipe_secrets::mark_encryption_enabled(&data_dir) {
-        tracing::warn!("failed to write .encrypt-store flag: {}", e);
-    }
+    for data_dir in crate::config::secret_store_dirs() {
+        if let Err(e) = screenpipe_secrets::mark_encryption_enabled(&data_dir) {
+            tracing::warn!("failed to write .encrypt-store flag: {}", e);
+        }
 
-    if let Ok(store) =
-        screenpipe_secrets::SecretStore::open_for_data_dir(&data_dir, Some(key)).await
-    {
-        match store.reencrypt_unencrypted_secrets(&key).await {
-            Ok(count) if count > 0 => {
-                tracing::info!("re-encrypted {} secrets after keychain opt-in", count);
+        if let Ok(store) =
+            screenpipe_secrets::SecretStore::open_for_data_dir(&data_dir, Some(key)).await
+        {
+            match store.reencrypt_unencrypted_secrets(&key).await {
+                Ok(count) if count > 0 => {
+                    tracing::info!("re-encrypted {} secrets after keychain opt-in", count);
+                }
+                Err(e) => {
+                    tracing::warn!("failed to re-encrypt secrets: {}", e);
+                }
+                _ => {}
             }
-            Err(e) => {
-                tracing::warn!("failed to re-encrypt secrets: {}", e);
-            }
-            _ => {}
         }
     }
 
@@ -2972,57 +3481,61 @@ pub async fn enable_keychain_encryption() -> Result<KeychainStatus, String> {
 #[tauri::command]
 #[specta::specta]
 pub async fn disable_keychain_encryption() -> Result<KeychainStatus, String> {
-    let data_dir = screenpipe_core::paths::default_screenpipe_data_dir();
-    let secrets_path = screenpipe_secrets::secrets_database_path(&data_dir);
+    let data_dirs = crate::config::secret_store_dirs();
+    for data_dir in &data_dirs {
+        let secrets_path = screenpipe_secrets::secrets_database_path(data_dir);
 
-    if secrets_path.exists() || data_dir.join("db.sqlite").exists() {
-        let plain_store = screenpipe_secrets::SecretStore::open_for_data_dir(&data_dir, None)
-            .await
-            .map_err(|e| format!("failed to open secret store: {e}"))?;
-        let encrypted_count = plain_store
-            .encrypted_secret_count()
-            .await
-            .map_err(|e| format!("failed to inspect encrypted secrets: {e}"))?;
+        if secrets_path.exists() || data_dir.join("db.sqlite").exists() {
+            let plain_store = screenpipe_secrets::SecretStore::open_for_data_dir(data_dir, None)
+                .await
+                .map_err(|e| format!("failed to open secret store: {e}"))?;
+            let encrypted_count = plain_store
+                .encrypted_secret_count()
+                .await
+                .map_err(|e| format!("failed to inspect encrypted secrets: {e}"))?;
 
-        if encrypted_count > 0 {
-            let key = match crate::secrets::get_key() {
-                crate::secrets::KeyResult::Found(key) => key,
-                crate::secrets::KeyResult::AccessDenied => {
-                    return Err(format!(
-                        "Cannot disable encryption yet: {encrypted_count} stored secret(s) are encrypted, but keychain access was denied."
-                    ));
-                }
-                crate::secrets::KeyResult::NotFound => {
-                    return Err(format!(
-                        "Cannot disable encryption yet: {encrypted_count} stored secret(s) are encrypted, but the keychain key was not found."
-                    ));
-                }
-                crate::secrets::KeyResult::Unavailable => {
-                    return Err(format!(
-                        "Cannot disable encryption yet: {encrypted_count} stored secret(s) are encrypted, but the keychain is unavailable."
-                    ));
-                }
-            };
+            if encrypted_count > 0 {
+                let key = match crate::secrets::get_key() {
+                    crate::secrets::KeyResult::Found(key) => key,
+                    crate::secrets::KeyResult::AccessDenied => {
+                        return Err(format!(
+                            "Cannot disable encryption yet: {encrypted_count} stored secret(s) are encrypted, but keychain access was denied."
+                        ));
+                    }
+                    crate::secrets::KeyResult::NotFound => {
+                        return Err(format!(
+                            "Cannot disable encryption yet: {encrypted_count} stored secret(s) are encrypted, but the keychain key was not found."
+                        ));
+                    }
+                    crate::secrets::KeyResult::Unavailable => {
+                        return Err(format!(
+                            "Cannot disable encryption yet: {encrypted_count} stored secret(s) are encrypted, but the keychain is unavailable."
+                        ));
+                    }
+                };
 
-            let encrypted_store =
-                screenpipe_secrets::SecretStore::open_for_data_dir(&data_dir, Some(key))
-                    .await
-                    .map_err(|e| format!("failed to open encrypted secret store: {e}"))?;
-            match encrypted_store.decrypt_encrypted_secrets().await {
-                Ok(count) => {
-                    tracing::info!("decrypted {} secrets before keychain opt-out", count);
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "Cannot disable encryption until encrypted secrets are decrypted: {e}"
-                    ));
+                let encrypted_store =
+                    screenpipe_secrets::SecretStore::open_for_data_dir(data_dir, Some(key))
+                        .await
+                        .map_err(|e| format!("failed to open encrypted secret store: {e}"))?;
+                match encrypted_store.decrypt_encrypted_secrets().await {
+                    Ok(count) => {
+                        tracing::info!("decrypted {} secrets before keychain opt-out", count);
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Cannot disable encryption until encrypted secrets are decrypted: {e}"
+                        ));
+                    }
                 }
             }
         }
     }
 
-    screenpipe_secrets::mark_encryption_disabled(&data_dir)
-        .map_err(|e| format!("failed to remove .encrypt-store flag: {e}"))?;
+    for data_dir in &data_dirs {
+        screenpipe_secrets::mark_encryption_disabled(data_dir)
+            .map_err(|e| format!("failed to remove .encrypt-store flag: {e}"))?;
+    }
     if let Err(e) = crate::secrets::delete_key() {
         tracing::warn!("failed to delete keychain key on opt-out: {}", e);
     }
@@ -3103,6 +3616,7 @@ fn shortcut_reminder_payload(
     settings: &crate::store::SettingsStore,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
+    map.insert("simplifiedUI".into(), serde_json::json!(crate::enterprise_policy::is_simplified_ui().to_string()));
     map.insert(
         "overlay".to_string(),
         serde_json::Value::String(shortcut_reminder_label(
@@ -3124,6 +3638,21 @@ fn shortcut_reminder_payload(
         serde_json::Value::String(shortcut_reminder_label(
             &settings.search_shortcut,
             "searchShortcut",
+            &settings.disabled_shortcuts,
+        )),
+    );
+    // Older stores omit this key, while the global shortcut still registers
+    // the platform default. Disabled shortcuts must keep an empty hint.
+    let star_shortcut = if settings.star_session_shortcut.is_empty() {
+        crate::store::SettingsStore::default().star_session_shortcut
+    } else {
+        settings.star_session_shortcut.clone()
+    };
+    map.insert(
+        "star".to_string(),
+        serde_json::Value::String(shortcut_reminder_label(
+            &star_shortcut,
+            "starSessionShortcut",
             &settings.disabled_shortcuts,
         )),
     );
@@ -3203,7 +3732,7 @@ pub(crate) async fn maybe_show_shortcut_reminder_on_startup(
     let mut store = crate::store::SettingsStore::get(&app_handle)?.unwrap_or_default();
     let now_unix = chrono::Utc::now().timestamp();
     if shortcut_overlay_hidden_by_choice(
-        store.show_shortcut_overlay,
+        store.show_shortcut_overlay || crate::enterprise_policy::is_simplified_ui(),
         store.shortcut_overlay_snoozed_until,
         now_unix,
     ) {
@@ -3251,7 +3780,7 @@ pub async fn show_shortcut_reminder(
     let mut store = crate::store::SettingsStore::get(&app_handle)?.unwrap_or_default();
     let now_unix = chrono::Utc::now().timestamp();
     if shortcut_overlay_hidden_by_choice(
-        store.show_shortcut_overlay,
+        store.show_shortcut_overlay || crate::enterprise_policy::is_simplified_ui(),
         store.shortcut_overlay_snoozed_until,
         now_unix,
     ) {
@@ -3265,6 +3794,17 @@ pub async fn show_shortcut_reminder(
         store.save(&app_handle)?;
     }
     show_shortcut_reminder_impl(app_handle, true, true).await
+}
+
+fn suppress_shortcut_overlay_for_policy(app_ui_hidden: bool, simplified_ui: bool) -> bool {
+    app_ui_hidden && !simplified_ui
+}
+
+pub(crate) fn shortcut_overlay_suppressed_by_policy() -> bool {
+    suppress_shortcut_overlay_for_policy(
+        crate::enterprise_policy::is_app_ui_hidden(),
+        crate::enterprise_policy::is_simplified_ui(),
+    )
 }
 
 /// Shared body of `show_shortcut_reminder`.
@@ -3284,6 +3824,10 @@ pub(crate) async fn show_shortcut_reminder_impl(
     // handshake; the webview fallback shows immediately on every platform.
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = wait_for_server;
+
+    if shortcut_overlay_suppressed_by_policy() {
+        return Ok(());
+    }
 
     let label = "shortcut-reminder";
 
@@ -3306,7 +3850,7 @@ pub(crate) async fn show_shortcut_reminder_impl(
     let store = crate::store::SettingsStore::get(&app_handle)
         .unwrap_or_default()
         .unwrap_or_default();
-    if respect_timeline_disabled && store.recording.disable_timeline {
+    if respect_timeline_disabled && store.recording.disable_timeline && !crate::enterprise_policy::is_simplified_ui() {
         info!("timeline disabled: skipping shortcut reminder overlay");
         return Ok(());
     }
@@ -3382,6 +3926,10 @@ pub(crate) async fn show_shortcut_reminder_impl(
                 }
             }
             let native_payload = serde_json::Value::Object(map).to_string();
+            // A managed policy can arrive while the native overlay waits for the engine.
+            if shortcut_overlay_suppressed_by_policy() {
+                return Ok(());
+            }
             if native_shortcut_reminder::show(Some(&native_payload)) {
                 native_actions::track_native_overlay_event(
                     &app_handle,
@@ -3474,7 +4022,7 @@ pub(crate) async fn show_shortcut_reminder_impl(
     let mut builder = WebviewWindowBuilder::new(
         &app_handle,
         label,
-        tauri::WebviewUrl::App("shortcut-reminder".into()),
+        tauri::WebviewUrl::App(format!("shortcut-reminder?simplified={}", crate::enterprise_policy::is_simplified_ui()).into()),
     )
     .title("")
     .inner_size(window_width, window_height)
@@ -3815,6 +4363,151 @@ pub(crate) fn notification_belongs_to_overlay(notification_type: Option<&str>) -
     matches!(notification_type, Some("meeting"))
 }
 
+/// Join and open-note cards share the same logical bounds on every surface.
+const MEETING_CARD_WIDTH: f64 = 460.0;
+const MEETING_CARD_HEIGHT: f64 = 124.0;
+const MEETING_OVERLAP_PEEK: f64 = 5.0;
+
+fn shortcut_overlay_scale(size: &str) -> f64 {
+    match size {
+        "large" => 2.0,
+        "medium" => 1.5,
+        _ => 1.0,
+    }
+}
+
+fn meeting_notification_card_size(scale: f64, overlap_count: usize) -> (f64, f64) {
+    (
+        MEETING_CARD_WIDTH * scale,
+        (MEETING_CARD_HEIGHT + MEETING_OVERLAP_PEEK * overlap_count as f64) * scale,
+    )
+}
+
+#[cfg(test)]
+fn meeting_join_notification_size(scale: f64) -> (f64, f64) {
+    meeting_notification_card_size(scale, 0)
+}
+
+fn meeting_notification_card_payload(payload: &str, scale: f64) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return payload.to_owned();
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("overlayScale".to_owned(), serde_json::json!(scale));
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| payload.to_owned())
+}
+
+#[cfg(test)]
+fn meeting_join_notification_payload(payload: &str, scale: f64) -> String {
+    meeting_notification_card_payload(payload, scale)
+}
+
+fn meeting_overlap_count(payload: &str) -> usize {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return 0;
+    };
+    value["actions"].as_array()
+        .and_then(|actions| actions.iter().find(|action| action["type"] == "meeting_join" && action["url"].as_str().is_some_and(|url| !url.is_empty())))
+        .and_then(|join| join["overlappingMeetings"].as_array())
+        .map_or(0, |rows| rows.iter()
+            .filter(|row| row["title"].is_string() && row["detail"].is_string())
+            .take(2)
+            .count())
+}
+
+fn notification_is_meeting_join(payload: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(payload)
+        .ok()
+        .and_then(|value| value.get("actions").and_then(|v| v.as_array()).cloned())
+        .is_some_and(|actions| {
+            actions.iter().any(|action| {
+                action.get("type").and_then(|v| v.as_str()) == Some("meeting_join")
+                    && action
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|url| !url.is_empty())
+            })
+        })
+}
+
+fn notification_is_meeting_card(payload: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return false;
+    };
+    let Some(actions) = value.get("actions").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let has_join = actions.iter().any(|action| {
+        action.get("type").and_then(|v| v.as_str()) == Some("meeting_join")
+            && action
+                .get("url")
+                .and_then(|v| v.as_str())
+                .is_some_and(|url| !url.is_empty())
+    });
+    let has_open_note = actions.iter().any(|action| {
+        let id = action
+            .get("id")
+            .or_else(|| action.get("action"))
+            .and_then(|v| v.as_str());
+        action.get("type").and_then(|v| v.as_str()) == Some("deeplink")
+            && id == Some("open-live-notes")
+            && action
+                .get("url")
+                .and_then(|v| v.as_str())
+                .is_some_and(|url| url.starts_with("screenpipe://meeting"))
+    });
+    has_join || has_open_note
+}
+
+#[cfg(test)]
+mod meeting_join_notification_tests {
+    use super::{notification_is_meeting_card, notification_is_meeting_join};
+
+    #[test]
+    fn meeting_join_panel_uses_shared_logical_bounds() {
+        let expected = [
+            ("small", 460.0, 124.0),
+            ("medium", 690.0, 186.0),
+            ("large", 920.0, 248.0),
+        ];
+        for (size, width, height) in expected {
+            let scale = super::shortcut_overlay_scale(size);
+            assert_eq!(super::meeting_join_notification_size(scale), (width, height));
+            assert_eq!(
+                super::meeting_notification_card_size(scale, 2),
+                (width, height + 10.0 * scale)
+            );
+            let payload = super::meeting_join_notification_payload(
+                r#"{"id":"meeting","actions":[]}"#,
+                scale,
+            );
+            let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(value["overlayScale"].as_f64(), Some(scale));
+        }
+    }
+
+    #[test]
+    fn meeting_join_uses_typed_action_instead_of_localized_copy() {
+        assert!(notification_is_meeting_join(
+            r#"{"actions":[{"type":"meeting_join","label":"Rejoindre","url":"https://meet.google.com/example"}]}"#
+        ));
+        assert!(!notification_is_meeting_join(
+            r#"{"actions":[{"type":"api","label":"join and take notes"}]}"#
+        ));
+        assert!(!notification_is_meeting_join("invalid"));
+        assert!(!notification_is_meeting_join(
+            r#"{"actions":[{"type":"meeting_join","url":""}]}"#
+        ));
+        assert!(notification_is_meeting_card(
+            r#"{"actions":[{"id":"open-live-notes","action":"open-live-notes","type":"deeplink","url":"screenpipe://meeting/42"}]}"#
+        ));
+        assert!(!notification_is_meeting_card(
+            r#"{"actions":[{"id":"open-live-notes","type":"deeplink","url":"screenpipe://activity"}]}"#
+        ));
+    }
+}
+
 /// What actually happened to an alert we tried to surface.
 ///
 /// `show_notification_panel` returned `Ok(())` whether it drew the panel or
@@ -3916,6 +4609,13 @@ pub(crate) async fn deliver_notification_panel(
     // The pill speaks up for its own alerts wherever it is native. Windows has
     // no native standalone panel, so only the overlay branch applies and
     // anything the pill refuses falls through to the webview panel below.
+    let meeting_card = notification_is_meeting_card(&payload);
+    let meeting_join = notification_is_meeting_join(&payload);
+    let payload = if meeting_join {
+        crate::notifications::meeting_join::with_preference(&app_handle, &payload)
+    } else {
+        payload
+    };
     #[cfg(target_os = "windows")]
     {
         native_actions::install_shortcut_action_callback(&app_handle);
@@ -3946,7 +4646,7 @@ pub(crate) async fn deliver_notification_panel(
             return Ok(NotificationDelivery::ShownOnOverlay);
         }
 
-        if native_notification::is_available() {
+        if !meeting_card && native_notification::is_available() {
             info!("Using native SwiftUI notification panel");
             if native_notification::show(&payload) {
                 // Emit event so the main window can save notification history + PostHog analytics
@@ -3958,8 +4658,25 @@ pub(crate) async fn deliver_notification_panel(
         }
     }
 
-    let window_width = 340.0;
-    let window_height = 380.0;
+    let overlay_scale = if meeting_card {
+        let size = crate::store::SettingsStore::get(&app_handle)
+            .unwrap_or_default()
+            .unwrap_or_default()
+            .shortcut_overlay_size;
+        shortcut_overlay_scale(&size)
+    } else {
+        1.0
+    };
+    let (window_width, window_height) = if meeting_card {
+        meeting_notification_card_size(overlay_scale, meeting_overlap_count(&payload))
+    } else {
+        (340.0, 380.0)
+    };
+    let panel_payload = if meeting_card {
+        meeting_notification_card_payload(&payload, overlay_scale)
+    } else {
+        payload.clone()
+    };
 
     // Position at top-right of the screen where the cursor is
     let (x, y) = {
@@ -4012,8 +4729,11 @@ pub(crate) async fn deliver_notification_panel(
     // If window exists, reposition to current screen and show
     if let Some(window) = app_handle.get_webview_window(label) {
         info!("notification-panel window exists, repositioning and showing");
+        window
+            .set_size(tauri::LogicalSize::new(window_width, window_height))
+            .map_err(|e| e.to_string())?;
         let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
-        let _ = app_handle.emit_to(label, "notification-panel-update", &payload);
+        let _ = app_handle.emit_to(label, "notification-panel-update", &panel_payload);
 
         // On macOS, skip window.show() — it calls makeKeyAndOrderFront which
         // steals focus from the user's current app. Use orderFront: on the
@@ -4156,7 +4876,7 @@ pub(crate) async fn deliver_notification_panel(
 
     // Wait for webview to mount React and register event listeners before emitting
     let app_clone = app_handle.clone();
-    let payload_clone = payload.clone();
+    let payload_clone = panel_payload;
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         info!("Emitting notification-panel-update event");
@@ -4885,7 +5605,7 @@ fn dir_size(path: &std::path::Path) -> u64 {
 pub fn set_autostart(app_handle: tauri::AppHandle, enabled: bool) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 
-    #[cfg(all(feature = "enterprise-build", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     if crate::enterprise_persistence::installed() {
         // The protected service owns startup for this package. Keep the
         // user-writable Run entry absent even if an old setting is toggled.
@@ -4895,10 +5615,10 @@ pub fn set_autostart(app_handle: tauri::AppHandle, enabled: bool) -> Result<(), 
             .map_err(|error| error.to_string());
     }
 
-    #[cfg(all(feature = "enterprise-build", target_os = "macos"))]
+    #[cfg(all(feature = "enterprise-support", target_os = "macos"))]
     crate::enterprise_autostart::set_macos_employee_autostart(&app_handle, enabled)?;
 
-    #[cfg(not(all(feature = "enterprise-build", target_os = "macos")))]
+    #[cfg(not(all(feature = "enterprise-support", target_os = "macos")))]
     {
         let manager = app_handle.autolaunch();
         if enabled {
@@ -4915,4 +5635,22 @@ pub fn set_autostart(app_handle: tauri::AppHandle, enabled: bool) -> Result<(), 
         manager.is_enabled().unwrap_or(false)
     );
     Ok(())
+}
+
+/// Apply only the screenshot acquisition rate. HD remains independently owned.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_screenshot_frame_rate(fps: u32) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        screenpipe_screen::screenshot_rate::set(fps).map_err(|error| {
+            warn!(fps, error = %error, "screenshot frame-rate update failed");
+            error.to_string()
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = fps;
+        Err("screenshot acquisition frame rate is supported on macOS and Windows".into())
+    }
 }

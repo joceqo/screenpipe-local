@@ -11,7 +11,6 @@ use axum::{
 use oasgen::{oasgen, OaSchema};
 use screenpipe_core::pipes::permissions::PipePermissions;
 
-use super::request_origin::ExplicitApiClient;
 use super::response_format::{
     is_passthrough, parse_fields, parse_format, render_list, rows_from, OutputFormat,
 };
@@ -19,7 +18,7 @@ use super::response_format::{
 /// Extracts an optional `Arc<PipePermissions>` from request extensions.
 /// Wrapper exists because `Option<Extension<T>>` falls back to oasgen's
 /// `impl<A: OaSchema> OaParameter for A` and `Extension<T>` is not OaSchema.
-pub(crate) struct OptionalPipePerms(Option<std::sync::Arc<PipePermissions>>);
+pub(crate) struct OptionalPipePerms(pub(crate) Option<std::sync::Arc<PipePermissions>>);
 
 impl<S: Send + Sync> FromRequestParts<S> for OptionalPipePerms {
     type Rejection = std::convert::Infallible;
@@ -67,7 +66,6 @@ use tokio::{
 };
 use tracing::{debug, error, warn};
 
-use crate::analytics;
 use crate::history_access::HistoryAccessPolicy;
 use crate::server::AppState;
 use crate::video_utils::extract_frame;
@@ -122,6 +120,11 @@ impl SearchContentType {
 #[derive(OaSchema, Deserialize)]
 pub(crate) struct SearchQuery {
     q: Option<String>,
+    /// Restrict retrieval to a saved starred interval.
+    starred_session_id: Option<String>,
+    /// Restrict captures to the union of starred intervals before pagination.
+    #[serde(default)]
+    starred_only: bool,
     #[serde(flatten)]
     pagination: PaginationQuery,
     #[serde(default)]
@@ -130,8 +133,8 @@ pub(crate) struct SearchQuery {
     /// consumers use ascending order so a bounded page cannot skip backlog.
     #[serde(default)]
     order: Order,
-    /// For input-event searches, exclude rows without resolved element or text
-    /// context before pagination is applied.
+    /// For input-event searches, keep scrolls and events with resolved element
+    /// or text context before pagination is applied.
     #[serde(default)]
     input_context_only: bool,
     #[serde(
@@ -392,8 +395,34 @@ fn parse_flexible_bool(s: &str) -> Result<bool, String> {
 }
 
 #[derive(OaSchema, Serialize, Deserialize, Clone)]
+pub struct StarredSearchHit {
+    #[serde(flatten)]
+    pub item: ContentItem,
+    /// User marked this capture's timestamp as important. Not an accuracy score.
+    /// Omitted when optional star metadata is unavailable, never guessed false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starred: Option<bool>,
+}
+
+fn captured_at(item: &ContentItem) -> String {
+    let timestamp = match item {
+        ContentItem::OCR(s) => Some(s.timestamp),
+        ContentItem::Audio(s) => Some(s.timestamp),
+        ContentItem::UI(s) => Some(s.timestamp),
+        ContentItem::Input(s) => Some(s.timestamp),
+        ContentItem::Parsed(s) => Some(s.timestamp),
+        ContentItem::Memory(_) => None,
+    };
+    timestamp.map(super::starred::stamp).unwrap_or_default()
+}
+
+#[derive(OaSchema, Serialize, Deserialize, Clone)]
 pub struct SearchResponse {
-    pub data: Vec<ContentItem>,
+    /// Filtering can omit pending captures. An empty result is not proof of
+    /// complete history. Range-exact completeness is deliberately not guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy: Option<SearchPrivacy>,
+    pub data: Vec<StarredSearchHit>,
     pub pagination: PaginationInfo,
     /// Metadata about cloud search availability (only present when cloud sync is available)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -404,6 +433,19 @@ pub struct SearchResponse {
     /// yielded co-occurring tags; omitted otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub related: Option<std::collections::HashMap<String, Vec<String>>>,
+}
+
+#[derive(Debug, OaSchema, Serialize, Deserialize, Clone)]
+pub struct SearchPrivacy {
+    pub completeness: String,
+    pub status_url: String,
+}
+
+pub(crate) fn search_privacy(protected: bool) -> Option<SearchPrivacy> {
+    protected.then(|| SearchPrivacy {
+        completeness: "unknown".into(),
+        status_url: "/privacy/status".into(),
+    })
 }
 
 /// How many co-occurring tags to pull for the `related` block. Spread across
@@ -517,8 +559,8 @@ fn group_related_tags(rows: Vec<(String, i64)>) -> std::collections::HashMap<Str
 }
 
 pub struct SearchCacheEntry {
+    privacy_epoch: i64,
     json_body: Bytes,
-    result_count: usize,
 }
 
 const SEARCH_CACHE_MAX_ITEMS: usize = 200;
@@ -542,40 +584,9 @@ fn build_search_cache_entry(response: &SearchResponse) -> Option<SearchCacheEntr
         return None;
     }
     Some(SearchCacheEntry {
+        privacy_epoch: 0,
         json_body: Bytes::from(json_body),
-        result_count: response.data.len(),
     })
-}
-
-fn capture_direct_api_search_value(client: &ExplicitApiClient, result_count: usize) {
-    if client.is_direct_api() && result_count > 0 {
-        analytics::capture_event_nonblocking(
-            "qualified_value_event",
-            crate::qualified_value::api_outcome_properties(
-                crate::qualified_value::ApiOutcomeKind::SearchResult,
-            ),
-        );
-    }
-}
-
-fn parsed_parser_profiles(content_items: &[ContentItem]) -> Vec<String> {
-    let mut parser_ids = Vec::new();
-    for item in content_items {
-        let ContentItem::Parsed(content) = item else {
-            continue;
-        };
-        if parser_ids
-            .iter()
-            .any(|parser_id| parser_id == &content.parser_id)
-        {
-            continue;
-        }
-        parser_ids.push(content.parser_id.clone());
-        if parser_ids.len() == 16 {
-            break;
-        }
-    }
-    parser_ids
 }
 
 /// Middle-truncate a string to at most `max_chars` characters.
@@ -858,6 +869,8 @@ fn deduplicate_ocr_and_ui(content_items: &mut Vec<ContentItem>) {
 pub(crate) fn compute_search_cache_key(query: &SearchQuery) -> u64 {
     let mut hasher = DefaultHasher::new();
     query.q.hash(&mut hasher);
+    query.starred_session_id.hash(&mut hasher);
+    query.starred_only.hash(&mut hasher);
     query.pagination.limit.hash(&mut hasher);
     query.pagination.offset.hash(&mut hasher);
     format!("{:?}", query.content_type).hash(&mut hasher);
@@ -1005,11 +1018,13 @@ fn empty_search_response(
     query: &SearchQuery,
     format: OutputFormat,
     fields: &Option<Vec<String>>,
+    protected: bool,
 ) -> Response<Body> {
     render_search(
         format,
         fields,
         &SearchResponse {
+            privacy: search_privacy(protected),
             data: Vec::new(),
             pagination: PaginationInfo {
                 limit: query.pagination.limit,
@@ -1028,7 +1043,6 @@ pub(crate) async fn search(
     Query(mut query): Query<SearchQuery>,
     State(state): State<Arc<AppState>>,
     OptionalPipePerms(pipe_perms): OptionalPipePerms,
-    api_client: ExplicitApiClient,
 ) -> Result<Response<Body>, (StatusCode, JsonResponse<serde_json::Value>)> {
     // Presentation-only: parsed up front so a bad `format` 400s before any
     // DB work. Only the default JSON representation is cached; alternate
@@ -1079,10 +1093,65 @@ pub(crate) async fn search(
         ));
     }
 
+    if let Some(id) = &query.starred_session_id {
+        let session = state
+            .db
+            .get_starred_session(id)
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    JsonResponse(json!({"error":"could not load starred interval"})),
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    JsonResponse(json!({"error":"starred session not found"})),
+                )
+            })?;
+        let start = DateTime::parse_from_rfc3339(&session.start)
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    JsonResponse(json!({"error":"invalid saved interval"})),
+                )
+            })?
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339(&session.end)
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    JsonResponse(json!({"error":"invalid saved interval"})),
+                )
+            })?
+            .with_timezone(&Utc);
+        query.start_time = Some(query.start_time.map_or(start, |s| s.max(start)));
+        // Existing search predicates are inclusive; starred intervals are [start,end).
+        let last_included = end - chrono::Duration::nanoseconds(1);
+        query.end_time = Some(
+            query
+                .end_time
+                .map_or(last_included, |e| e.min(last_included)),
+        );
+        if query.start_time > query.end_time {
+            return Ok(empty_search_response(
+                &query,
+                format,
+                &fields,
+                state.db.protected_reads_enabled(),
+            ));
+        }
+    }
     let wholly_before_history_cutoff =
         apply_search_query_history_access(&state.history_access, &mut query, Utc::now());
     if wholly_before_history_cutoff {
-        return Ok(empty_search_response(&query, format, &fields));
+        return Ok(empty_search_response(
+            &query,
+            format,
+            &fields,
+            state.db.protected_reads_enabled(),
+        ));
     }
 
     debug!(
@@ -1104,11 +1173,45 @@ pub(crate) async fn search(
     );
 
     // Check cache first (only for queries without frame extraction)
-    let cache_key = compute_search_cache_key(&query);
+    let storage_read = state.db.storage_read_token().await.map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            JsonResponse(json!({"error":e.to_string()})),
+        )
+    })?;
+    let release_epoch = state
+        .db
+        .release_epoch()
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                JsonResponse(json!({"code":"privacy_pending"})),
+            )
+        })?
+        .unwrap_or(0);
+    let cache_key = compute_search_cache_key(&query)
+        ^ (release_epoch as u64).rotate_left(7)
+        ^ (storage_read.revision as u64).rotate_left(17)
+        ^ state
+            .starred_revision
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .rotate_left(37);
+
     if !history_restricted && !query.include_frames && cacheable_render && !pipe_data_restricted {
-        if let Some(cached) = state.search_cache.get(&cache_key).await {
+        if let Some(cached) = state
+            .search_cache
+            .get(&cache_key)
+            .await
+            .filter(|entry| entry.privacy_epoch == release_epoch)
+        {
             debug!("search cache hit for key {}", cache_key);
-            capture_direct_api_search_value(&api_client, cached.result_count);
+            let _admission = storage_read.admit(&state.db.pool).await.map_err(|e| {
+                (
+                    StatusCode::CONFLICT,
+                    JsonResponse(json!({"error":e.to_string()})),
+                )
+            })?;
             return Ok(render_cached_search(&cached));
         }
     }
@@ -1138,21 +1241,27 @@ pub(crate) async fn search(
     // unbounded scan beside the page query. Serial execution halves the number
     // of simultaneous SQLite statements per admitted request while the outer
     // deadline still covers the complete operation.
-    let search_and_count = async {
+    let query = &query;
+    let state = &state;
+    let search_range = |range_start, range_end, page_limit, page_offset| async move {
         if parsed_search {
             let parsed_query = SemanticContextQuery {
                 frame_id: query.frame_id,
                 q: query.q.clone(),
-                start_time: query.start_time,
-                end_time: query.end_time,
+                start_time: range_start,
+                end_time: range_end,
                 app_name: query.app_name.clone(),
                 window_name: query.window_name.clone(),
                 actor_id: query.actor_id,
-                limit: query.pagination.limit,
-                offset: query.pagination.offset,
+                limit: page_limit,
+                offset: page_offset,
                 order: query.order,
             };
-            let results = state.db.search_semantic_context(&parsed_query).await?;
+            let results = if page_limit == 0 {
+                Vec::new()
+            } else {
+                state.db.search_semantic_context(&parsed_query).await?
+            };
             let total = state.db.count_semantic_context(&parsed_query).await?;
             return Ok::<_, sqlx::Error>((SearchPage::Parsed(results), total));
         }
@@ -1161,39 +1270,43 @@ pub(crate) async fn search(
             .content_type
             .database_type()
             .expect("non-parsed search type must map to a database content type");
-        let results = state
-            .db
-            .search_with_tags_ordered_lightweight(
-                query_str,
-                content_type.clone(),
-                query.pagination.limit,
-                query.pagination.offset,
-                query.start_time,
-                query.end_time,
-                query.app_name.as_deref(),
-                query.window_name.as_deref(),
-                query.min_length,
-                query.max_length,
-                query.speaker_ids.clone(),
-                query.frame_name.as_deref(),
-                query.browser_url.as_deref(),
-                query.focused,
-                query.speaker_name.as_deref(),
-                query.device_name.as_deref(),
-                query.machine_id.as_deref(),
-                query.on_screen,
-                query.input_context_only,
-                tags,
-                query.order,
-            )
-            .await?;
+        let results = if page_limit == 0 {
+            Vec::new()
+        } else {
+            state
+                .db
+                .search_with_tags_ordered_lightweight(
+                    query_str,
+                    content_type.clone(),
+                    page_limit,
+                    page_offset,
+                    range_start,
+                    range_end,
+                    query.app_name.as_deref(),
+                    query.window_name.as_deref(),
+                    query.min_length,
+                    query.max_length,
+                    query.speaker_ids.clone(),
+                    query.frame_name.as_deref(),
+                    query.browser_url.as_deref(),
+                    query.focused,
+                    query.speaker_name.as_deref(),
+                    query.device_name.as_deref(),
+                    query.machine_id.as_deref(),
+                    query.on_screen,
+                    query.input_context_only,
+                    tags,
+                    query.order,
+                )
+                .await?
+        };
         let total = state
             .db
             .count_search_results_with_tags_filtered(
                 query_str,
                 content_type,
-                query.start_time,
-                query.end_time,
+                range_start,
+                range_end,
                 query.app_name.as_deref(),
                 query.window_name.as_deref(),
                 query.min_length,
@@ -1211,6 +1324,78 @@ pub(crate) async fn search(
         Ok::<_, sqlx::Error>((SearchPage::Standard(results), total))
     };
 
+    let search_and_count = async {
+        if !query.starred_only {
+            return search_range(
+                query.start_time,
+                query.end_time,
+                query.pagination.limit,
+                query.pagination.offset,
+            )
+            .await;
+        }
+        let mut page = if parsed_search {
+            SearchPage::Parsed(Vec::new())
+        } else {
+            SearchPage::Standard(Vec::new())
+        };
+        // Memories have no captured timestamp and never count as starred evidence.
+        if query.content_type == SearchContentType::Memory {
+            return Ok((page, 0));
+        }
+        let lower = query.start_time.unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+        let upper = query.end_time.unwrap_or_else(Utc::now);
+        // Session stamps use millisecond precision. Bounds are intersected again
+        // below to preserve a caller's higher-precision start/end filters.
+        let mut ranges = state
+            .db
+            .starred_search_ranges(
+                &super::starred::stamp(lower),
+                &super::starred::stamp(
+                    upper
+                        .checked_add_signed(chrono::Duration::milliseconds(1))
+                        .unwrap_or(upper),
+                ),
+            )
+            .await?;
+        if ranges.len() > 100 {
+            return Err(sqlx::Error::InvalidArgument("starred search covers more than 100 disjoint intervals; narrow start_time/end_time".into()));
+        }
+        if matches!(query.order, Order::Descending) {
+            ranges.reverse();
+        }
+        let mut total = 0;
+        let mut offset = query.pagination.offset;
+        let mut limit = query.pagination.limit;
+        for (start, end) in ranges {
+            let parse = |s: &str| {
+                DateTime::parse_from_rfc3339(s)
+                    .map(|t| t.with_timezone(&Utc))
+                    .map_err(|e| sqlx::Error::Protocol(e.to_string()))
+            };
+            let start = parse(&start)?.max(lower);
+            let end = (parse(&end)? - chrono::Duration::nanoseconds(1)).min(upper);
+            if start > end {
+                continue;
+            }
+            let (found, count) = search_range(Some(start), Some(end), limit, offset).await?;
+            total += count;
+            offset = offset.saturating_sub(count.min(u32::MAX as usize) as u32);
+            match (&mut page, found) {
+                (SearchPage::Standard(rows), SearchPage::Standard(mut found)) => {
+                    limit = limit.saturating_sub(found.len() as u32);
+                    rows.append(&mut found);
+                }
+                (SearchPage::Parsed(rows), SearchPage::Parsed(mut found)) => {
+                    limit = limit.saturating_sub(found.len() as u32);
+                    rows.append(&mut found);
+                }
+                _ => unreachable!(),
+            }
+        }
+        Ok((page, total))
+    };
+
     let database_result = match timeout(Duration::from_secs(30), search_and_count).await {
         Ok(result) => result,
         Err(_) => {
@@ -1221,6 +1406,12 @@ pub(crate) async fn search(
 
     let (results, mut total) = match database_result {
         Ok(result) => result,
+        Err(sqlx::Error::InvalidArgument(message)) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                JsonResponse(json!({"error": message})),
+            ));
+        }
         Err(error) => {
             if let Some(response) = classified_search_database_response(&error) {
                 warn!("search database operation was interrupted or resource-limited: {error}");
@@ -1459,31 +1650,6 @@ pub(crate) async fn search(
 
     debug!("search completed: found {} results", total);
 
-    let response_non_empty = !content_items.is_empty();
-    let parsed_parser_profiles = if parsed_search {
-        parsed_parser_profiles(&content_items)
-    } else {
-        Vec::new()
-    };
-
-    // Track search analytics
-    analytics::capture_event_nonblocking(
-        "search_performed",
-        serde_json::json!({
-            "query_length": query.q.as_ref().map(|q| q.len()).unwrap_or(0),
-            "content_type": format!("{:?}", query.content_type),
-            "request_source": api_client.source_label(),
-            "has_date_filter": query.start_time.is_some() || query.end_time.is_some(),
-            "has_app_filter": query.app_name.is_some(),
-            "result_count": total,
-            "non_empty": response_non_empty,
-            "parsed_non_empty": parsed_search && response_non_empty,
-            "parsed_parser_profiles": parsed_parser_profiles,
-            "limit": query.pagination.limit,
-            "offset": query.pagination.offset,
-        }),
-    );
-
     // Get cloud search metadata
     let time_range = match (query.start_time, query.end_time) {
         (Some(start), Some(end)) => Some(crate::cloud_search::TimeRange { start, end }),
@@ -1498,8 +1664,40 @@ pub(crate) async fn search(
         None
     };
 
+    let timestamps: Vec<_> = content_items.iter().map(captured_at).collect();
+    // Stars annotate these results; failure must not hide already-retrieved
+    // recordings from chat or workflow evidence research. Explicit star filters
+    // are resolved above and still fail rather than broadening the search.
+    let starred = match tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        state.db.starred_timestamps(&timestamps),
+    )
+    .await
+    {
+        Ok(Ok(starred)) => Some(starred),
+        Ok(Err(error)) => {
+            warn!(%error, "search returned recordings without optional star metadata");
+            None
+        }
+        Err(_) => {
+            warn!("search star metadata timed out; returning recordings without annotations");
+            None
+        }
+    };
+    let starred_metadata_available = starred.is_some();
     let response = SearchResponse {
-        data: content_items,
+        privacy: search_privacy(state.db.protected_reads_enabled()),
+        data: content_items
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| StarredSearchHit {
+                item,
+                starred: starred
+                    .as_ref()
+                    .and_then(|values| values.get(index))
+                    .copied(),
+            })
+            .collect(),
         pagination: PaginationInfo {
             limit: query.pagination.limit,
             offset: query.pagination.offset,
@@ -1509,23 +1707,34 @@ pub(crate) async fn search(
         related,
     };
 
-    capture_direct_api_search_value(&api_client, response.data.len());
-
-    // Cache the result (only for queries without frame extraction). Cache hits
-    // serve the pre-serialized JSON bytes directly for the common response
-    // shape, avoiding repeated deep clones of text-heavy search payloads.
-    if !history_restricted && !query.include_frames && cacheable_render && !pipe_data_restricted {
-        if let Some(cache_entry) = build_search_cache_entry(&response) {
-            let rendered = render_cached_search(&cache_entry);
-            state
-                .search_cache
-                .insert(cache_key, Arc::new(cache_entry))
-                .await;
-            return Ok(rendered);
-        }
+    let cache_entry = if !history_restricted
+        && starred_metadata_available
+        && !query.include_frames
+        && cacheable_render
+        && !pipe_data_restricted
+    {
+        build_search_cache_entry(&response).map(|mut entry| {
+            entry.privacy_epoch = release_epoch;
+            entry
+        })
+    } else {
+        None
+    };
+    let rendered = if let Some(entry) = &cache_entry {
+        render_cached_search(entry)
+    } else {
+        render_search(format, &fields, &response)
+    };
+    let _admission = storage_read.admit(&state.db.pool).await.map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            JsonResponse(json!({"error":e.to_string()})),
+        )
+    })?;
+    if let Some(entry) = cache_entry {
+        state.search_cache.insert(cache_key, Arc::new(entry)).await;
     }
-
-    Ok(render_search(format, &fields, &response))
+    Ok(rendered)
 }
 
 #[oasgen]
@@ -1711,6 +1920,8 @@ mod tests {
 
     fn search_query(content_type: SearchContentType, app_name: Option<&str>) -> SearchQuery {
         SearchQuery {
+            starred_session_id: None,
+            starred_only: false,
             q: None,
             pagination: PaginationQuery {
                 limit: 20,
@@ -2264,6 +2475,8 @@ mod tests {
     fn test_search_cache_key_deterministic() {
         // Same query should produce same cache key
         let query1 = SearchQuery {
+            starred_session_id: None,
+            starred_only: false,
             q: Some("test".to_string()),
             pagination: PaginationQuery {
                 limit: 10,
@@ -2299,6 +2512,8 @@ mod tests {
         };
 
         let query2 = SearchQuery {
+            starred_session_id: None,
+            starred_only: false,
             q: Some("test".to_string()),
             pagination: PaginationQuery {
                 limit: 10,
@@ -2342,6 +2557,8 @@ mod tests {
     #[test]
     fn test_search_cache_key_differs_for_different_queries() {
         let query1 = SearchQuery {
+            starred_session_id: None,
+            starred_only: false,
             q: Some("test".to_string()),
             pagination: PaginationQuery {
                 limit: 10,
@@ -2377,6 +2594,8 @@ mod tests {
         };
 
         let query2 = SearchQuery {
+            starred_session_id: None,
+            starred_only: false,
             q: Some("different".to_string()),
             pagination: PaginationQuery {
                 limit: 10,
@@ -2427,6 +2646,8 @@ mod tests {
     #[test]
     fn test_search_cache_key_distinguishes_on_screen() {
         let mk = |on_screen: Option<bool>| SearchQuery {
+            starred_session_id: None,
+            starred_only: false,
             q: Some("test".to_string()),
             pagination: PaginationQuery {
                 limit: 10,
@@ -2473,6 +2694,8 @@ mod tests {
     #[test]
     fn test_search_cache_key_distinguishes_include_related() {
         let mk = |include_related: bool| SearchQuery {
+            starred_session_id: None,
+            starred_only: false,
             q: Some("test".to_string()),
             pagination: PaginationQuery {
                 limit: 10,
@@ -2567,8 +2790,15 @@ mod tests {
                 updated_at: "2026-06-30T00:00:00Z".to_string(),
             })
         };
-        let response = |data| SearchResponse {
-            data,
+        let response = |data: Vec<ContentItem>| SearchResponse {
+            privacy: None,
+            data: data
+                .into_iter()
+                .map(|item| StarredSearchHit {
+                    item,
+                    starred: Some(false),
+                })
+                .collect(),
             pagination: PaginationInfo {
                 limit: 20,
                 offset: 0,
@@ -2636,5 +2866,34 @@ mod tests {
         let result = truncate_middle(text, 10);
         assert!(result.chars().count() > 10); // marker adds chars, but original content is truncated
         assert!(result.contains("...(truncated"));
+    }
+}
+
+/// A response shares one snapshot across candidate selection, pagination counts,
+/// and payload hydration. WebSocket history reads own their scope in the DB.
+pub(crate) async fn storage_snapshot_middleware(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = request.uri().path();
+    let read = (request.method() == axum::http::Method::GET
+        && (matches!(path, "/search" | "/search/keyword" | "/elements")
+            || (path.starts_with("/frames/")
+                && ["/text", "/ocr", "/context", "/metadata", "/elements"]
+                    .iter()
+                    .any(|suffix| path.ends_with(suffix)))))
+        || (request.method() == axum::http::Method::POST && path == "/raw_sql");
+    if !read {
+        return next.run(request).await;
+    }
+    match state.db.read_snapshot(next.run(request)).await {
+        Ok(response) => response,
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({"error": error.to_string()})),
+        )
+            .into_response(),
     }
 }

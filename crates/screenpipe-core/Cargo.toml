@@ -12,6 +12,7 @@ license-file = { workspace = true }
 edition = { workspace = true }
 
 [dependencies]
+screenpipe-fs = { path = "../screenpipe-fs" }
 screenpipe-cpu-features = { path = "../screenpipe-cpu-features" }
 screenpipe-events = { path = "../screenpipe-events" }
 futures = { workspace = true }
@@ -21,6 +22,7 @@ which = { workspace = true }
 ffmpeg-sidecar = { git = "https://github.com/nathanbabcock/ffmpeg-sidecar", rev = "b0f48a514235d1278d860f4a0af66aa9d6e1618d" }
 log = { workspace = true }
 anyhow = { workspace = true }
+diffy = "0.4"
 arc-swap = { workspace = true }
 agent-client-protocol = { version = "=1.2.0", features = ["unstable_auth_methods"], optional = true }
 
@@ -31,6 +33,7 @@ regex = { workspace = true, optional = true }
 lazy_static = { workspace = true, optional = true }
 
 tracing = { workspace = true }
+screenpipe-resource = { path = "../screenpipe-resource" }
 
 
 dirs = { workspace = true }
@@ -46,7 +49,7 @@ argon2 = { workspace = true, optional = true }
 chacha20poly1305 = { workspace = true, optional = true }
 hmac = { version = "0.12", optional = true }
 sha2 = { workspace = true }
-base64 = { workspace = true, optional = true }
+base64 = { workspace = true }
 zeroize = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 reqwest = { workspace = true }
@@ -86,7 +89,6 @@ cloud-sync = [
     "dep:argon2",
     "dep:chacha20poly1305",
     "dep:hmac",
-    "dep:base64",
     "dep:zeroize",
     "dep:thiserror",
     "dep:screenpipe-sync",

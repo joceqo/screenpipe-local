@@ -4,8 +4,11 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { isLocalWorkflowTask } from "@/lib/workflows/task-names";
 import { localFetch } from "@/lib/api";
 import { useSettings } from "@/lib/hooks/use-settings";
+import { useGT } from "gt-react";
+
 
 export interface TemplatePipe {
   name: string;
@@ -37,6 +40,7 @@ interface PipeStatus {
 }
 
 export function usePipes() {
+  const ui = useGT();
   const [pipes, setPipes] = useState<PipeStatus[]>([]);
   const [templatePipes, setTemplatePipes] = useState<TemplatePipe[]>([]);
   const [promptPipes, setPromptPipes] = useState<TemplatePipe[]>([]);
@@ -51,7 +55,7 @@ export function usePipes() {
       const res = await localFetch("/pipes");
       if (!res.ok) throw new Error(`scheduled tasks API returned ${res.status}`);
       const json = await res.json();
-      const allPipes: PipeStatus[] = json.data || [];
+      const allPipes = ((json.data || []) as PipeStatus[]).filter(pipe => !isLocalWorkflowTask(pipe.config.name));
       setPipes(allPipes);
 
       const toTemplatePipe = (p: PipeStatus): TemplatePipe => ({
@@ -74,7 +78,7 @@ export function usePipes() {
         .map(toTemplatePipe);
       setPromptPipes(withPrompt);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "failed to fetch scheduled tasks");
+      setError(e instanceof Error ? e.message : ui("failed to fetch scheduled tasks"));
     } finally {
       setLoading(false);
     }

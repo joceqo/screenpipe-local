@@ -15,6 +15,14 @@ export const commands = {
 async activateAppAfterOauth() : Promise<void> {
     await TAURI_INVOKE("activate_app_after_oauth");
 },
+async analyzeWorkflows(days: number | null, profile: JsonValue | null) : Promise<Result<JsonValue, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("analyze_workflows", { days, profile }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 /**
  * Reconcile the live app + the next-boot config with the current enterprise
  * hidden-UI policy. The frontend calls this right after pushing a freshly
@@ -119,6 +127,25 @@ async calendarResetPermission() : Promise<Result<string, string>> {
 async calendarStatus() : Promise<Result<CalendarStatus, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("calendar_status") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async canSwitchToPersonalAccount() : Promise<boolean> {
+    return await TAURI_INVOKE("can_switch_to_personal_account");
+},
+async cancelStorageMigration(root: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("cancel_storage_migration", { root }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async cancelWorkflowVideo(id: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("cancel_workflow_video", { id }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -293,23 +320,21 @@ async codingWorkspacePrepare(conversationId: string, prompt: string, startingPat
     else return { status: "error", error: e  as any };
 }
 },
-async completeOnboarding() : Promise<Result<null, string>> {
+/**
+ * Explicit Settings action. Keep exclusive lifecycle ownership through reopen,
+ * including after a failure, even if the requesting webview closes.
+ */
+async compactStorage(root: string, generation: string) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("complete_onboarding") };
+    return { status: "ok", data: await TAURI_INVOKE("compact_storage", { root, generation }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-/**
- * Mark the current app run as explicitly cleared to read browser Safe Storage.
- * Used by the owned-browser cookie menu's enable-and-retry action so the next
- * navigate can proceed to the macOS Keychain prompt without showing a second
- * in-app confirmation card.
- */
-async confirmBrowserCookieAccessForSession() : Promise<Result<null, string>> {
+async completeOnboarding() : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("confirm_browser_cookie_access_for_session") };
+    return { status: "ok", data: await TAURI_INVOKE("complete_onboarding") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -365,9 +390,9 @@ async copyTextToClipboard(text: string) : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
-async deleteBrainView(id: string) : Promise<Result<null, string>> {
+async createWorkflowVideo(id: string, scenes: WorkflowVideoScene[]) : Promise<Result<WorkflowVideoResult, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("delete_brain_view", { id }) };
+    return { status: "ok", data: await TAURI_INVOKE("create_workflow_video", { id, scenes }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -405,6 +430,14 @@ async deleteDeviceLocalData(machineId: string) : Promise<Result<string, string>>
     else return { status: "error", error: e  as any };
 }
 },
+async deleteOriginalStorageDatabase(root: string, generation: string, confirmPermanentDeletion: boolean) : Promise<Result<number, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_original_storage_database", { root, generation, confirmPermanentDeletion }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async disableKeychainEncryption() : Promise<Result<KeychainStatus, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("disable_keychain_encryption") };
@@ -420,6 +453,17 @@ async disableKeychainEncryption() : Promise<Result<KeychainStatus, string>> {
 async disableOverlayClickThrough() : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("disable_overlay_click_through") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Outputs remain available while reviewing. Explicit discard bounds permanent local storage.
+ */
+async discardWorkflowVideo(id: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("discard_workflow_video", { id }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -456,6 +500,14 @@ async enableOverlayClickThrough() : Promise<Result<null, string>> {
 async ensureWebviewFocus() : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("ensure_webview_focus") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async ensureWorkflowsRuntime() : Promise<Result<JsonValue, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("ensure_workflows_runtime") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -504,6 +556,14 @@ async forceRegenerateSuggestions() : Promise<Result<CachedSuggestions, string>> 
 async generateActivityHistory(start: string, end: string, idempotencyKey: string) : Promise<Result<PersistedActivityHistory, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("generate_activity_history", { start, end, idempotencyKey }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async generateWorkflowSkill(workflow: JsonValue, profile: JsonValue | null) : Promise<Result<JsonValue, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("generate_workflow_skill", { workflow, profile }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -566,14 +626,6 @@ async getAudioDevices() : Promise<Result<AudioDeviceInfo[], string>> {
  */
 async getBootPhase() : Promise<BootPhaseSnapshot> {
     return await TAURI_INVOKE("get_boot_phase");
-},
-/**
- * Read the current runtime value of the global cookie-access flag.
- * Frontend calls this on startup to hydrate the AtomicBool from the
- * persisted store value.
- */
-async getBrowserCookieAccessGranted() : Promise<boolean> {
-    return await TAURI_INVOKE("get_browser_cookie_access_granted");
 },
 /**
  * Returns per-browser automation permission status for all installed Chromium browsers.
@@ -786,13 +838,23 @@ async getScreenpipeAiGatewayUrl() : Promise<Result<string, string>> {
 },
 /**
  * Tauri command: absolute path of the screenpipe base dir (where store.bin
- * lives). Honors SCREENPIPE_DATA_DIR; the webview must use this instead of
- * hardcoding ~/.screenpipe, or it reads/writes a different settings file
- * than the Rust side whenever the override is set.
+ * lives). Honors SCREENPIPE_DATA_DIR at launch and remains stable when startup
+ * selects a different recording folder, so the webview and Rust share a store.
  */
 async getScreenpipeBaseDir() : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_screenpipe_base_dir") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getStorageMigrationActivity() : Promise<StorageMigrationActivity> {
+    return await TAURI_INVOKE("get_storage_migration_activity");
+},
+async getStorageMigrationStatus() : Promise<Result<StorageMigrationStatus, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_storage_migration_status") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -831,6 +893,17 @@ async getSyncStatus() : Promise<Result<SyncStatusResponse, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async getWorkflowsRuntime() : Promise<JsonValue> {
+    return await TAURI_INVOKE("get_workflows_runtime");
+},
+async grokbotConnection(action: string) : Promise<Result<JsonValue, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("grokbot_connection", { action }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async hideMainWindow() : Promise<void> {
     await TAURI_INVOKE("hide_main_window");
 },
@@ -845,6 +918,14 @@ async hideNotificationPanel() : Promise<Result<null, string>> {
 async hideShortcutReminder() : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("hide_shortcut_reminder") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async hideStarredSessions() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("hide_starred_sessions") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -903,14 +984,6 @@ async importSkill(sourcePath: string) : Promise<Result<ImportedSkill, string>> {
 async initSync(password: string) : Promise<Result<boolean, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("init_sync", { password }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-async installBrainViewTemplateKit(request: InstallBrainViewTemplateKitRequest) : Promise<Result<BrainViewDefinition, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("install_brain_view_template_kit", { request }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -989,22 +1062,6 @@ async isServerRunning() : Promise<Result<boolean, string>> {
  */
 async isTelemetryDisabledByEnv() : Promise<boolean> {
     return await TAURI_INVOKE("is_telemetry_disabled_by_env");
-},
-async listBrainViewTemplateKits() : Promise<Result<BrainViewTemplateKit[], string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("list_brain_view_template_kits") };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-async listBrainViews() : Promise<Result<BrainViewDefinition[], string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("list_brain_views") };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
 },
 async listCacheFiles() : Promise<Result<CacheFile[], string>> {
     try {
@@ -1152,9 +1209,9 @@ async livetextUpdatePosition(frameId: string, x: number, y: number, w: number, h
     else return { status: "error", error: e  as any };
 }
 },
-async loadBrainViewCanvas(viewId: string) : Promise<Result<BrainViewCanvasDocument | null, string>> {
+async loadWorkflowRecording(timestamp: string, appName: string) : Promise<Result<JsonValue, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("load_brain_view_canvas", { viewId }) };
+    return { status: "ok", data: await TAURI_INVOKE("load_workflow_recording", { timestamp, appName }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1285,12 +1342,11 @@ async openGoogleCalendarAuthWindow(authUrl: string) : Promise<Result<null, strin
 },
 /**
  * Open the screenpipe.com login page.
- * macOS: ASWebAuthenticationSession (system-managed sheet, forwards callback).
- * Windows/Linux: in-app WebView that intercepts the screenpipe:// redirect.
+ * Normal login opens the user's default browser and returns through the
+ * versioned app-specific deep-link callback.
  *
- * `fresh_session` is used by "use different account": macOS asks
- * ASWebAuthenticationSession for an ephemeral browser session instead of
- * reusing Safari cookies, and Windows/Linux use a throwaway webview profile.
+ * `fresh_session` is used by "use different account": macOS uses an ephemeral
+ * ASWebAuthenticationSession and Windows/Linux use a throwaway webview profile.
  * Returns the device code when this call started the browser device-code flow,
  * and an empty string for every path that needs no out-of-band confirmation
  * (macOS auth session, embedded WebView fallback).
@@ -1359,6 +1415,14 @@ async openWindowsShellTarget(target: string) : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async openWorkflowCapturedMoment(frameId: number, timestamp: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("open_workflow_captured_moment", { frameId, timestamp }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 /**
  * Dismiss the current recording incident shown in the overlay.
  */
@@ -1378,131 +1442,6 @@ async overlayDismissIncident() : Promise<Result<null, string>> {
 async overlayRestartRecording() : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("overlay_restart_recording") };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * Clear all browsing data for the owned-browser webview: cookies, injected
- * cookies, site storage, and cache. This resets the current shared owned
- * browser slate; per-chat isolation belongs to the follow-up PR.
- */
-async ownedBrowserClearBrowsingData() : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("owned_browser_clear_browsing_data") };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * Hide the embedded webview without destroying it. Equivalent to calling
- * `set_bounds` with zero dimensions, but more explicit at the call site.
- */
-async ownedBrowserHide() : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("owned_browser_hide") };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * Move through the selected webview's own navigation history. A missing tab
- * id addresses the agent-controlled default browser.
- */
-async ownedBrowserHistory(tabId: string | null, direction: string) : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("owned_browser_history", { tabId, direction }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * Navigate the embedded webview to `url`.
- *
- * Frontend restore/reload calls pass the foreground conversation id as
- * `owner`, so the entire browser lifecycle stays scoped to that chat. Retry
- * paths that are continuing a pipe/chat-owned navigation (for example after an
- * extension or cookie-consent flow) can pass the original `owner` through so
- * the follow-up navigate does not look like a fresh restore in every chat.
- */
-async ownedBrowserNavigate(url: string, owner: string | null, reveal: boolean | null) : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("owned_browser_navigate", { url, owner, reveal }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-async ownedBrowserResolveSessionAccess(requestId: string, allow: boolean) : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("owned_browser_resolve_session_access", { requestId, allow }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * Position and size the embedded child webview. The frontend sends
- * viewport-relative coords from the same window that hosts the child, so
- * they can be applied as parent-local bounds. Call with width/height = 0
- * to hide.
- */
-async ownedBrowserSetBounds(parent: string, x: number, y: number, width: number, height: number) : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("owned_browser_set_bounds", { parent, x, y, width, height }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-async ownedBrowserTabClearBrowsingData(tabId: string) : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("owned_browser_tab_clear_browsing_data", { tabId }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-async ownedBrowserTabClose(tabId: string) : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("owned_browser_tab_close", { tabId }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-async ownedBrowserTabHide(tabId: string) : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("owned_browser_tab_hide", { tabId }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * Navigate one user-created browser tab without touching the agent-controlled
- * default tab. If its native child is not mounted yet, the URL is consumed by
- * the first bounds update.
- */
-async ownedBrowserTabNavigate(tabId: string, url: string, owner: string | null) : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("owned_browser_tab_navigate", { tabId, url, owner }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * Position one user-created browser tab. Every tab owns a distinct native
- * child webview and retains its page state while another tab is visible.
- */
-async ownedBrowserTabSetBounds(tabId: string, parent: string, x: number, y: number, width: number, height: number) : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("owned_browser_tab_set_bounds", { tabId, parent, x, y, width, height }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -2044,6 +1983,9 @@ async registerWindowShortcuts() : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async releaseWorkflowRecording(url: string) : Promise<void> {
+    await TAURI_INVOKE("release_workflow_recording", { url });
+},
 async remoteSyncDiscoverHosts() : Promise<Result<DiscoveredHost[], string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("remote_sync_discover_hosts") };
@@ -2239,12 +2181,35 @@ async resizeSearchWindow(width: number, height: number) : Promise<Result<null, s
 }
 },
 /**
+ * Resolve a local AI tool config without replacing a symlink during setup.
+ */
+async resolveAiToolConfigPath(path: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("resolve_ai_tool_config_path", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Restart only after the user explicitly clicks the in-app action. macOS's
  * native Screen Recording sheet includes a "Later" choice; closing that sheet
  * must never be treated as consent to relaunch screenpipe.
  */
 async restartAfterScreenRecordingPermission() : Promise<void> {
     await TAURI_INVOKE("restart_after_screen_recording_permission");
+},
+/**
+ * Restart the app after an explicit user action so an exact short-read
+ * quarantine can be verified in a fresh process before recording resumes.
+ */
+async restartDatabaseVerification() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("restart_database_verification") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 },
 /**
  * Banner-click restart. Mirror the auto-update path: gate, stop server, then
@@ -2268,6 +2233,18 @@ async resumeGlobalShortcuts() : Promise<Result<null, string>> {
 }
 },
 /**
+ * Automatic retry preserves capture intent; unlike the user command it must
+ * not turn recording back on after the user stopped it.
+ */
+async retryScreenpipe() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("retry_screenpipe") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Reveal a file in the OS file browser (Finder / Explorer / etc).
  */
 async revealInDefaultBrowser(path: string) : Promise<Result<null, string>> {
@@ -2285,22 +2262,6 @@ async revealInDefaultBrowser(path: string) : Promise<Result<null, string>> {
 async rollbackToVersion(version: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("rollback_to_version", { version }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-async saveBrainView(request: SaveBrainViewRequest) : Promise<Result<BrainViewDefinition, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("save_brain_view", { request }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-async saveBrainViewCanvas(request: SaveBrainViewCanvasRequest) : Promise<Result<BrainViewCanvasDocument, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("save_brain_view_canvas", { request }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -2342,6 +2303,14 @@ async saveEnterpriseTeamConfig(isAdmin: boolean | null, licenseActive: boolean |
     else return { status: "error", error: e  as any };
 }
 },
+async saveWorkflowSkill(draft: JsonValue) : Promise<Result<JsonValue, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("save_workflow_skill", { draft }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 /**
  * Scan the standard locations for skill folders the user could import.
  */
@@ -2367,6 +2336,9 @@ async searchNavigateToTimeline(timestamp: string, frameId: number | null, search
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async setActivitySyncEnabled(activities: boolean) : Promise<void> {
+    await TAURI_INVOKE("set_activity_sync_enabled", { activities });
 },
 /**
  * Persist the user's explicit Settings choice. Automatic launch reconciliation
@@ -2409,31 +2381,6 @@ async setAppScreenCaptureProtection(hidden: boolean) : Promise<Result<ScreenCapt
 async setAutostart(enabled: boolean) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("set_autostart", { enabled }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * Persist the global browser cookie-access permission. Called from the
- * frontend when the user clicks "Use browser session" in the prompt card
- * or toggles the setting in the settings page.
- */
-async setBrowserCookieAccessGranted(granted: boolean) : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("set_browser_cookie_access_granted", { granted }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * Hydrate/update the complete browser cookie access state. `granted=false`
- * with `disabled=false` means first-run unknown: prompt once if cookies exist.
- */
-async setBrowserCookieAccessState(granted: boolean, disabled: boolean) : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("set_browser_cookie_access_state", { granted, disabled }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -2520,7 +2467,7 @@ async setEnhancedAiSuggestions(enabled: boolean, token: string) : Promise<Result
 }
 },
 /**
- * Called by the frontend after fetching the enterprise policy.
+ * Called by the native policy owner after authenticating enterprise policy.
  */
 async setEnterprisePolicy(hiddenSections: string[], enforceAutoStart: boolean) : Promise<void> {
     await TAURI_INVOKE("set_enterprise_policy", { hiddenSections, enforceAutoStart });
@@ -2573,6 +2520,17 @@ async setNativeTheme(theme: string) : Promise<Result<null, string>> {
 async setOnboardingStep(step: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("set_onboarding_step", { step }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Apply only the screenshot acquisition rate. HD remains independently owned.
+ */
+async setScreenshotFrameRate(fps: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_screenshot_frame_rate", { fps }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -2789,6 +2747,17 @@ async startFeedbackUpload(request: FeedbackUploadRequest) : Promise<Result<strin
 }
 },
 /**
+ * Own the stop/convert/restart sequence in the native app even if settings closes.
+ */
+async startStorageMigration(root: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("start_storage_migration", { root }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Stop recording without killing the server.
  * Pipes, memories, search, and the HTTP API remain accessible.
  */
@@ -2821,6 +2790,14 @@ async suspendGlobalShortcuts() : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async switchToPersonalAccount() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("switch_to_personal_account") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 /**
  * Apply the exact organization-managed skill desired state. Only directories
  * written by this command (namespaced + marker-checked) can be refreshed or
@@ -2843,6 +2820,14 @@ async syncManagedTeamSkills(skills: ManagedTeamSkill[], pruneUnlisted: boolean) 
 async testOpenaiCompatibleTranscription(endpoint: string, apiKey: string | null, model: string, headers: { [key in string]: string } | null, rawAudio: boolean) : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("test_openai_compatible_transcription", { endpoint, apiKey, model, headers, rawAudio }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async toggleStarredSessions() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("toggle_starred_sessions") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -3007,11 +2992,12 @@ async writeBrowserLogs(entries: BrowserLogEntry[]) : Promise<void> {
 
 /** user-defined constants **/
 
-
+export const DEFAULT_SCREENSHOT_FRAME_RATE = 2 as const;
+export const MAX_SCREENSHOT_FRAME_RATE = 2147483647 as const;
 
 /** user-defined types **/
 
-export type AIPreset = { id: string; prompt: string; provider: AIProviderType; acpAgent?: AcpAgentPresetConfig | null; url?: string; model?: string; defaultPreset: boolean; apiKey: string | null; maxContextChars: number; maxTokens?: number }
+export type AIPreset = { id: string; prompt: string; provider: AIProviderType; acpAgent?: AcpAgentPresetConfig | null; url?: string; model?: string; defaultPreset: boolean; enterpriseManaged?: boolean; apiKey: string | null; maxContextChars: number; maxTokens?: number }
 export type AIProviderType = "openai" | "openai-chatgpt" | "native-ollama" | "custom" | "screenpipe-cloud" | "acp" | "pi" | "anthropic"
 export type AcpAgentConfig = {
 /**
@@ -3127,36 +3113,11 @@ error: string | null;
 sinceEpochSecs: number;
 /**
  * True when this CPU lacks AVX2 (pre-2013 x86-64 / Atom-line): local
- * whisper/qwen3 STT is disabled at runtime (their kernels are
- * AVX2-compiled); parakeet + cloud engines still work. Drives the
+ * Whisper (and non-Windows Qwen) STT is disabled at runtime because its
+ * kernels are AVX2-compiled; Windows ONNX Qwen, Parakeet, and cloud engines work. Drives the
  * "compatibility mode" notice in onboarding/settings.
  */
 cpuCompatMode: boolean }
-export type BrainViewBinding = { pipeName: string }
-export type BrainViewCanvasArrow = { id: string; fromId: string; toId: string; label: string | null }
-export type BrainViewCanvasBlock = { slotId: string; x: number; y: number; width: number; height: number }
-export type BrainViewCanvasDocument = { schema: string; viewId: string; revision: number; mode: BrainViewDisplayMode; viewport: BrainViewCanvasViewport; blocks: BrainViewCanvasBlock[]; notes: BrainViewCanvasNote[]; arrows: BrainViewCanvasArrow[]; strokes: BrainViewCanvasStroke[]; updatedAt: string }
-export type BrainViewCanvasNote = { id: string; text: string; x: number; y: number; width: number; height: number }
-export type BrainViewCanvasPoint = { x: number; y: number }
-export type BrainViewCanvasStroke = { id: string; points: BrainViewCanvasPoint[] }
-export type BrainViewCanvasViewport = { x: number; y: number; zoom: number }
-export type BrainViewComponent = "metric.v1" | "list.v1" | "bar-chart.v1" | "line-chart.v1" | "table.v1" | "timeline.v1" | "markdown.v1"
-export type BrainViewDefinition = { id: string; title: string; revision: number; timeRange: BrainViewTimeRange; periodPolicy: BrainViewPeriodPolicy; slots: BrainViewSlot[]; createdAt: string; updatedAt: string }
-export type BrainViewDisplayMode = "dashboard" | "canvas"
-export type BrainViewEvidenceRef = { eventId: number | null; frameId: number | null; transcriptionId: number | null; ts: string | null; deviceId: string | null }
-export type BrainViewFeedback = { rating: BrainViewFeedbackRating; artifactOutputId: number; artifactVersion: number; correction: string | null; createdAt: string }
-export type BrainViewFeedbackRating = "up" | "down"
-export type BrainViewFeedbackSummary = { upCount: number; downCount: number; current: BrainViewFeedback | null }
-export type BrainViewItemActionSummary = { items: BrainViewItemState[] }
-export type BrainViewItemDisposition = "active" | "resolved" | "snoozed" | "dismissed"
-export type BrainViewItemState = { itemId: string; disposition: BrainViewItemDisposition; snoozedUntil: string | null; correction: string | null; updatedAt: string }
-export type BrainViewPeriodPolicy = { type: "fixed.v1"; value: BrainViewTimeRange } | { type: "selectable.v1"; values: BrainViewTimeRange[] }
-export type BrainViewSlot = { id: string; title: string; component: BrainViewComponent; width: number; order: number; intent: string | null; binding: BrainViewBinding | null; value: BrainViewValue | null; feedback: BrainViewFeedbackSummary; itemActions: BrainViewItemActionSummary }
-export type BrainViewSlotInput = { id: string; title: string; component: BrainViewComponent; width: number; order: number; intent: string | null; binding: BrainViewBinding | null }
-export type BrainViewTemplateKit = { id: string; title: string; description: string; version: number; timeRange: BrainViewTimeRange; periodPolicy: BrainViewPeriodPolicy; pipes: BrainViewTemplatePipe[]; slots: BrainViewSlotInput[] }
-export type BrainViewTemplatePipe = { name: string; distribution: string }
-export type BrainViewTimeRange = "today" | "24h" | "7d" | "30d"
-export type BrainViewValue = { payload: JsonValue; evidence: BrainViewEvidenceRef[]; sourcePipe: string; artifactOutputId: number; artifactVersion: number; updatedAt: string }
 /**
  * Per-browser automation status: "granted", "denied", or "not_asked".
  * Also includes whether the browser is currently running.
@@ -3262,7 +3223,6 @@ export type ImportedSkill = { name: string; description: string;
  * Absolute path inside `<data_dir>/skills/`.
  */
 path: string }
-export type InstallBrainViewTemplateKitRequest = { kitId: string; targetViewId: string; expectedRevision: number | null }
 export type JobEvent = { kind: "started"; jobId: string; label: string; message: string | null } | { kind: "progress"; jobId: string; label: string; progress: number; message: string | null } | { kind: "completed"; jobId: string; label: string; outputPath: string | null; message: string | null } | { kind: "failed"; jobId: string; label: string; error: string }
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key in string]: JsonValue }
 export type KeychainStatus = { state: string }
@@ -3349,7 +3309,12 @@ downloaded: boolean;
 /**
  * True when download failed with 401/403 — user must sign in.
  */
-auth_required: boolean }
+auth_required: boolean;
+/**
+ * True when the privileged persistence supervisor must apply the complete
+ * system package rather than the ordinary Tauri app-only artifact.
+ */
+persistent: boolean }
 export type PersistedActivityHistory = { entries: ActivityHistoryEntry[]; coverage: ActivityHistoryCoverage[] }
 export type PiBackend = "acp"
 export type PiCheckResult = { available: boolean; path: string | null }
@@ -3485,6 +3450,10 @@ availableActions?: string[]; lifecycleNote: string;
  */
 revision?: string | null; updatedAtMs: number | null }
 /**
+ * Scroll checkpoint frequency, independent of text extraction, image quality and audio.
+ */
+export type RecordingDetail = "auto" | "low_impact" | "balanced" | "more_detail"
+/**
  * A skill offered by the curated registry. Installing one downloads its folder
  * (the directory containing `SKILL.md`) from a public GitHub repo into the
  * store, reusing the same store the device/folder importers write to.
@@ -3547,8 +3516,6 @@ export type RemoteSyncConfig = { host: string; port: number; user: string; key_p
  * Result of a sync operation.
  */
 export type RemoteSyncResult = { ok: boolean; files_transferred: number; bytes_transferred: number; error: string | null }
-export type SaveBrainViewCanvasRequest = { viewId: string; expectedRevision: number | null; mode: BrainViewDisplayMode; viewport: BrainViewCanvasViewport; blocks: BrainViewCanvasBlock[]; notes: BrainViewCanvasNote[]; arrows: BrainViewCanvasArrow[]; strokes: BrainViewCanvasStroke[] }
-export type SaveBrainViewRequest = { id: string; title: string; expectedRevision: number | null; timeRange: BrainViewTimeRange; periodPolicy: BrainViewPeriodPolicy; slots: BrainViewSlotInput[] }
 /**
  * A single schedule rule: a day-of-week + time range + what to record.
  */
@@ -3636,10 +3603,10 @@ useSystemDefaultAudio: boolean;
  */
 experimentalCoreaudioSystemAudio?: boolean;
 /**
- * Beta ("Smart recording" in the app): during detected meetings, capture
+ * Automatic meeting capture: during detected meetings, capture
  * the meeting app's own audio via a per-process tap plus the microphone
  * that app actually has open (instead of the global mix + assumed-default
- * mic). Default `false`. Takes precedence over everything: it engages in
+ * mic). Default `true`. Takes precedence over everything: it engages in
  * ANY `audio_capture_mode` (continuous or meetings-only) and displaces
  * the configured devices for the meeting's duration. Requires macOS 14.4+
  * or Windows, plus the meeting detector (with `disable_meeting_detector`
@@ -3654,10 +3621,10 @@ experimentalMeetingPiggyback?: boolean;
  * link out of A2DP into SCO, degrading the user's headphone/speaker
  * output quality (48kHz stereo -> 24kHz stereo or mono HFP, depending on
  * hardware) — a macOS/OS-level tradeoff with no external workaround
- * (issue #3750). Default `false`: Bluetooth input devices are only
- * actually opened while a meeting is detected; outside a meeting they
- * stay enabled-but-gated (selected in settings, not streaming) so the
- * Bluetooth link stays in A2DP. Set `true` to always record Bluetooth
+ * (issue #3750). Default `false`: automatically selected Bluetooth inputs
+ * are opened only during meetings, keeping A2DP outside meetings. A
+ * manually selected device or explicit device-start request is exempt.
+ * Set `true` to always record automatically selected Bluetooth
  * mics regardless of meeting state (prior behavior). Has no effect on
  * wired/built-in/unrecognized mics, on Bluetooth output devices, or on a
  * dedicated Bluetooth microphone with no output side of its own (macOS:
@@ -3700,7 +3667,8 @@ deepgramApiKey: string;
 filterMusic: boolean;
 /**
  * Maximum batch duration in seconds for batch transcription.
- * None = use engine-aware defaults (Deepgram=5000s, OpenAI=3000s, Whisper=600s).
+ * None or zero = use the audio engine's default. Overrides apply only to
+ * OpenAI-compatible endpoints, including meeting retranscription.
  * Also controls the max deferral cap during active meetings.
  */
 batchMaxDurationSecs?: number | null;
@@ -3723,6 +3691,11 @@ disableVision: boolean;
  */
 disableScreenshots?: boolean;
 /**
+ * Black out screenshot pixels outside the focused window area, preserving
+ * monitor dimensions and text coordinates. Off preserves desktop context.
+ */
+focusedWindowScreenshots?: boolean;
+/**
  * Build normalized semantic context from captured accessibility trees.
  * Experimental and opt-in. False preserves the historical capture path
  * without starting a parser worker or writing semantic tables.
@@ -3735,10 +3708,9 @@ enableSemanticContext?: boolean;
  */
 semanticContextMode?: SemanticContextMode;
 /**
- * Disable the timeline / rewind feature. When true, the engine skips
- * timeline-only work: warming the hot frame cache from the DB at startup
- * and buffering captured frames/audio into the in-memory hot cache that
- * only the timeline streaming endpoint reads.
+ * Legacy timeline gate retained for managed deployments and compatibility.
+ * Consumer installs migrate visibility to sidebarNavLayout. Screenshot
+ * capture controls cache work through `timeline_cache_disabled`.
  */
 disableTimeline?: boolean;
 /**
@@ -3753,6 +3725,19 @@ useAllMonitors: boolean;
  * Video quality preset: "low", "balanced", "high", "max".
  */
 videoQuality: string;
+/**
+ * Max width (px) of the macOS screen capture that OCR reads. 0 = native;
+ * nonzero values below 1280 are raised to 1280. Stored snapshots use the
+ * smaller of this width and the `videoQuality` width. Other platforms
+ * always capture native.
+ */
+captureMaxWidth?: number;
+/**
+ * Background screenshot acquisition fps, independent of snapshot save
+ * cadence and HD video fps. Activity-triggered screenshots may request a
+ * fresh frame. Persisted across recording restarts and applied live.
+ */
+screenshotFrameRate?: number;
 /**
  * Maximum width for stored snapshots. Images wider than this are downscaled
  * (preserving aspect ratio) before JPEG encoding. 0 = no limit (store at
@@ -3876,8 +3861,8 @@ includedWindows: string[];
  */
 ignoredUrls?: UrlRule[];
 /**
- * Strict browser hostname allowlist. When non-empty, native apps and
- * browser windows without a positively detected matching URL are skipped.
+ * Strict browser hostname allowlist. Browser windows without a positively
+ * detected matching URL are skipped; native apps follow app/window rules.
  */
 includedUrls?: DomainRule[];
 /**
@@ -3899,15 +3884,15 @@ enhancedIncognitoDetection?: boolean;
 pauseOnDrmContent?: boolean;
 /**
  * Skip persisting clipboard rows/content in the UI recorder. Defaults to
- * `true` (clipboard DB capture OFF) — passwords / API keys / private keys
- * frequently pass through the clipboard. Clipboard operations can still
+ * `false` in enterprise builds and `true` in consumer builds.
+ * Clipboard operations can still
  * wake event-driven capture when `captureOnClipboard` is enabled.
  */
 disableClipboardCapture?: boolean;
 /**
  * Skip persisting keyboard / typed-text rows in the UI recorder.
- * Defaults to `true` (keyboard DB capture OFF). Keyboard events still
- * wake event-driven capture, and the accessibility tree + OCR still
+ * Defaults to `false` in enterprise builds and `true` in consumer builds.
+ * Keyboard events still wake event-driven capture, and the accessibility tree + OCR still
  * capture on-screen text so Rewind/Ask keep working.
  * Opt in to keyboard DB rows via the "Capture keyboard" toggle.
  */
@@ -3939,10 +3924,16 @@ usePiiRemoval: boolean;
  * `frames.accessibility_text`, and `ui_events.text_content`. Raw
  * secrets are gone after the worker processes the row — that's
  * the contract of the user-facing "AI PII removal" toggle.
- * Off by default; capture path is unaffected either way. See
+ * On by default in enterprise builds; capture path is unaffected. See
  * `screenpipe-redact` for the full design.
  */
 asyncPiiRedaction?: boolean;
+/**
+ * Wait for AI privacy completion before making recordings available.
+ * Off by default: redaction runs in the background and records may be
+ * read or synced before AI processing finishes.
+ */
+requirePiiCompletion?: boolean;
 /**
  * Strip secrets from coding-agent (pi) session logs at rest. The
  * agent persists full sessions — bash output, file reads, tool
@@ -3955,15 +3946,12 @@ asyncPiiRedaction?: boolean;
  */
 redactAgentSessionSecrets?: boolean;
 /**
- * Enable image-PII redaction on captured screen frames. When
- * `true`, the `screenpipe_redact::image::worker` runs alongside
- * the text reconciliation worker, scans the `frames` table, runs
- * the RF-DETR-Nano detector, and blacks out detected PII regions
- * in each JPG (atomic overwrite of the source file). Off by
- * default — orthogonal to `async_pii_redaction` (text path),
- * independently togglable. Requires the `screenpipe-redact`
- * crate to be built with one of the `onnx-*` cargo features and
- * the `rfdetr_v8.onnx` model present at `~/.screenpipe/models/`.
+ * Enable image-PII redaction on captured screen frames. The image
+ * worker scans the `frames` table and blacks out detected PII regions
+ * in each JPG (atomic overwrite of the source file), using `pii_backend`.
+ * On by default in enterprise builds, independently of text redaction.
+ * The local backend requires an `onnx-*` cargo feature and the
+ * `rfdetr_v8.onnx` model at `~/.screenpipe/models/`.
  */
 asyncImagePiiRedaction?: boolean;
 /**
@@ -3971,7 +3959,9 @@ asyncImagePiiRedaction?: boolean;
  * BOTH modalities (text + image) because the user-facing
  * "AI PII removal" toggle is one knob.
  *
- * - `"local"` (default): on-device ONNX models. Privacy by
+ * Enterprise builds default to `"tinfoil"`; consumer builds default to `"local"`.
+ *
+ * - `"local"`: on-device ONNX models. Privacy by
  * construction — pixels and text never leave the box. Slower,
  * especially on weak hardware (~1-3 s per text row, ~60-180 ms
  * per frame).
@@ -4073,6 +4063,10 @@ port: number;
  */
 powerMode?: string | null;
 /**
+ * Controls scroll checkpoint frequency without changing text extraction.
+ */
+recordingDetail?: RecordingDetail;
+/**
  * Keep the computer awake while screenpipe is running.
  * Default off so existing installs keep the OS sleep behavior they chose.
  */
@@ -4131,7 +4125,15 @@ listenOnLan?: boolean }) &
  * that the Rust struct doesn't know about. Without this, `save()` would
  * serialize only known fields and silently wipe frontend-only data.
  */
-({ [key in string]: null | boolean | number | string | JsonValue[] | { [key in string]: JsonValue } }) & { aiPresets: AIPreset[]; isLoading: boolean; devMode: boolean; ocrEngine: string; dataDir: string; embeddedLLM: EmbeddedLLM; autoStartEnabled: boolean; platform: string; disabledShortcuts: string[]; user: User; showScreenpipeShortcut: string; startRecordingShortcut: string; stopRecordingShortcut: string; startAudioShortcut: string; stopAudioShortcut: string; showChatShortcut: string; searchShortcut: string; lockVaultShortcut?: string;
+({ [key in string]: null | boolean | number | string | JsonValue[] | { [key in string]: JsonValue } }) & { aiPresets: AIPreset[]; isLoading: boolean;
+/**
+ * Interface language only. "system" follows the OS; never changes capture.
+ */
+uiLocale: string;
+/**
+ * Last resolved PostHog rollout decision, shared with all native surfaces.
+ */
+uiLocalizationEnabled: boolean; devMode: boolean; ocrEngine: string; dataDir: string; embeddedLLM: EmbeddedLLM; autoStartEnabled: boolean; platform: string; disabledShortcuts: string[]; user: User; showScreenpipeShortcut: string; startRecordingShortcut: string; stopRecordingShortcut: string; startAudioShortcut: string; stopAudioShortcut: string; showChatShortcut: string; searchShortcut: string; lockVaultShortcut?: string; starSessionShortcut?: string;
 /**
  * Overlay size: "small" (default), "medium" (1.5x), "large" (2x)
  */
@@ -4184,14 +4186,14 @@ autoUpdatePipes?: boolean;
  */
 enhancedAI?: boolean;
 /**
- * Explicit consumer opt-in for on-demand remote diagnostic log requests.
+ * Default-enabled on-demand remote diagnostic log requests.
  * Enterprise builds enforce remote log collection separately; this stored
- * value remains false unless a consumer chooses to enable it.
+ * value can be disabled by the user after the one-time default migration.
  */
 remoteLogCollectionEnabled?: boolean;
 /**
- * Account that granted remote log collection consent on this device.
- * Consumer collection is allowed only while this matches the current user.
+ * Account for an explicit enable; None uses the device-wide default.
+ * An explicit account binding must match the current user; None uses the device default.
  */
 remoteLogCollectionUserId?: string | null;
 /**
@@ -4254,9 +4256,15 @@ headless?: boolean;
  * When true, headless mode skips scheduled pipe runs so only recording
  * and the local server continue in the background.
  */
-headlessRecordOnly?: boolean }
+headlessRecordOnly?: boolean;
+/**
+ * Quit stops capture and closes the UI while the existing process serves history.
+ */
+keepSearchAvailableAfterQuit?: boolean }
 export type ShowRewindWindow = "Main" | { Home: { page: string | null } } | { Search: { query: string | null } } | "Onboarding" | "Chat" | "PermissionRecovery"
 export type StartExportRecordingResponse = { jobId: string }
+export type StorageMigrationActivity = { root: string | null; busy: boolean; recovering: boolean; message: string; error: string | null; elapsed_seconds: number; completed_records: number | null; total_records: number | null; bytes_saved: number | null; available_bytes: number | null; completed: boolean }
+export type StorageMigrationStatus = { root: string; app_session_id: string; busy: boolean; message: string; error: string | null; pending: boolean; in_place: boolean; completed: boolean; using_new_storage: boolean; generation: string | null; source_bytes: number; migrated_bytes: number | null; bytes_saved: number | null; available_bytes: number | null; can_migrate: boolean; can_cancel: boolean; can_delete_source: boolean; blocked_reason: string | null }
 export type Suggestion = { text: string;
 /**
  * Short preview with real data (e.g. "1h20m in VS Code — auth.rs, api.rs")
@@ -4286,7 +4294,7 @@ export type SyncStatusResponse = { enabled: boolean; isSyncing: boolean; lastSyn
  * subdomain, and exception semantics without introducing a second setting.
  */
 export type UrlRule = string | DomainRule
-export type User = { id: string | null; name: string | null; email: string | null; image: string | null; token: string | null; clerk_id: string | null; api_key: string | null; credits: Credits | null; stripe_connected: boolean | null; stripe_account_status: string | null; github_username: string | null; bio: string | null; website: string | null; contact: string | null; cloud_subscribed: boolean | null; credits_balance: number | null; app_entitled: boolean | null; subscription_plan: string | null; entitlement: JsonValue | null; enterprise_account: JsonValue | null }
+export type User = { id: string | null; name: string | null; email: string | null; image: string | null; token: string | null; clerk_id: string | null; api_key: string | null; credits: Credits | null; stripe_connected: boolean | null; stripe_account_status: string | null; github_username: string | null; bio: string | null; website: string | null; contact: string | null; cloud_subscribed: boolean | null; credits_balance: number | null; app_entitled: boolean | null; subscription_plan: string | null; entitlement: JsonValue | null; enterprise_account: JsonValue | null; recording_block_reason: string | null }
 export type ViewerContent = { kind: "text"; text: string; name: string; path: string; truncated: boolean; total_bytes: number } | { kind: "image"; data_url: string; name: string; path: string } |
 /**
  * Non-text, non-image file (random binary). The UI surfaces a
@@ -4306,6 +4314,9 @@ word: string;
  * Optional replacement — if set, the transcribed `word` is replaced with this.
  */
 replace_with?: string | null }
+export type WorkflowVideoFocus = { x: number; y: number; zoom: number }
+export type WorkflowVideoResult = { path: string; captionsPath: string }
+export type WorkflowVideoScene = { title: string; narration: string; image: string | null; pace?: number; focus: WorkflowVideoFocus | null }
 
 /** tauri-specta globals **/
 

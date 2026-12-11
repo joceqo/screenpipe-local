@@ -75,6 +75,10 @@ fn sqlite_lifecycle_has_one_owner_per_physical_database() {
     let maintenance = production_source(&crate_dir.join("src/db/maintenance.rs"));
     assert!(!maintenance.contains("PRAGMA locking_mode = EXCLUSIVE"));
     assert!(!maintenance.contains("PRAGMA synchronous = OFF"));
+    assert!(
+        !maintenance.contains("wal_checkpoint(RESTART)"),
+        "routine checkpoints must not wait for readers while holding the recording writer lane"
+    );
     assert!(maintenance.contains("online SQLite repair is disabled"));
 
     let setup = production_source(&crate_dir.join("src/db/setup.rs"));
@@ -82,7 +86,12 @@ fn sqlite_lifecycle_has_one_owner_per_physical_database() {
     assert!(!setup.contains("sqlx::Sqlite::database_exists("));
     assert!(!setup.contains("sqlx::Sqlite::create_database("));
     assert_eq!(
-        setup.matches("capture_pool_options()").count(),
+        setup.matches("wal_checkpoint(RESTART)").count(),
+        1,
+        "startup checkpoints before admitting application traffic"
+    );
+    assert_eq!(
+        setup.matches("crate::storage::bulk::pool_options(").count(),
         2,
         "both capture read and write pools must disable autonomous connection reaping"
     );
@@ -90,10 +99,16 @@ fn sqlite_lifecycle_has_one_owner_per_physical_database() {
     assert!(!write_queue.contains("sqlx::Sqlite::create_database("));
     assert!(write_queue.contains(".idle_timeout(None)"));
     assert!(write_queue.contains(".max_lifetime(None)"));
-    assert!(
-        write_queue.matches("capture_pool_options()").count() >= 2,
-        "the write-pool rebuilder must preserve the capture pool lifecycle policy"
+    let storage_pool = production_source(&crate_dir.join("src/storage/bulk/connection.rs"));
+    assert_eq!(
+        storage_pool
+            .matches("crate::write_queue::capture_pool_options()")
+            .count(),
+        1,
+        "hybrid connection registration must use the shared capture pool policy"
     );
+    assert!(!storage_pool.contains(".idle_timeout("));
+    assert!(!storage_pool.contains(".max_lifetime("));
 
     let secrets = production_source(&repository.join("crates/screenpipe-secrets/src/store.rs"));
     assert!(secrets.contains("SECRETS_DATABASE_FILENAME: &str = \"secrets.sqlite\""));
@@ -128,7 +143,7 @@ fn credential_readers_resolve_the_existing_os_vault_key() {
         ),
         (
             "apps/screenpipe-app-tauri/src-tauri/src/main.rs",
-            "secrets::get_key()",
+            "store::read_startup_store(",
         ),
         (
             "apps/screenpipe-app-tauri/src-tauri/src/store.rs",
@@ -165,4 +180,19 @@ fn credential_readers_resolve_the_existing_os_vault_key() {
             "credential reader {relative_path} must resolve the existing OS-vault key via {vault_read}"
         );
     }
+
+    // Startup now delegates the encrypted settings read to the shared helper.
+    // Keep the original invariant on that helper, not just elsewhere in store.rs.
+    let store =
+        fs::read_to_string(repository.join("apps/screenpipe-app-tauri/src-tauri/src/store.rs"))
+            .expect("read settings source");
+    let startup_reader = store
+        .split("pub(crate) fn read_startup_store(")
+        .nth(1)
+        .expect("startup settings reader")
+        .split("\n}")
+        .next()
+        .unwrap();
+    assert!(startup_reader.contains("secrets::get_key()"));
+    assert!(!startup_reader.contains("get_or_create_key"));
 }

@@ -43,10 +43,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { useRef } from "react";
-import {
-  deleteCachedBrowserState,
-  setCachedBrowserState,
-} from "../browser-state-cache";
 
 // ── Mocks ──────────────────────────────────────────────────────────────
 // Capture every disk write so the test can assert (id, messages) pairs.
@@ -126,7 +122,6 @@ function useHarness(args: {
   const piStreamingTextRef = useRef("");
   const piMessageIdRef = useRef<string | null>(null);
   const piContentBlocksRef = useRef<any[]>([]);
-  const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
   const hook = useChatConversations({
     messages: messagesRef.current as any,
@@ -138,7 +133,6 @@ function useHarness(args: {
       conversationIdRef.current = typeof updater === "function" ? updater(conversationIdRef.current) : updater;
     }) as any,
     setInput: vi.fn() as any,
-    inputRef,
     isLoading: false,
     isStreaming: false,
     piStreamingTextRef,
@@ -162,8 +156,6 @@ beforeEach(() => {
   saveCalls.length = 0;
   pendingSaveGate = null;
   notifySaveStarted = null;
-  deleteCachedBrowserState("chat-A");
-  deleteCachedBrowserState("fresh-sid");
   useChatStore.setState({
     sessions: {},
     ephemeralSideConversationIds: {},
@@ -331,36 +323,6 @@ describe("saveConversation race (PR #3600 / issue #3636 candidate)", () => {
     });
 
     expect(saveCalls).toHaveLength(0);
-  });
-
-  it("preserves browserState from the shadow cache when the disk file does not exist yet", async () => {
-    const messages = [{ id: "u1", role: "user" as const, content: "hello", timestamp: 1 }];
-    setCachedBrowserState("fresh-sid", {
-      url: "https://example.com/browser-state-shadow",
-      updatedAt: 1_234,
-      width: 512,
-      collapsed: true,
-    });
-
-    const { result } = renderHook(() =>
-      useHarness({
-        initialMessages: messages,
-        initialConversationId: null,
-        initialPiSessionId: "fresh-sid",
-      }),
-    );
-
-    await act(async () => {
-      await result.current.hook.saveConversation(messages);
-    });
-
-    expect(saveCalls).toHaveLength(1);
-    expect(saveCalls[0].browserState).toEqual({
-      url: "https://example.com/browser-state-shadow",
-      updatedAt: 1_234,
-      width: 512,
-      collapsed: true,
-    });
   });
 
   it("recomputes lastUserMessageAt from the outgoing transcript instead of preserving a stale saved value", async () => {

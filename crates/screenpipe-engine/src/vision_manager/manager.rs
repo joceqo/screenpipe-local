@@ -7,6 +7,7 @@
 use anyhow::Result;
 use dashmap::{DashMap, DashSet};
 use screenpipe_config::{DomainRule, SemanticContextMode, UrlRule};
+use screenpipe_core::pii_removal::PiiRemovalScope;
 use screenpipe_db::DatabaseManager;
 use screenpipe_screen::monitor::{get_monitor_by_id, list_monitors};
 use screenpipe_screen::PipelineMetrics;
@@ -35,13 +36,14 @@ pub const ZERO_DISPLAYS_ENUMERATED: &str = "no displays enumerated";
 /// Configuration for VisionManager
 #[derive(Clone)]
 pub struct VisionManagerConfig {
+    pub recording_detail: Arc<crate::recording_detail::RecordingDetailController>,
     pub output_path: String,
     pub ignored_windows: Vec<String>,
     pub included_windows: Vec<String>,
     pub ignored_urls: Vec<UrlRule>,
     pub included_urls: Vec<DomainRule>,
     pub vision_metrics: Arc<PipelineMetrics>,
-    pub use_pii_removal: bool,
+    pub pii_removal_scope: PiiRemovalScope,
     /// Stable IDs of monitors the user selected for recording (e.g. "MSI G271_1920x1080_2002,-1080").
     /// Empty means no explicit selection — honour `use_all_monitors` instead.
     pub monitor_ids: Vec<String>,
@@ -59,8 +61,15 @@ pub struct VisionManagerConfig {
     /// snapshot max width via `screenpipe_core::video::*`. Values: "low",
     /// "balanced" (default), "high", "max".
     pub video_quality: String,
+    /// Max width (px) of the macOS screen capture that OCR reads. 0 = native.
+    /// Independent of `video_quality`, which only sizes what is stored.
+    pub capture_max_width: u32,
+    /// Preview acquisition rate, independent of HD's encoded frame rate.
+    pub screenshot_frame_rate: u32,
+    pub streaming_mode: bool,
     /// Skip screenshot pixels/JPEG/OCR while keeping accessibility-tree capture.
     pub disable_screenshots: bool,
+    pub focused_window_screenshots: bool,
     /// Enable the bounded semantic projection worker. Off by default.
     pub enable_semantic_context: bool,
     /// Choose memory, computer-use, or both projections over one capture.
@@ -109,17 +118,18 @@ pub(crate) struct MonitorLivenessSnapshot {
 /// Manages vision recording across multiple monitors with dynamic detection
 pub struct VisionManager {
     config: VisionManagerConfig,
-    db: Arc<DatabaseManager>,
+    db: Option<Arc<DatabaseManager>>,
     vision_handle: Handle,
     status: Arc<RwLock<VisionManagerStatus>>,
     /// Map of monitor_id -> JoinHandle
     recording_tasks: Arc<DashMap<u32, JoinHandle<()>>>,
-    /// macOS capture backend used by each active monitor task. A fallback
-    /// CoreGraphics handle and a recovered ScreenCaptureKit handle share the
-    /// same display ID, so the watcher needs this separate generation signal
-    /// to upgrade the running task after SCK recovers.
+    /// Configuration held by each macOS task. Same-ID scale/layout changes and
+    /// recovery from fallback both require replacing that immutable handle.
     #[cfg(target_os = "macos")]
-    monitor_sck_backends: Arc<DashMap<u32, bool>>,
+    monitor_configurations: Arc<DashMap<u32, screenpipe_screen::monitor::CaptureConfiguration>>,
+    /// Clones of active Windows Streaming handles for topology updates.
+    #[cfg(target_os = "windows")]
+    windows_monitors: Arc<DashMap<u32, screenpipe_screen::monitor::SafeMonitor>>,
     /// Per-monitor pipeline heartbeat. Aggregate metrics remain in `config` for
     /// `/health`; these independent clocks are exclusively the recovery source
     /// so partial multi-display stalls are observable.
@@ -141,6 +151,7 @@ pub struct VisionManager {
     linker_stop: Arc<AtomicBool>,
     /// Hot frame cache — capture pushes frames here for zero-DB timeline reads.
     hot_frame_cache: Option<Arc<HotFrameCache>>,
+    recording_stream: Option<Arc<crate::recording_stream::StreamEndpoint>>,
     /// Power profile receiver — each monitor gets a clone.
     power_profile_rx: Option<watch::Receiver<PowerProfile>>,
     /// Focus-aware capture controller — always constructed.
@@ -176,15 +187,34 @@ pub struct VisionManager {
     /// Health reads this cached value without introducing CoreGraphics calls
     /// into the 1 Hz endpoint.
     monitor_capture_expected: Arc<AtomicBool>,
+    /// Initialize once per manager. Monitor hotplug and watchdog restart must
+    /// not overwrite a later live screenshot-rate update with startup config.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    screenshot_frame_rate_initialized: AtomicBool,
 }
 
 impl VisionManager {
+    /// Report unresolved attribution separately from capture-loop liveness.
+    pub fn focus_resolution_degraded(&self) -> bool {
+        self.focus_controller.resolution_degraded()
+    }
+
     /// Create a new VisionManager
     pub fn new(
         config: VisionManagerConfig,
         db: Arc<DatabaseManager>,
         vision_handle: Handle,
     ) -> Self {
+        Self::new_with_optional_db(config, Some(db), vision_handle)
+    }
+
+    /// `None` runs native capture with the configured raw ledger and without SQLite projections.
+    pub fn new_with_optional_db(
+        config: VisionManagerConfig,
+        db: Option<Arc<DatabaseManager>>,
+        runtime_handle: Handle,
+    ) -> Self {
+        let vision_handle = runtime_handle;
         // Single broadcast channel shared across all monitors + UI recorder.
         let (trigger_tx, _rx) = tokio::sync::broadcast::channel::<CaptureTriggerMsg>(
             crate::event_driven_capture::TRIGGER_CHANNEL_BUFFER,
@@ -196,7 +226,7 @@ impl VisionManager {
         // VisionManager.
         let (linker_tx, linker_rx) = linker_channel();
         let linker_stop = Arc::new(AtomicBool::new(false));
-        {
+        if let Some(db) = &db {
             let _guard = vision_handle.enter();
             spawn_frame_linker(db.clone(), linker_rx, linker_stop.clone());
         }
@@ -212,30 +242,38 @@ impl VisionManager {
             FocusAwareController::new(tracker)
         };
 
-        let semantic_tx = (config.enable_semantic_context
-            && config.semantic_context_mode.includes_memory())
-        .then(|| {
-            spawn_semantic_projection_worker(
-                db.clone(),
-                &vision_handle,
-                config.semantic_context_mode,
-            )
-        });
+        let semantic_tx = db
+            .as_ref()
+            .filter(|_| {
+                config.enable_semantic_context && config.semantic_context_mode.includes_memory()
+            })
+            .map(|db| {
+                spawn_semantic_projection_worker(
+                    db.clone(),
+                    &vision_handle,
+                    config.semantic_context_mode,
+                )
+            });
 
         Self {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            screenshot_frame_rate_initialized: AtomicBool::new(false),
             config,
             db,
             vision_handle,
             status: Arc::new(RwLock::new(VisionManagerStatus::Stopped)),
             recording_tasks: Arc::new(DashMap::new()),
             #[cfg(target_os = "macos")]
-            monitor_sck_backends: Arc::new(DashMap::new()),
+            monitor_configurations: Arc::new(DashMap::new()),
+            #[cfg(target_os = "windows")]
+            windows_monitors: Arc::new(DashMap::new()),
             monitor_liveness: Arc::new(DashMap::new()),
             hd_recording_tasks: Arc::new(DashMap::new()),
             trigger_tx,
             linker_tx,
             linker_stop,
             hot_frame_cache: None,
+            recording_stream: None,
             power_profile_rx: None,
             focus_controller,
             high_fps_controller: None,
@@ -252,6 +290,14 @@ impl VisionManager {
     /// hot cache is only consumed by the timeline streaming endpoint).
     pub fn with_hot_frame_cache(mut self, cache: Option<Arc<HotFrameCache>>) -> Self {
         self.hot_frame_cache = cache;
+        self
+    }
+
+    pub fn with_recording_stream(
+        mut self,
+        endpoint: Option<crate::recording_stream::StreamEndpoint>,
+    ) -> Self {
+        self.recording_stream = endpoint.map(Arc::new);
         self
     }
 
@@ -343,6 +389,20 @@ impl VisionManager {
 
     /// Start recording on all currently connected monitors
     pub async fn start(&self) -> Result<()> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if !self
+            .screenshot_frame_rate_initialized
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Err(error) = screenpipe_screen::screenshot_rate::initialize(
+                self.config.screenshot_frame_rate,
+                self.config.idle_capture_interval_ms,
+            ) {
+                self.screenshot_frame_rate_initialized
+                    .store(false, std::sync::atomic::Ordering::Release);
+                return Err(error);
+            }
+        }
         let mut status = self.status.write().await;
         if *status == VisionManagerStatus::Running {
             debug!("VisionManager already running");
@@ -573,7 +633,9 @@ impl VisionManager {
         );
 
         #[cfg(target_os = "macos")]
-        let uses_sck_backend = monitor.uses_sck_backend();
+        let configuration = monitor.capture_configuration();
+        #[cfg(target_os = "windows")]
+        let windows_monitor = monitor.clone();
         let liveness = Arc::new(PipelineMetrics::new());
         let handle = self
             .start_event_driven_monitor(monitor_id, monitor, liveness.clone())
@@ -581,8 +643,10 @@ impl VisionManager {
 
         self.monitor_liveness.insert(monitor_id, liveness);
         #[cfg(target_os = "macos")]
-        self.monitor_sck_backends
-            .insert(monitor_id, uses_sck_backend);
+        self.monitor_configurations
+            .insert(monitor_id, configuration);
+        #[cfg(target_os = "windows")]
+        self.windows_monitors.insert(monitor_id, windows_monitor);
         self.recording_tasks.insert(monitor_id, handle);
 
         Ok(())
@@ -627,15 +691,13 @@ impl VisionManager {
             max_snapshot_width,
         ));
 
-        // Cap the macOS SCK capture stream to the same width as the snapshot
-        // writer. The GPU downscales before replayd delivers the framebuffer,
-        // saving WindowServer composite + readback cost without affecting
-        // anything that wasn't going to be downsized in user space anyway.
-        // Text extraction is primarily a11y-tree-driven (unchanged) and OCR
-        // runs only as a fallback; both see the same image they'd see after
-        // the snapshot-writer downscale.
+        // OCR reads the captured frame, not the stored JPEG, so the capture
+        // cap decides OCR legibility. Never set it from `max_snapshot_width`
+        // or `videoQuality`: capping capture at the stored width garbled
+        // small text on wide displays (#7393). The snapshot writer shrinks
+        // its own copy.
         #[cfg(target_os = "macos")]
-        screenpipe_screen::monitor::set_sck_capture_max_width(max_snapshot_width);
+        screenpipe_screen::monitor::set_sck_capture_max_width(self.config.capture_max_width);
 
         // Create activity feed for this monitor
         let activity_feed = ActivityFeed::new();
@@ -652,6 +714,7 @@ impl VisionManager {
             monitor_y: monitor.y() as f64,
             monitor_width: monitor.width() as f64,
             monitor_height: monitor.height() as f64,
+            capture_window_bounds: self.config.focused_window_screenshots,
             ignore_incognito_windows: self.config.ignore_incognito_windows,
             enhanced_incognito_detection: self.config.enhanced_incognito_detection,
             capture_app_identity: self.config.enable_semantic_context
@@ -670,6 +733,8 @@ impl VisionManager {
         let mut capture_config = EventDrivenCaptureConfig {
             jpeg_quality: baseline_q,
             disable_screenshots: self.config.disable_screenshots,
+            focused_window_screenshots: self.config.focused_window_screenshots,
+            streaming_mode: self.config.streaming_mode,
             ..EventDrivenCaptureConfig::default()
         };
         // Mitsukeru fork: apply per-parameter CLI / settings overrides if any.
@@ -703,22 +768,30 @@ impl VisionManager {
         // Stop signal
         let stop_signal = Arc::new(AtomicBool::new(false));
 
+        // One display on the wire; never stream stale monitor-allowlist fallback.
+        let stream_endpoint = self.recording_stream.clone().filter(|_| {
+            monitor.is_primary()
+                && !self
+                    .stale_allowlist_fallback
+                    .load(std::sync::atomic::Ordering::Relaxed)
+        });
         let monitor = Arc::new(monitor);
         let vision_metrics = self.config.vision_metrics.clone();
-        let hot_frame_cache = self.hot_frame_cache.clone();
-        let use_pii_removal = self.config.use_pii_removal;
+        let hot_frame_cache = db.as_ref().and(self.hot_frame_cache.clone());
+        let pii_removal_scope = self.config.pii_removal_scope;
         let pause_on_drm_content = self.config.pause_on_drm_content;
         let languages = self.config.languages.clone();
         let power_profile_rx = self.power_profile_rx.clone();
+        let recording_detail = self.config.recording_detail.clone();
         let focus_controller = self.focus_controller.clone();
-        let linker_tx = Some(self.linker_tx.clone());
+        let linker_tx = db.as_ref().map(|_| self.linker_tx.clone());
         let high_fps_controller = self.high_fps_controller.clone();
         let semantic_tx = self.semantic_tx.clone();
 
         // Spawn the decoupled high-fps HD recorder only when screen pixels are
         // enabled. Otherwise an active meeting could open its own OS capture
         // stream despite `disableScreenshots`.
-        if !self.config.disable_screenshots {
+        if let Some(db) = db.as_ref().filter(|_| !self.config.disable_screenshots) {
             let hd_config = crate::hd_recorder::HdRecorderConfig {
                 ignored_windows: self.config.ignored_windows.clone(),
                 included_windows: self.config.included_windows.clone(),
@@ -726,11 +799,12 @@ impl VisionManager {
                 included_urls: self.config.included_urls.clone(),
                 ignore_incognito_windows: self.config.ignore_incognito_windows,
                 enhanced_incognito_detection: self.config.enhanced_incognito_detection,
+                snapshot_max_width: max_snapshot_width,
             };
             let hd_handle = self
                 .vision_handle
                 .spawn(crate::hd_recorder::hd_recorder_loop(
-                    self.db.clone(),
+                    db.clone(),
                     monitor.clone(),
                     monitor_id,
                     device_name.clone(),
@@ -764,7 +838,7 @@ impl VisionManager {
                 vision_metrics,
                 monitor_liveness,
                 hot_frame_cache,
-                use_pii_removal,
+                pii_removal_scope,
                 pause_on_drm_content,
                 languages,
                 power_profile_rx,
@@ -772,6 +846,8 @@ impl VisionManager {
                 linker_tx,
                 high_fps_controller,
                 semantic_tx,
+                recording_detail,
+                stream_endpoint,
             )
             .await
             {
@@ -789,8 +865,10 @@ impl VisionManager {
     /// Stop recording on a specific monitor
     pub async fn stop_monitor(&self, monitor_id: u32) -> Result<()> {
         self.monitor_liveness.remove(&monitor_id);
+        #[cfg(target_os = "windows")]
+        self.windows_monitors.remove(&monitor_id);
         #[cfg(target_os = "macos")]
-        self.monitor_sck_backends.remove(&monitor_id);
+        self.monitor_configurations.remove(&monitor_id);
         // Stop the HD recorder first. Aborting drops its ffmpeg stdin, which
         // sends EOF so ffmpeg finalizes the .mp4 (moov atom) on its own.
         if let Some((_, hd_handle)) = self.hd_recording_tasks.remove(&monitor_id) {
@@ -801,6 +879,10 @@ impl VisionManager {
 
             // Abort the task
             handle.abort();
+            // Stop sampling immediately even if the old task is still inside
+            // native IPC. Its source-owner guard handles delayed cancellation.
+            #[cfg(target_os = "macos")]
+            screenpipe_screen::stream_invalidation::release_screenshot_stream(monitor_id);
 
             // Wait for it to finish with a timeout — if the capture task is stuck
             // in a spawn_blocking AX tree walk, cancellation can be delayed.
@@ -825,7 +907,7 @@ impl VisionManager {
     /// Removes dead tasks (finished JoinHandles) so MonitorWatcher can restart them.
     /// DB handle for sibling vision_manager modules (the monitor watcher
     /// persists display-layout snapshots). Cheap Arc clone.
-    pub(crate) fn db_handle(&self) -> Arc<DatabaseManager> {
+    pub(crate) fn db_handle(&self) -> Option<Arc<DatabaseManager>> {
         self.db.clone()
     }
 
@@ -840,8 +922,10 @@ impl VisionManager {
 
         for id in &dead {
             self.monitor_liveness.remove(id);
+            #[cfg(target_os = "windows")]
+            self.windows_monitors.remove(id);
             #[cfg(target_os = "macos")]
-            self.monitor_sck_backends.remove(id);
+            self.monitor_configurations.remove(id);
             if let Some((_, handle)) = self.recording_tasks.remove(id) {
                 // Await to clean up the JoinHandle and capture exit reason
                 match handle.await {
@@ -870,12 +954,30 @@ impl VisionManager {
             .collect()
     }
 
-    /// Return the capture backend generation held by an active macOS monitor.
+    /// Compare fresh topology with the immutable handle held by the task.
     #[cfg(target_os = "macos")]
-    pub(crate) fn active_monitor_uses_sck(&self, monitor_id: u32) -> Option<bool> {
-        self.monitor_sck_backends
-            .get(&monitor_id)
-            .map(|entry| *entry.value())
+    pub(crate) fn active_monitor_needs_refresh(
+        &self,
+        monitor: &screenpipe_screen::monitor::SafeMonitor,
+    ) -> bool {
+        self.monitor_configurations
+            .get(&monitor.id())
+            .map(|active| {
+                monitor
+                    .capture_configuration()
+                    .should_replace(*active.value())
+            })
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn refresh_windows_monitor_geometry(
+        &self,
+        fresh: &screenpipe_screen::monitor::SafeMonitor,
+    ) {
+        if let Some(active) = self.windows_monitors.get(&fresh.id()) {
+            active.update_streaming_geometry(fresh);
+        }
     }
 
     /// Independent liveness for each active capture loop. Never derive this
@@ -1021,13 +1123,16 @@ mod tests {
                 .expect("in-memory db"),
         );
         let config = VisionManagerConfig {
+            recording_detail: Arc::new(crate::recording_detail::RecordingDetailController::new(
+                Default::default(),
+            )),
             output_path: std::env::temp_dir().to_string_lossy().into_owned(),
             ignored_windows: vec![],
             included_windows: vec![],
             ignored_urls: vec![],
             included_urls: vec![],
             vision_metrics: Arc::new(PipelineMetrics::default()),
-            use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::Disabled,
             monitor_ids,
             use_all_monitors: false,
             ignore_incognito_windows: false,
@@ -1035,7 +1140,11 @@ mod tests {
             pause_on_drm_content: false,
             languages: vec![Language::English],
             video_quality: "balanced".to_string(),
+            capture_max_width: 0,
+            screenshot_frame_rate: screenpipe_config::DEFAULT_SCREENSHOT_FRAME_RATE,
+            streaming_mode: false,
             disable_screenshots: false,
+            focused_window_screenshots: false,
             enable_semantic_context,
             semantic_context_mode: SemanticContextMode::Memory,
             idle_capture_interval_ms: None,
@@ -1061,7 +1170,7 @@ mod tests {
         vm.config.semantic_context_mode = SemanticContextMode::ComputerUse;
         let db = vm.db.clone();
         let config = vm.config.clone();
-        let automation_vm = VisionManager::new(config, db, Handle::current());
+        let automation_vm = VisionManager::new_with_optional_db(config, db, Handle::current());
         assert!(automation_vm.semantic_tx.is_none());
         assert!(automation_vm.prefers_computer_use_context());
     }

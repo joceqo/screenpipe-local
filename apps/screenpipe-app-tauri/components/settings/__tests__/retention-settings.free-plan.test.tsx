@@ -128,6 +128,16 @@ describe("RetentionSettings account-plan independence", () => {
     expect(screen.getByTestId("retention-mode-off")).toBeEnabled();
   });
 
+  it("offers retention cleanup without a manual database compaction action", () => {
+    mocks.settings.localRetentionEnabled = true;
+
+    render(<RetentionSettings />);
+
+    expect(screen.getByRole("button", { name: "Clean up now" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Last 15 min" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Compact database" })).not.toBeInTheDocument();
+  });
+
   it("renders the low-disk threshold supplied by the native engine", async () => {
     mocks.getLowDiskGuardConfig.mockResolvedValueOnce({
       thresholdBytes: 32 * 1024 ** 3,
@@ -140,7 +150,7 @@ describe("RetentionSettings account-plan independence", () => {
 
     expect(
       screen.getByTestId("low-disk-recording-guard-copy"),
-    ).toHaveTextContent("when free space falls to 32.00 GB");
+    ).toHaveTextContent("When free space falls to 32.00 GB");
     expect(mocks.getLowDiskGuardConfig).toHaveBeenCalledOnce();
   });
 });

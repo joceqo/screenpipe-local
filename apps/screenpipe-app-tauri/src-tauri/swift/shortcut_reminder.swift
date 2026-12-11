@@ -95,9 +95,16 @@ public func shortcutSetHealthState(_ statePtr: UnsafePointer<CChar>?) -> Int32 {
     return -2
 }
 
+func starredMinutesLeft(until: Int64, now: TimeInterval) -> Int {
+    max(0, Int(ceil((Double(until) / 1000 - now) / 60)))
+}
+
 // MARK: - Metrics data pushed from Rust
 
 final class OverlayMetrics: ObservableObject {
+    @Published var simplifiedUI: Bool = false
+    @Published var starredActive: Bool = false
+    @Published var starredMinutesRemaining: Int = 0
     @Published var audioActive: Bool = false
     @Published var speechRatio: Double = 0
     @Published var meetingActive: Bool = false
@@ -127,9 +134,9 @@ final class OverlayMetrics: ObservableObject {
     /// same `healthSubsystem` from the same payload.
     var healthHeadline: String {
         switch healthSubsystem {
-        case "audio": return "audio needs help"
-        case "screen": return "screen capture needs help"
-        default: return "recording needs help"
+        case "audio": return uiText("audio needs help")
+        case "screen": return uiText("screen capture needs help")
+        default: return uiText("recording needs help")
         }
     }
 
@@ -155,6 +162,44 @@ final class OverlayMetrics: ObservableObject {
     @Published var hoveredControl: String? = nil
 }
 
+/// Identify the service from the join destination, never from translated copy.
+enum MeetingJoinProvider: String, CaseIterable {
+    case googleMeet, zoom, teams, webex, other
+
+    static func from(url: String) -> MeetingJoinProvider {
+        guard let destination = URL(string: url),
+              let scheme = destination.scheme?.lowercased(),
+              ["https", "http", "zoommtg", "zoomus", "msteams"].contains(scheme),
+              let rawHost = destination.host else { return .other }
+        let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        func matches(_ domain: String) -> Bool {
+            host == domain || host.hasSuffix("." + domain)
+        }
+        if host == "meet.google.com" { return .googleMeet }
+        if matches("zoom.us") || matches("zoom.com") || matches("zoomgov.com") { return .zoom }
+        if ["teams.microsoft.com", "teams.live.com", "teams.cloud.microsoft"].contains(host) { return .teams }
+        if matches("webex.com") { return .webex }
+        return .other
+    }
+
+    var image: NSImage? { Self.images[self] }
+
+    // Embedded 48px PNGs keep the static Swift library independent of resource
+    // paths and network access. Source and license: docs/meeting-provider-icons.md.
+    private static let images: [MeetingJoinProvider: NSImage] = {
+        let encoded: [MeetingJoinProvider: String] = [
+            .googleMeet: "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAAXNSR0IArs4c6QAAADhlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAAqACAAQAAAABAAAAMKADAAQAAAABAAAAMAAAAAD4/042AAAFRklEQVRoBe1ZXWgcVRQ+92dmZ7O7cTfZpFETk4p5CoJgFPTFVRD786CYlgaLRaIPxYBUtAq+KOKDYB/yYEBain1QgqYBg9WKio+CxiBUbKGhplVry5q22SSb7M/MvZ47m51stjubyWbd7MMemOzM3HvP/b5vzjl37gSgYQ0FGgo0FNhOBchmJp/tecGIDn3/QfCJ64+Y6c2MdO9LsUlIkJTKCyJLTmlPmT+49769xTOB2VjMCGTSo+FH54a0gUsAGTV1FY0BWFlYAVPu509aX3n1zL10lAj+Blse1XU2tGIKoFkAiUdVDf1xH/hNiwyjX88ENpRRKW+Dp2QoJQTIqqIucmbZ1z04h+fIKPsElPL/KuURfNoGvyHfIkQVXJLS4B/4+Jkw97O3KKd90qTvTA1+NqW8uxLIgV8aNShbBV8BmCoNeejTgXslg5PUx2KUUbAsu4Q860ogr3w9gO8f2xcDBsdR+V6RxhjTsGQJuSOvzW0xsQY+Hzb5rrX7xQSwU61/bGAIwU8CJb0ik0uQHAop8mjWhZCM9WDCLo36MWz+94TNIyj65VKI3V/v9sUTgbcJgzexmUqsfG7mEJCxtuBNEhkxCCpvmXYmFZcCaZcHARiGuPK4uXS/b7njWB0kISF0Pb4Y+ITqZJ80cUI1aRlzCLz88ORLd2bnXzRxNXEbQogOkTuufHvEPHxKACnm5zqNhU+fExlCMUdwlFEKE6cCLiSaxNE/e7tlB71PZgtDxtX1WhU6H3mw/TzXwTKzpesY+mA+DTIpuPpq7PAYrpvuXku0yEkIiQA9plgXCqSuGYL/7kYEXr/YQ6/JAO1u8+7beQJMmIIKBkxkSkyfu8Usjjm1UkHwACxpYBhFnimRtlgnr3bAu390QtKi4Dc2jLN1XhwC6+7W4AJDCpKCwvuznfARElBPgpPNgVcwt4UApxKup3V4Y6YbzsxFQMdrO7QKY8ujiDUnQJmAc4kAHLm4E35dDIKB8b8VqxmBoI1SsG/imKwzO+GfNCbFFsErlzUjAEsAJ1IdC+9d7vIvY7L6MGyqYTUjsAv2W5cWElZKLKg1oRrYbR8VlcRKZo9juY+0N4eid4UloQQX2OqQqBkBRRrfIkkgHCStna3ANV4VEjUlYJNA4f0BA9q6oqAb+pZJ1JxAjoQEzdCg7Z4o+EP+LZHYFgJ5ErhJgda7WyDYEqyYhEMA3xIJmvpT/gCtopVn2RdKKeDrDMNJzRfZEYZwexhXY7Ueb86cMrqQXFwBkpISvy65uSA0LYlxpb1/fNegNJsc8m79C++TzHwIAXLcEBbeds6boyHgnJqL80mCVYphwjtt5U4cAn/H4z7gOoEyb6PC5CTY9dueFqrvJWpXsxlDPDZ4F1yqrDa1BJjW5LsmLJlkPla0jSw92RoKFUD4OMuZ3S6xk/oWWMFRzneujRBN47e4gL0iI36kOn6u28DWCGzQsVbNKA376eDEjBTpp2XGGicakiija90RWBWKTD/35Vy0efl5MMUxzAl79S4Q0aFUrwRsrGf3nE1PHTh9VFryFcyRNMGyi2VLHc6es64J5BX/ZXDiQ8z9QRDiL6wE6rPymXzbGgGC+7v6sJJ1avrAxBckRR8Tpvm4TLSO5KE6ZRRH3ST4JWk7jTB8SxVkBjGUJPHzofFZbFOHYw4BDmLSslLDRGvqAeH28V8HwjguRyoWq/vA7FdsU5i4zznhoPNw4mSz6tsx/Hsf7vJek8K6317ji4SQpgaBzmlo6fsc/y+ke3DvsYuNgtwSWXl8+uDpcY+jGt0aCjQUaChQBwr8Bxc8+b54UAZXAAAAAElFTkSuQmCC",
+            .zoom: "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",
+            .teams: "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",
+            .webex: "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAAXNSR0IArs4c6QAAADhlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAAqACAAQAAAABAAAAMKADAAQAAAABAAAAMAAAAAD4/042AAAFGUlEQVRoBe2YW6hVVRSGd1eyi0SpPaihQUTQhSi1C5G9JEZWdKEH6QJlvpSFD92sKCoqyqBDDxVBJUQPvUiUGFYPmnRDM6Qo0aKEivKWGpZp9X37zHUaLuZea52zzouwB/x7jjnmGP8Ye8615px7dzp96c9Afwb6M3AwzcA0ih0AX4LdYB/YAlaCRWAiqJNJOOhrzFawH8glp9zmGHWZCuNy8G8N/mL8WTAGlEXbYqBPHY+5zDkqMhuWXaAuaRxfi/+4kF1dW/Sp0815eeAYkTqHqL9BXbLc+FfEnZiyrhkhh7mtYURyGFGfgVxxTW3LiD8EPNCC5w9izwS1MgGP+eB+MBeMBUeCN0DTgnN+txF/BPi6BY8vuBxTwDxQrCzqoFxD404QC/iV/kxwOFgN4thw9N+IPQ7c2ILDfAuBT8UGsBNcC7pyNp97Qa6o37FPBhf2GM/F5GwmdzV/asGzjVgn4pbEYc3ngc5byZBLrO15nZAfQC+fOruxruTTLTjM4UT4KG1PPEtpu4dJVQHf6IS8CaLfO/QXgO9K9ugT9Vn4OWPRton+neDdkj36RN1NRbFw7X6Rzp7UiY5Rdytz+R8OfiZ0d1FOB00Op1e73v+vpDGnJZtc7lgxb07fkfxfSL7W3mgGz8DvuhRk4pNBlFfo5BJGm7PlY/Ry8rWNImfdRGxOAa/Tyr3xUD42JGNV4xdYnxyW0P5Ych4o9XPd4zHOACvS4GupLRo5y7ZirGg/SMq01HZrX0wnzlROfwIfv+xucBbIyTqMudhoexSf8eAXUDyCqENyEtrPIMYUurlPBU5CYfPeNbQtFcZc6/OpPDPYZD/jO5Lj0PZRirw3yzBodLXdOCKHM30RcAeKt4Ob6Xc8B6JzTvdQU9yHe8n5DORio+1PfI4CR/ciSXYPrEvBTeAC4OofC94Gkc/au9+q7uUxyN2mSnxBXeaYIKdfXEWSxk6gdYfyvTHv3cB3JPI5Ga5IVz7mMw7m9DuSb1XzXgOe+6oI0phnQ66GaPtUX5dGWT3YVH7OrhwdHFzVwKfJCsxqwHNAzVcREL9dTt+DzzE1xDMb8OzEx2e8l5jDXLkaou3KSDCWzt4GQUM3wBgc9DENeaaHmLJ6PYZYaE73dtDdUIpHyFk5YEnKrKl/aw+75nOAM7fGTo1cVjE+t2KsGHI73lV0inYhSu7bRtt+fMrXiCL+QxQn5HEQY3L62iKo1E6g3+RJuKsU1+1O5vMfkEsYbY9lgj189DkXXJL0GJPTjSnLIxhyvtFmjRPLgUXfXSQ653R/5DhTUV6io+9DwL1Zn1xstL2ITxQ5fZSjT05fGYPK+rwGBJIuBcVdxgOnOAg/QVeWgFzyaDPGWMVdySt6HO+lzzegl3jEbwe9gqPdQ8tncVPwd3mngCuCLcaUdWMXgPcb+vviVl1nGO50ngPlRMPpLyLea8Xmljy5nMXPW6h7i/9des/IETSxfU+sj8Q9LThyeazJ2hrJU3jlSJrabiDei9iWljwx35NwNRaP840gEgxHX0+sq3B7C46Yz1rqrjG4HCj+bGvzKPlyerCtALGY4erWYC0jkquJanIy5or6PGUcR/styPnU2cztRbOVzCG6ycEUi/GqMD5k9eRcB6JPnb4Df7fjUZFTYFkO6pJ6OLkN534yanOsyYouw28qGHWZAeMA+AJ4qOwDW8Eq8CCYBOrEO5dXDm+U24CHnz9F5XSfnw760p+B/gz0Z+AgmYH/APin+6zmnH9lAAAAAElFTkSuQmCC",
+        ]
+        return encoded.compactMapValues { value in
+            guard let data = Data(base64Encoded: value) else { return nil }
+            return NSImage(data: data)
+        }
+    }()
+}
+
 /// One clickable button on a notification shown from the pill.
 struct OverlayNotificationAction: Identifiable, Equatable {
     /// Opaque payload handed back to Rust verbatim so the pill reuses the same
@@ -163,6 +208,9 @@ struct OverlayNotificationAction: Identifiable, Equatable {
     let label: String
     let primary: Bool
     let payload: String
+    let isMeetingJoin: Bool
+    let meetingProvider: MeetingJoinProvider?
+    let screenDetailBody: String?
 }
 
 /// A notification rendered as an extension of the pill rather than as a
@@ -173,6 +221,130 @@ struct OverlayNotification: Equatable {
     let body: String
     let actions: [OverlayNotificationAction]
     let autoDismissMs: Int?
+    let isMeetingCard: Bool
+    let openNoteAction: OverlayNotificationAction?
+    let meetingJoinMode: String?
+    let meetingJoinLastChoice: String?
+    let overlaps: [Overlap]
+
+    struct Overlap: Equatable {
+        let title: String
+        let detail: String
+        let action: OverlayNotificationAction?
+    }
+
+    var joinAction: OverlayNotificationAction? {
+        actions.first { $0.isMeetingJoin }
+    }
+
+    var prefersHD: Bool {
+        meetingJoinMode == "always-hd"
+            || (meetingJoinMode != "ask" && meetingJoinLastChoice == "hd")
+    }
+
+    var recordingAction: OverlayNotificationAction? { joinAction ?? openNoteAction }
+
+    var asksForRecordingChoice: Bool {
+        joinAction != nil && meetingJoinMode == "ask"
+    }
+
+    var showsRecordingOptions: Bool {
+        recordingAction != nil && screenDetailAction != nil
+    }
+
+    var hdRecordingAction: OverlayNotificationAction? {
+        if let join = joinAction, screenDetailAction != nil {
+            return joining(join, captureScreenDetail: true)
+        }
+        return screenDetailAction
+    }
+
+    static let meetingCardWidth: CGFloat = 460
+    static let meetingCardHeight: CGFloat = 124
+    static let overlapRowHeight: CGFloat = 56
+    static let overlapPeek: CGFloat = 5
+    static let overlapAnimationDuration: Double = 0.22
+
+    var primaryCardHeight: CGFloat { isMeetingCard ? Self.meetingCardHeight : kBaseNotificationH }
+
+    func size(scale: CGFloat, stackExpanded: Bool = false) -> NSSize {
+        let stackHeight = CGFloat(overlaps.count) * (stackExpanded ? Self.overlapRowHeight : Self.overlapPeek)
+        return NSSize(
+            width: (isMeetingCard ? Self.meetingCardWidth : kBaseNotificationW) * scale,
+            height: (primaryCardHeight + stackHeight) * scale
+        )
+    }
+
+    var screenDetailAction: OverlayNotificationAction? {
+        actions.first { $0.screenDetailBody != nil }
+    }
+
+    /// Meeting choices share one light surface. The optional screen-detail
+    /// variant replaces the standalone capture action while preserving eligibility.
+    var displayActions: [OverlayNotificationAction] {
+        guard let detailAction = screenDetailAction, let join = joinAction
+        else { return actions }
+        let combined = joining(join, captureScreenDetail: true)
+        return actions.map { action in
+            guard action.id == detailAction.id else { return action }
+            return OverlayNotificationAction(
+                id: action.id, label: uiText("Join with HD"), primary: false,
+                payload: combined.payload, isMeetingJoin: combined.isMeetingJoin,
+                meetingProvider: combined.meetingProvider,
+                screenDetailBody: nil
+            )
+        }
+    }
+
+    /// Compose capture and joining into one dispatch, with capture starting first.
+    func joining(_ action: OverlayNotificationAction, captureScreenDetail: Bool) -> OverlayNotificationAction {
+        guard captureScreenDetail, action.isMeetingJoin,
+              let body = screenDetailAction?.screenDetailBody,
+              let bodyData = body.data(using: .utf8),
+              let detail = try? JSONSerialization.jsonObject(with: bodyData),
+              let data = action.payload.data(using: .utf8),
+              var payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return action }
+        payload["screen_detail"] = detail
+        guard let updated = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: updated, encoding: .utf8) else { return action }
+        return OverlayNotificationAction(
+            id: action.id, label: action.label, primary: action.primary,
+            payload: json, isMeetingJoin: action.isMeetingJoin,
+            meetingProvider: action.meetingProvider, screenDetailBody: nil
+        )
+    }
+
+    private static func parseAction(_ action: [String: Any]) -> OverlayNotificationAction? {
+        guard let label = action["label"] as? String, !label.isEmpty else { return nil }
+        let actionId = (action["id"] as? String)
+            ?? (action["action"] as? String)
+            ?? label
+        guard let payloadData = try? JSONSerialization.data(withJSONObject: action),
+              let payload = String(data: payloadData, encoding: .utf8)
+        else { return nil }
+        let screenDetailBody: String?
+        if action["type"] as? String == "api",
+           action["url"] as? String == "/capture/hd/start",
+           action["method"] as? String == "POST",
+           let body = action["body"] as? [String: Any],
+           let encoded = try? JSONSerialization.data(withJSONObject: body) {
+            screenDetailBody = String(data: encoded, encoding: .utf8)
+        } else {
+            screenDetailBody = nil
+        }
+        return OverlayNotificationAction(
+            id: actionId,
+            label: label,
+            primary: (action["primary"] as? Bool) ?? false,
+            payload: payload,
+            isMeetingJoin: action["type"] as? String == "meeting_join",
+            meetingProvider: action["type"] as? String == "meeting_join"
+                ? MeetingJoinProvider.from(url: action["url"] as? String ?? "")
+                : nil,
+            screenDetailBody: screenDetailBody
+        )
+    }
 
     static func parse(_ json: String) -> OverlayNotification? {
         guard let data = json.data(using: .utf8),
@@ -182,20 +354,21 @@ struct OverlayNotification: Equatable {
         else { return nil }
 
         let rawActions = (root["actions"] as? [[String: Any]]) ?? []
-        let actions: [OverlayNotificationAction] = rawActions.compactMap { action in
-            guard let label = action["label"] as? String, !label.isEmpty else { return nil }
-            let actionId = (action["id"] as? String)
-                ?? (action["action"] as? String)
-                ?? label
-            guard let payloadData = try? JSONSerialization.data(withJSONObject: action),
-                  let payload = String(data: payloadData, encoding: .utf8)
+        let actions = rawActions.compactMap(parseAction)
+        let join = rawActions.first { $0["type"] as? String == "meeting_join" }
+        let rows = join?["overlappingMeetings"] as? [Any] ?? []
+        let overlaps = rows.compactMap { raw -> Overlap? in
+            guard let row = raw as? [String: Any],
+                  let title = row["title"] as? String, let detail = row["detail"] as? String
             else { return nil }
-            return OverlayNotificationAction(
-                id: actionId,
-                label: label,
-                primary: (action["primary"] as? Bool) ?? false,
-                payload: payload
-            )
+            var action: OverlayNotificationAction?
+            if let rawAction = row["action"] as? [String: Any],
+               let type = rawAction["type"] as? String,
+               type == "meeting_join" || type == "link",
+               let url = rawAction["url"] as? String, !url.isEmpty {
+                action = parseAction(rawAction)
+            }
+            return Overlap(title: title, detail: detail, action: action)
         }
 
         // Two buttons is the most this row can show. Rather than silently drop
@@ -206,12 +379,24 @@ struct OverlayNotification: Equatable {
         let autoDismiss = (root["autoDismissMs"] as? Int)
             ?? (root["autoDismissMs"] as? NSNumber)?.intValue
 
+        let openNote = zip(rawActions, actions).first { raw, _ in
+            let actionID = (raw["id"] as? String) ?? (raw["action"] as? String)
+            return actionID == "open-live-notes"
+                && raw["type"] as? String == "deeplink"
+                && (raw["url"] as? String)?.hasPrefix("screenpipe://meeting") == true
+        }?.1
+
         return OverlayNotification(
             id: id,
             title: title,
             body: (root["body"] as? String) ?? "",
             actions: actions,
-            autoDismissMs: autoDismiss
+            autoDismissMs: autoDismiss,
+            isMeetingCard: join != nil || openNote != nil,
+            openNoteAction: openNote,
+            meetingJoinMode: root["meetingJoinMode"] as? String,
+            meetingJoinLastChoice: root["meetingJoinLastChoice"] as? String,
+            overlaps: Array(overlaps.prefix(2))
         )
     }
 }
@@ -235,7 +420,7 @@ struct MeetingOverlayTranscriptItem: Identifiable, Equatable {
         if let speakerName = speakerName, !speakerName.trimmingCharacters(in: .whitespaces).isEmpty {
             return speakerName
         }
-        return deviceType == "input" ? "me" : "speaker"
+        return deviceType == "input" ? uiText("me") : uiText("speaker")
     }
 }
 
@@ -413,6 +598,7 @@ class AnimationTick: ObservableObject {
 
 @available(macOS 13.0, *)
 struct AudioEqualizerView: View {
+    @ObservedObject private var uiLocalization = UILocalization.shared
     let active: Bool
     let speechRatio: Double
     @ObservedObject private var anim = AnimationTick.shared
@@ -456,8 +642,11 @@ struct AudioEqualizerView: View {
 private let kBaseCollapsedW: CGFloat = 22
 private let kBaseCollapsedH: CGFloat = 16
 private let kBaseHealthH: CGFloat = 18
-private let kBaseCollapsedCornerRadius: CGFloat = 4
-private let kBaseExpandedW: CGFloat = 160
+private let kBaseCollapsedCornerRadius: CGFloat = 8
+func overlayExpandedWidth(simplified: Bool) -> CGFloat {
+    simplified ? 96 : 192
+}
+private var kBaseExpandedW: CGFloat { overlayExpandedWidth(simplified: gSimplifiedUI) }
 private let kBaseExpandedH: CGFloat = 62
 private let kBaseDockH: CGFloat = 30
 private let kBaseDisclosureH: CGFloat = 26
@@ -471,7 +660,8 @@ private let kBaseNotificationW: CGFloat = 340
 private let kBaseNotificationH: CGFloat = 34
 private let kRestingOpacity: Double = 0.50
 private let kAnimDur: Double = 0.2
-private let kDockControls = ["search", "chat", "timeline", "audio", "brand"]
+private var gSimplifiedUI = false
+private var kDockControls: [String] { gSimplifiedUI ? ["star", "audio", "brand"] : ["search", "chat", "star", "timeline", "audio", "brand"] }
 
 /// Convert configured shortcuts to one stable, compact macOS glyph order.
 /// Settings historically stored both `Super+Control+…` and
@@ -772,10 +962,11 @@ func overlayHoverRect(
     expanded: Bool,
     disclosureDown: Bool,
     horizontal: OverlayHorizontal,
-    scale: CGFloat
+    scale: CGFloat,
+    simplified: Bool? = nil
 ) -> NSRect {
     let collapsedScale = 1 + (scale - 1) * 0.2
-    let width = expanded ? kBaseExpandedW * scale : kBaseCollapsedW * collapsedScale
+    let width = expanded ? overlayExpandedWidth(simplified: simplified ?? gSimplifiedUI) * scale : kBaseCollapsedW * collapsedScale
     let height = expanded ? kBaseDockH * scale : kBaseCollapsedH * collapsedScale
     let x: CGFloat
     switch horizontal {
@@ -821,15 +1012,19 @@ func disclosureContent(
     overlayShortcut: String,
     chatShortcut: String,
     searchShortcut: String,
+    starShortcut: String,
     metrics: OverlayMetrics
 ) -> (String, String?)? {
     switch control {
-    case "brand": return ("screenpipe", "right-click")
-    case "timeline": return ("timeline", overlayShortcut)
-    case "chat": return ("ask chat", chatShortcut)
-    case "search": return ("search", searchShortcut)
-    case "audio": return ("mic capture", metrics.audioActive ? "live" : "idle")
-    case "settings": return ("settings", nil)
+    case "brand": return ("screenpipe", uiText("right-click"))
+    case "star": return (metrics.starredActive
+        ? uiText("{minutes} min left · click to end", ["minutes": String(metrics.starredMinutesRemaining)])
+        : uiText("star work session"), starShortcut)
+    case "timeline": return (uiText("timeline"), overlayShortcut)
+    case "chat": return (uiText("ask chat"), chatShortcut)
+    case "search": return (uiText("search"), searchShortcut)
+    case "audio": return (uiText("mic capture"), metrics.audioActive ? uiText("live") : uiText("idle"))
+    case "settings": return (uiText("settings"), nil)
     default: return nil
     }
 }
@@ -857,6 +1052,7 @@ func disclosurePanelOrigin(
 
 @available(macOS 13.0, *)
 struct ShortcutDisclosureView: View {
+    @ObservedObject private var uiLocalization = UILocalization.shared
     let label: String
     let value: String?
     let scale: CGFloat
@@ -887,6 +1083,7 @@ struct ShortcutDisclosureView: View {
 
 @available(macOS 13.0, *)
 struct ShortcutReminderView: View {
+    @ObservedObject private var uiLocalization = UILocalization.shared
     let overlayShortcut: String
     let chatShortcut: String
     let searchShortcut: String
@@ -981,7 +1178,7 @@ struct ShortcutReminderView: View {
                     // its mouse routing; observed as a dead-click pill).
                     // Collapsed names the failing subsystem (#6126); expanded
                     // stays generic because the action row owns that width.
-                    Text(isExpanded ? "needs help" : metrics.healthHeadline)
+                    Text(isExpanded ? uiText("needs help") : metrics.healthHeadline)
                         .font(Brand.swiftUIMonoFont(size: 8 * scale, weight: .regular))
                         .foregroundColor(.white.opacity(0.85))
                         .padding(.trailing, isExpanded ? s(8) : s(2))
@@ -1007,7 +1204,7 @@ struct ShortcutReminderView: View {
                         Image(systemName: "power")
                             .font(.system(size: 6 * scale, weight: .bold))
                             .foregroundColor(.white.opacity(0.95))
-                        Text("quit & reopen")
+                        Text(uiText("quit & reopen"))
                             .font(Brand.swiftUIMonoFont(size: 8 * scale, weight: .bold))
                             .foregroundColor(.white.opacity(0.95))
                     }
@@ -1024,7 +1221,7 @@ struct ShortcutReminderView: View {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 6 * scale, weight: .bold))
                                 .foregroundColor(.white.opacity(0.95))
-                            Text("restart")
+                            Text(uiText("restart"))
                                 .font(Brand.swiftUIMonoFont(size: 8 * scale, weight: .bold))
                                 .foregroundColor(.white.opacity(0.95))
                         }
@@ -1065,13 +1262,13 @@ struct ShortcutReminderView: View {
     private var fixingView: some View {
         healthProgressView(
             label: metrics.healthDetail.isEmpty
-                ? "fixing recording..."
-                : "fixing — \(metrics.healthDetail)..."
+                ? uiText("fixing recording...")
+                : uiText("fixing — {value1}...", ["value1": String(describing: metrics.healthDetail)])
         )
     }
 
     private var recoveringView: some View {
-        healthProgressView(label: "checking recovery...")
+        healthProgressView(label: uiText("checking recovery..."))
     }
 
     private func healthProgressView(label: String) -> some View {
@@ -1104,7 +1301,7 @@ struct ShortcutReminderView: View {
                 .foregroundColor(.green)
                 .padding(.leading, s(8))
 
-            Text("recording again")
+            Text(uiText("recording again"))
                 .font(Brand.swiftUIMonoFont(size: 8 * scale, weight: .regular))
                 .foregroundColor(.white.opacity(0.85))
                 .padding(.trailing, s(8))
@@ -1129,7 +1326,7 @@ struct ShortcutReminderView: View {
         ZStack(alignment: .topTrailing) {
             CollapsedAppIconButton(
                 scale: collapsedScale,
-                action: { onAction("open_timeline") }
+                action: { onAction(metrics.simplifiedUI ? "open_starred_sessions" : "open_timeline") }
             )
             .frame(width: kBaseCollapsedW * collapsedScale, height: kBaseCollapsedH * collapsedScale)
             .background(
@@ -1150,8 +1347,8 @@ struct ShortcutReminderView: View {
                     .fill(Color.red)
                     .frame(width: c(5), height: c(5))
                     .offset(x: c(2), y: c(-2))
-                    .help("meeting live — hover for transcript")
-                    .accessibilityLabel("meeting live")
+                    .help(uiText("meeting live — hover for transcript"))
+                    .accessibilityLabel(uiText("meeting live"))
             }
         }
     }
@@ -1167,7 +1364,7 @@ struct ShortcutReminderView: View {
                 dockView
             }
         }
-        .frame(width: kBaseExpandedW * scale, height: kBaseExpandedH * scale)
+        .frame(width: overlayExpandedWidth(simplified: metrics.simplifiedUI) * scale, height: kBaseExpandedH * scale)
     }
 
     private var disclosureView: some View {
@@ -1176,16 +1373,24 @@ struct ShortcutReminderView: View {
 
     private var dockView: some View {
         HStack(spacing: 0) {
+            if !metrics.simplifiedUI {
             DockIconButton(icon: "magnifyingglass", active: metrics.hoveredControl == "search", scale: scale) {
                 onAction("open_search")
             }
             DockIconButton(icon: "bubble.left.fill", active: metrics.hoveredControl == "chat", scale: scale) {
                 onAction("open_chat")
             }
+            }
+            DockIconButton(icon: metrics.starredActive ? "star.fill" : "star", active: metrics.hoveredControl == "star", scale: scale, caption: metrics.starredActive ? "\(metrics.starredMinutesRemaining)m" : nil) {
+                onAction("open_starred_sessions")
+            }
+            .accessibilityLabel(metrics.starredActive ? uiText("{minutes} min left · click to end", ["minutes": String(metrics.starredMinutesRemaining)]) : uiText("Star a work session"))
+            if !metrics.simplifiedUI {
             DockIconButton(icon: "rectangle.split.1x2", active: metrics.hoveredControl == "timeline", scale: scale) {
                 onAction("open_timeline")
             }
 
+            }
             Rectangle().fill(.white.opacity(0.28)).frame(width: 1).padding(.vertical, s(4))
 
             DockStatusCell(active: metrics.hoveredControl == "audio") {
@@ -1200,17 +1405,104 @@ struct ShortcutReminderView: View {
                 meetingActive: metrics.meetingActive,
                 scale: scale
             ) {
-                onAction("open_timeline")
+                onAction(metrics.simplifiedUI ? "open_starred_sessions" : "open_timeline")
             }
         }
-        .frame(width: kBaseExpandedW * scale, height: kBaseDockH * scale)
+        .frame(width: overlayExpandedWidth(simplified: metrics.simplifiedUI) * scale, height: kBaseDockH * scale)
         .background(Color.black)
-        .overlay(Rectangle().stroke(.white.opacity(0.42), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: s(8)))
+        .overlay(RoundedRectangle(cornerRadius: s(8)).stroke(.white.opacity(0.42), lineWidth: 1))
+    }
+}
+
+/// AppKit owns the scroll offset so live SwiftUI updates cannot pull a reader
+/// away from older text. Follow only when the viewport was already at the end.
+@available(macOS 13.0, *)
+private struct MeetingTranscriptScroll: NSViewRepresentable {
+    let content: AnyView
+
+    func makeNSView(context: Context) -> MeetingTranscriptScrollView {
+        MeetingTranscriptScrollView()
+    }
+
+    func updateNSView(_ view: MeetingTranscriptScrollView, context: Context) {
+        view.update(content)
+    }
+}
+
+@available(macOS 13.0, *)
+private final class MeetingTranscriptScrollView: NSScrollView {
+    private let hosting = NSHostingView(rootView: AnyView(EmptyView()))
+    private var content = AnyView(EmptyView())
+    private var layingOutContent = false
+    private var hasContentLayout = false
+    private var contentNeedsLayout = true
+    private var lastViewportSize = NSSize.zero
+    private var scrollObserver: NSObjectProtocol?
+
+    init() {
+        super.init(frame: .zero)
+        drawsBackground = false
+        hasVerticalScroller = true
+        hasHorizontalScroller = false
+        autohidesScrollers = true
+        scrollerStyle = .overlay
+        scrollerKnobStyle = .light
+        documentView = hosting
+        contentView.postsBoundsChangedNotifications = true
+        scrollObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification, object: contentView, queue: .main
+        ) { [weak self] _ in
+            // Reaching the end must flush queued speech even if the stream has
+            // gone quiet. Layout itself also changes bounds, so avoid recursion.
+            guard let self, !self.layingOutContent else { return }
+            self.needsLayout = true
+        }
+    }
+
+    deinit {
+        if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(_ content: AnyView) {
+        self.content = content
+        contentNeedsLayout = true
+        layoutContent()
+    }
+
+    override func layout() {
+        super.layout()
+        layoutContent()
+    }
+
+    private func layoutContent() {
+        guard !layingOutContent, contentSize.width > 0, contentSize.height > 0 else { return }
+        guard contentNeedsLayout || contentSize != lastViewportSize else { return }
+        let oldOffset = contentView.bounds.origin
+        let followsLatest = !hasContentLayout || hosting.frame.height - contentView.bounds.maxY <= 0.5
+        // Keep a stable reading snapshot while paused. Otherwise partial text
+        // reflow or eviction from the rolling feed moves the words under the
+        // reader even when the numeric scroll offset stays unchanged.
+        guard followsLatest || contentSize != lastViewportSize else { return }
+        contentNeedsLayout = false
+        lastViewportSize = contentSize
+        layingOutContent = true
+        defer { layingOutContent = false }
+        hosting.rootView = AnyView(content.frame(width: contentSize.width).fixedSize(horizontal: false, vertical: true))
+        let height = hosting.fittingSize.height
+        hosting.setFrameSize(NSSize(width: contentSize.width, height: height))
+        let bottom = max(0, height - contentSize.height)
+        contentView.scroll(to: NSPoint(x: 0, y: followsLatest ? bottom : min(oldOffset.y, bottom)))
+        reflectScrolledClipView(contentView)
+        hasContentLayout = true
     }
 }
 
 @available(macOS 13.0, *)
 struct MeetingTranscriptPreview: View {
+    @ObservedObject private var uiLocalization = UILocalization.shared
     @ObservedObject var metrics: OverlayMetrics
     let scale: CGFloat
     let onOpenNote: () -> Void
@@ -1219,11 +1511,31 @@ struct MeetingTranscriptPreview: View {
 
     private func s(_ value: CGFloat) -> CGFloat { value * scale }
 
-    /// Suppress before slicing, so a dropped mic echo does not consume one of the
-    /// four visible rows. State keeps every raw item, so an output copy arriving
-    /// after the echo still retroactively suppresses it.
-    private var visibleItems: ArraySlice<MeetingOverlayTranscriptItem> {
-        MeetingTranscriptEcho.suppress(metrics.meetingTranscriptItems).suffix(4)
+    /// Keep the retained history available, including full text of long turns.
+    private var visibleItems: [MeetingOverlayTranscriptItem] {
+        MeetingTranscriptEcho.suppress(metrics.meetingTranscriptItems)
+    }
+
+    private var transcriptHistory: some View {
+        MeetingTranscriptScroll(content: AnyView(
+            VStack(alignment: .leading, spacing: s(7)) {
+                ForEach(visibleItems) { item in
+                    HStack(alignment: .firstTextBaseline, spacing: s(7)) {
+                        Text(item.displaySpeaker.lowercased())
+                            .font(Brand.swiftUIMonoFont(size: 7 * scale, weight: .medium))
+                            .foregroundColor(.white.opacity(0.4))
+                            .frame(width: s(48), alignment: .trailing)
+                            .lineLimit(1)
+                        Text(item.text)
+                            .font(Brand.swiftUIMonoFont(size: 8 * scale))
+                            .foregroundColor(.white.opacity(item.isFinal ? 0.84 : 0.58))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+        ))
+        .id(metrics.activeMeetingId)
     }
 
     var body: some View {
@@ -1232,7 +1544,7 @@ struct MeetingTranscriptPreview: View {
                 Circle()
                     .fill(Color.red)
                     .frame(width: s(7), height: s(7))
-                Text("meeting live")
+                Text(uiText("meeting live"))
                     .font(Brand.swiftUIMonoFont(size: 9 * scale, weight: .semibold))
                     .foregroundColor(.white.opacity(0.92))
                     .lineLimit(1)
@@ -1265,17 +1577,17 @@ struct MeetingTranscriptPreview: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(metrics.meetingPinned ? "unpin transcript" : "pin transcript")
+                .accessibilityLabel(metrics.meetingPinned ? uiText("unpin transcript") : uiText("pin transcript"))
                 .help(
                     metrics.meetingPinned
-                        ? "unpin — the card hides again when the pointer leaves"
-                        : "pin — keep this card open after the pointer leaves"
+                        ? uiText("unpin — the card hides again when the pointer leaves")
+                        : uiText("pin — keep this card open after the pointer leaves")
                 )
                 Button(action: onOpenNote) {
                     HStack(spacing: s(4)) {
                         Image(systemName: "doc.text")
                             .font(.system(size: 8 * scale, weight: .medium))
-                        Text("note")
+                        Text(uiText("note"))
                             .font(Brand.swiftUIMonoFont(size: 8 * scale, weight: .semibold))
                             .lineLimit(1)
                             .fixedSize()
@@ -1288,7 +1600,7 @@ struct MeetingTranscriptPreview: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("open meeting note")
+                .help(uiText("open meeting note"))
                 Button(action: onStop) {
                     HStack(spacing: s(4)) {
                         if metrics.meetingStopping {
@@ -1299,7 +1611,7 @@ struct MeetingTranscriptPreview: View {
                             Image(systemName: "stop.fill")
                                 .font(.system(size: 7 * scale, weight: .medium))
                         }
-                        Text(metrics.meetingStopping ? "stopping" : "stop")
+                        Text(metrics.meetingStopping ? uiText("stopping") : uiText("stop"))
                             .font(Brand.swiftUIMonoFont(size: 8 * scale, weight: .semibold))
                             .lineLimit(1)
                             .fixedSize()
@@ -1313,7 +1625,7 @@ struct MeetingTranscriptPreview: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(metrics.meetingStopping)
-                .help("stop this meeting")
+                .help(uiText("stop this meeting"))
             }
             .padding(.horizontal, s(10))
             .frame(height: s(34))
@@ -1336,27 +1648,16 @@ struct MeetingTranscriptPreview: View {
                         ProgressView()
                             .scaleEffect(0.45 * scale)
                             .frame(width: s(10), height: s(10))
-                        Text("listening for speech…")
+                        Text(uiText("listening for speech…"))
                             .font(Brand.swiftUIMonoFont(size: 8 * scale))
                             .foregroundColor(.white.opacity(0.48))
                     }
                 } else {
-                    ForEach(visibleItems) { item in
-                        HStack(alignment: .firstTextBaseline, spacing: s(7)) {
-                            Text(item.displaySpeaker.lowercased())
-                                .font(Brand.swiftUIMonoFont(size: 7 * scale, weight: .medium))
-                                .foregroundColor(.white.opacity(0.4))
-                                .frame(width: s(48), alignment: .trailing)
-                                .lineLimit(1)
-                            Text(item.text)
-                                .font(Brand.swiftUIMonoFont(size: 8 * scale))
-                                .foregroundColor(.white.opacity(item.isFinal ? 0.84 : 0.58))
-                                .lineLimit(2)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
+                    transcriptHistory
                 }
-                Spacer(minLength: 0)
+                if metrics.meetingStopError != nil || visibleItems.isEmpty {
+                    Spacer(minLength: 0)
+                }
             }
             .padding(.horizontal, s(12))
             .padding(.vertical, s(10))
@@ -1373,15 +1674,26 @@ struct MeetingTranscriptPreview: View {
 
 @available(macOS 13.0, *)
 private struct DockIconButton: View {
+    @ObservedObject private var uiLocalization = UILocalization.shared
     let icon: String
     let active: Bool
     let scale: CGFloat
+    var caption: String? = nil
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 10 * scale, weight: .medium))
+            VStack(spacing: 1 * scale) {
+                Image(systemName: icon)
+                    .font(.system(size: (caption == nil ? 10 : 9) * scale, weight: .medium))
+                if let caption {
+                    Text(caption)
+                        .font(Brand.swiftUIMonoFont(size: 7 * scale, weight: .medium))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+            }
                 .foregroundColor(.white.opacity(active ? 1 : 0.68))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(active ? Color.white.opacity(0.14) : Color.clear)
@@ -1393,6 +1705,7 @@ private struct DockIconButton: View {
 
 @available(macOS 13.0, *)
 private struct DockAppIconButton: View {
+    @ObservedObject private var uiLocalization = UILocalization.shared
     let active: Bool
     let meetingActive: Bool
     let scale: CGFloat
@@ -1419,12 +1732,13 @@ private struct DockAppIconButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("screenpipe — right-click for options")
+        .help(uiText("screenpipe — right-click for options"))
     }
 }
 
 @available(macOS 13.0, *)
 private struct DockStatusCell<Content: View>: View {
+    @ObservedObject private var uiLocalization = UILocalization.shared
     let active: Bool
     @ViewBuilder let content: () -> Content
 
@@ -1441,20 +1755,375 @@ private struct DockStatusCell<Content: View>: View {
 /// standalone notification panel, so it reads as the overlay speaking up.
 @available(macOS 13.0, *)
 private struct OverlayNotificationView: View {
+    @ObservedObject private var uiLocalization = UILocalization.shared
+    @State private var hoveredMeetingAction: String?
+    @State private var hoveringDismiss = false
+    @State private var recordingOptionsOpen = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var stackExpanded = false
+    @State private var stackLaidOut = false
+    @State private var collapseTask: Task<Void, Never>?
     let notification: OverlayNotification
     let scale: CGFloat
+    let expandsDown: Bool
+    let onStackResize: (Bool) -> Void
     let onAction: (OverlayNotificationAction) -> Void
     let onDismiss: () -> Void
+
+    private let recordingOptionsWidth: CGFloat = 276
 
     private func s(_ value: CGFloat) -> CGFloat { value * scale }
 
     /// Ordered so the primary action lands closest to the right edge, where the
     /// pointer already is after reading the title.
     private var orderedActions: [OverlayNotificationAction] {
-        notification.actions.sorted { !$0.primary && $1.primary }
+        notification.displayActions.sorted { !$0.primary && $1.primary }
     }
 
     var body: some View {
+        let size = notification.size(scale: scale, stackExpanded: stackLaidOut)
+        let align: Alignment = expandsDown ? .top : .bottom
+        ZStack(alignment: align) {
+            ForEach(Array(notification.overlaps.enumerated()), id: \.offset) { index, row in
+                let rowHeight = OverlayNotification.overlapRowHeight
+                let shift = stackExpanded
+                    ? notification.primaryCardHeight + 6 + CGFloat(index) * rowHeight
+                    : notification.primaryCardHeight - (rowHeight - 6) + CGFloat(index + 1) * OverlayNotification.overlapPeek
+                overlapRow(row)
+                    .scaleEffect(x: stackExpanded ? 1 : 1 - 0.045 * CGFloat(index + 1), y: 1)
+                    .offset(y: s(expandsDown ? shift : -shift))
+                    .zIndex(Double(notification.overlaps.count - index))
+                    .allowsHitTesting(stackExpanded)
+                    .accessibilityHidden(!stackExpanded)
+            }
+            mainCard.zIndex(3)
+        }
+        .frame(width: size.width, height: size.height, alignment: align)
+        .contentShape(Rectangle())
+        .onHover(perform: setStackExpanded)
+        .onDisappear { collapseTask?.cancel() }
+    }
+
+    private func setStackExpanded(_ expanded: Bool) {
+        guard !notification.overlaps.isEmpty, expanded != stackExpanded else { return }
+        collapseTask?.cancel()
+        let duration = OverlayNotification.overlapAnimationDuration
+        if expanded {
+            stackLaidOut = true
+            onStackResize(true)
+        }
+        withAnimation(reduceMotion ? nil : .timingCurve(0.2, 0.75, 0.25, 1, duration: duration)) {
+            stackExpanded = expanded
+        }
+        guard !expanded else { return }
+        if reduceMotion {
+            finishCollapse()
+        } else {
+            collapseTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                finishCollapse()
+            }
+        }
+    }
+
+    private func finishCollapse() {
+        stackLaidOut = false
+        onStackResize(false)
+    }
+
+    private var mainCard: some View {
+        Group {
+            if notification.isMeetingCard {
+                meetingCardContent
+            } else {
+                compactContent
+            }
+        }
+        .frame(width: notification.size(scale: scale).width,
+               height: s(notification.primaryCardHeight))
+        .background(Color.black)
+        .overlay(alignment: .bottomTrailing) {
+            if recordingOptionsOpen, let action = notification.recordingAction,
+               let hdAction = notification.hdRecordingAction {
+                recordingOptions(action, hdAction: hdAction)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: s(8)))
+        .overlay(RoundedRectangle(cornerRadius: s(8)).stroke(Color.white.opacity(0.42), lineWidth: 1))
+    }
+
+    private func overlapRow(_ row: OverlayNotification.Overlap) -> some View {
+        HStack(spacing: s(10)) {
+            Image(systemName: "calendar")
+                .font(.system(size: s(16)))
+                .foregroundColor(.white.opacity(0.75))
+                .frame(width: s(18))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: s(3)) {
+                Text(row.title)
+                    .font(Brand.swiftUIMonoFont(size: s(13), weight: .semibold))
+                    .foregroundColor(.white.opacity(0.95))
+                Text(row.detail)
+                    .font(Brand.swiftUIMonoFont(size: s(11)))
+                    .foregroundColor(.white.opacity(0.69))
+            }
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let action = row.action {
+                Button { onAction(action) } label: {
+                    Text(action.label)
+                        .font(Brand.swiftUIMonoFont(size: s(13), weight: .medium))
+                        .lineLimit(1)
+                        .padding(.horizontal, s(10))
+                        .frame(height: s(30))
+                        .foregroundColor(.black)
+                        .background(Color.white.opacity(0.92))
+                        .clipShape(RoundedRectangle(cornerRadius: s(5)))
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityLabel("\(action.label): \(row.title)")
+            }
+        }
+        .opacity(stackExpanded ? 1 : 0)
+        .padding(.horizontal, s(12))
+        .frame(width: s(OverlayNotification.meetingCardWidth), height: s(OverlayNotification.overlapRowHeight - 6))
+        .background(RoundedRectangle(cornerRadius: s(8)).fill(Color(white: 0.09)))
+        .overlay(RoundedRectangle(cornerRadius: s(8)).stroke(Color.white.opacity(0.27), lineWidth: 1))
+    }
+
+    private var meetingCardContent: some View {
+        VStack(alignment: .leading, spacing: s(8)) {
+            HStack(alignment: .top, spacing: s(10)) {
+                Image(systemName: "video.fill")
+                    .font(.system(size: 20 * scale, weight: .medium))
+                    .foregroundColor(.white.opacity(0.75))
+                    .frame(width: s(20), height: s(24))
+                    .padding(.top, s(3))
+                VStack(alignment: .leading, spacing: s(4)) {
+                    Text(notification.title)
+                        .font(Brand.swiftUIMonoFont(size: 14 * scale, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.95))
+                        .lineLimit(1)
+                    if !notification.body.isEmpty {
+                        Text(notification.body)
+                            .font(Brand.swiftUIMonoFont(size: 12 * scale))
+                            .foregroundColor(.white.opacity(0.60))
+                            .lineLimit(recordingOptionsOpen ? 1 : 2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if !recordingOptionsOpen { dismissButton }
+            }
+            .padding(.trailing, recordingOptionsOpen ? s(recordingOptionsWidth + 8) : 0)
+            HStack(spacing: s(8)) {
+                if notification.joinAction != nil, let status = joinChoiceStatus {
+                    Text(status)
+                        .font(Brand.swiftUIMonoFont(size: s(11)))
+                        .foregroundColor(.white.opacity(0.66))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if notification.showsRecordingOptions, let action = notification.recordingAction,
+                   let hdAction = notification.hdRecordingAction {
+                    recordingControl(action, hdAction: hdAction)
+                } else {
+                    meetingCardActions
+                }
+            }
+            .frame(maxHeight: .infinity, alignment: .bottom)
+        }
+        .padding(s(14))
+    }
+
+    private var joinChoiceStatus: String? {
+        if notification.meetingJoinMode == "ask" { return nil }
+        if notification.prefersHD && notification.screenDetailAction == nil {
+            return uiText("HD unavailable")
+        }
+        if notification.meetingJoinMode == "always-hd" { return nil }
+        switch notification.meetingJoinLastChoice {
+        case "hd": return uiText("Last used: HD")
+        case "standard": return uiText("Last used: standard")
+        default: return nil
+        }
+    }
+
+    private func recordingControl(_ action: OverlayNotificationAction, hdAction: OverlayNotificationAction) -> some View {
+        let ask = notification.asksForRecordingChoice
+        let useHD = action.isMeetingJoin && notification.prefersHD
+        return HStack(spacing: 0) {
+            if !ask {
+                Button {
+                    onAction(useHD ? hdAction : action)
+                } label: {
+                    HStack(spacing: s(7)) {
+                        recordingIcon(action)
+                        Text(useHD ? uiText("Join with HD") : action.label).lineLimit(1)
+                    }
+                    .padding(.horizontal, s(12))
+                    .frame(height: s(36))
+                    .background(hoveredMeetingAction == "join-primary" ? Color.black.opacity(0.08) : Color.clear)
+                    .contentShape(Rectangle())
+                }
+                .onHover { hoveredMeetingAction = $0 ? "join-primary" : nil }
+
+                Rectangle().fill(Color.black.opacity(0.15))
+                    .frame(width: 1, height: s(36)).accessibilityHidden(true)
+            }
+
+            Button {
+                recordingOptionsOpen.toggle()
+            } label: {
+                HStack(spacing: s(7)) {
+                    if ask {
+                        recordingIcon(action)
+                        Text(uiText("Recording options"))
+                    }
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: s(12), weight: .medium))
+                }
+                .padding(.horizontal, ask ? s(12) : 0)
+                .frame(width: ask ? nil : s(35), height: s(36))
+                .background(hoveredMeetingAction == "join-options" ? Color.black.opacity(0.08) : Color.clear)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel(uiText("Recording options"))
+            .accessibilityAddTraits(recordingOptionsOpen ? .isSelected : [])
+            .onHover { hoveredMeetingAction = $0 ? "join-options" : nil }
+        }
+        .font(Brand.swiftUIMonoFont(size: s(13), weight: .medium))
+        .foregroundColor(.black)
+        .buttonStyle(.plain)
+        .background(Color.white.opacity(0.92))
+        .clipShape(RoundedRectangle(cornerRadius: s(6)))
+    }
+
+    @ViewBuilder
+    private func recordingIcon(_ action: OverlayNotificationAction) -> some View {
+        if let image = action.meetingProvider?.image {
+            Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
+                .frame(width: s(18), height: s(18)).accessibilityHidden(true)
+        } else {
+            Image(systemName: "video.fill").font(.system(size: s(16)))
+                .frame(width: s(18), height: s(18)).accessibilityHidden(true)
+        }
+    }
+
+    private func recordingOptions(_ action: OverlayNotificationAction, hdAction: OverlayNotificationAction) -> some View {
+        let ask = notification.asksForRecordingChoice
+        let useHD = action.isMeetingJoin && notification.prefersHD
+        return VStack(spacing: 0) {
+            recordingOption(action, hd: false, selected: !ask && !useHD,
+                            label: useHD && notification.meetingJoinMode == "always-hd" ? uiText("Join without HD") : action.label,
+                            help: uiText("Standard screen capture"))
+            recordingOption(hdAction, hd: true, selected: !ask && useHD,
+                            label: action.isMeetingJoin ? uiText("Join with HD") : hdAction.label,
+                            help: uiText("Smoother replay · more storage"))
+        }
+        .padding(s(3))
+        .frame(width: s(recordingOptionsWidth))
+        .background(RoundedRectangle(cornerRadius: s(6)).fill(Color(white: 0.09)))
+        .overlay(RoundedRectangle(cornerRadius: s(6)).stroke(Color(white: 0.33), lineWidth: 1))
+        .padding(.trailing, s(14))
+        .padding(.bottom, s(54))
+        .onExitCommand { recordingOptionsOpen = false }
+    }
+
+    private func recordingOption(_ action: OverlayNotificationAction, hd: Bool, selected: Bool,
+                                 label: String, help: String) -> some View {
+        let hoverID = hd ? "join-hd-option" : "join-standard-option"
+        return Button {
+            recordingOptionsOpen = false
+            onAction(action)
+        } label: {
+            HStack(spacing: s(6)) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: s(11), weight: .medium))
+                    .opacity(selected ? 1 : 0)
+                    .frame(width: s(14))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(label).font(Brand.swiftUIMonoFont(size: s(12), weight: .medium))
+                    Text(help).font(Brand.swiftUIMonoFont(size: s(10)))
+                        .foregroundColor(.white.opacity(0.66))
+                }
+                .lineLimit(1)
+            }
+            .padding(.horizontal, s(6))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: s(30))
+            .background(RoundedRectangle(cornerRadius: s(4)).fill(
+                hoveredMeetingAction == hoverID ? Color.white.opacity(0.12) : Color.clear
+            ))
+            .contentShape(Rectangle())
+        }
+        .foregroundColor(.white)
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .onHover { hoveredMeetingAction = $0 ? hoverID : nil }
+    }
+
+    /// Action choices share a light surface and keep each notification's label
+    /// and dispatch payload intact.
+    @ViewBuilder
+    private var meetingCardActions: some View {
+        let displayActions = orderedActions
+        HStack(spacing: 0) {
+            ForEach(Array(displayActions.enumerated()), id: \.element.id) { index, action in
+                if index > 0 {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.15))
+                        .frame(width: 1, height: s(20))
+                        .accessibilityHidden(true)
+                }
+                Button(action: { onAction(action) }) {
+                    HStack(spacing: s(7)) {
+                        if index == 0, let provider = action.meetingProvider {
+                            if let image = provider.image {
+                                Image(nsImage: image)
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .scaledToFit()
+                                    .frame(width: s(18), height: s(18))
+                                    .accessibilityHidden(true)
+                            } else {
+                                Image(systemName: "video.fill")
+                                    .font(.system(size: 18 * scale))
+                                    .frame(width: s(18), height: s(18))
+                                    .accessibilityHidden(true)
+                            }
+                        } else if index == 0 {
+                            Image(systemName: "video.fill")
+                                .font(.system(size: 18 * scale))
+                                .frame(width: s(18), height: s(18))
+                                .accessibilityHidden(true)
+                        }
+                        Text(action.label)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, s(12))
+                    .frame(height: s(36))
+                    .background(hoveredMeetingAction == action.id ? Color.black.opacity(0.08) : Color.clear)
+                    .contentShape(Rectangle())
+                }
+                .onHover { hovered in hoveredMeetingAction = hovered ? action.id : nil }
+                .help(action.isMeetingJoin && notification.screenDetailAction?.id == action.id
+                    ? uiText("Join and take notes with HD screen recording: more frequent screenshots for smoother replay. Uses more storage.")
+                    : action.label)
+            }
+        }
+        .font(Brand.swiftUIMonoFont(size: 13 * scale, weight: .medium))
+        .foregroundColor(.black)
+        .buttonStyle(.plain)
+        .background(Color.white.opacity(0.92))
+        .clipShape(RoundedRectangle(cornerRadius: s(6)))
+    }
+
+    private var compactContent: some View {
         HStack(spacing: s(8)) {
             Image(systemName: "video.fill")
                 .font(.system(size: 10 * scale, weight: .medium))
@@ -1474,42 +2143,69 @@ private struct OverlayNotificationView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            ForEach(orderedActions) { action in
-                Button(action: { onAction(action) }) {
-                    Text(action.label)
-                        .font(Brand.swiftUIMonoFont(size: 9 * scale, weight: .medium))
-                        .foregroundColor(action.primary ? .black : .white.opacity(0.88))
-                        .lineLimit(1)
-                        .padding(.horizontal, s(8))
-                        .frame(height: s(22))
-                        .background(
-                            action.primary
-                                ? Color.white.opacity(0.92)
-                                : Color.white.opacity(0.10)
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .fixedSize()
-            }
-
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 8 * scale, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.55))
-                    .frame(width: s(14), height: s(22))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("dismiss notification")
+            actionButtons
+            dismissButton
         }
         .padding(.horizontal, s(10))
-        .frame(
-            width: kBaseNotificationW * scale,
-            height: kBaseNotificationH * scale
-        )
-        .background(Color.black)
-        .overlay(Rectangle().stroke(Color.white.opacity(0.42), lineWidth: 1))
+    }
+
+    private var actionButtons: some View {
+        ForEach(orderedActions) { action in
+            Button(action: { onAction(action) }) {
+                HStack(spacing: s(7)) {
+                    if let provider = action.meetingProvider {
+                        if let image = provider.image {
+                            Image(nsImage: image)
+                                .resizable()
+                                .interpolation(.high)
+                                .scaledToFit()
+                                .frame(width: s(18), height: s(18))
+                                .background(action.primary ? Color.clear : Color.white)
+                                .clipShape(RoundedRectangle(cornerRadius: s(3)))
+                                .accessibilityHidden(true)
+                        } else {
+                            Image(systemName: "video.fill")
+                                .font(.system(size: 16 * scale))
+                                .frame(width: s(18), height: s(18))
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    Text(action.label)
+                        .font(Brand.swiftUIMonoFont(size: (notification.isMeetingCard ? 12 : 9) * scale, weight: .medium))
+                        .lineLimit(1)
+                }
+                    .foregroundColor(action.primary ? .black : .white.opacity(0.88))
+                    .padding(.horizontal, s(notification.isMeetingCard ? 10 : 8))
+                    .frame(height: s(notification.isMeetingCard ? 34 : 22))
+                    .background(
+                        action.primary
+                            ? Color.white.opacity(0.92)
+                            : Color.white.opacity(0.10)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: s(6)))
+                    .contentShape(RoundedRectangle(cornerRadius: s(6)))
+            }
+            .buttonStyle(.plain)
+            .help(notification.isMeetingCard && action.id == notification.screenDetailAction?.id
+                ? uiText("Join and take notes with more frequent screen capture for smoother replay. Uses more storage.")
+                : action.label)
+            .fixedSize()
+        }
+    }
+
+    private var dismissButton: some View {
+        Button(action: onDismiss) {
+            Image(systemName: "xmark")
+                .font(.system(size: (notification.isMeetingCard ? 11 : 8) * scale, weight: .semibold))
+                .foregroundColor(.white.opacity(0.55))
+                .frame(width: s(notification.isMeetingCard ? 24 : 14), height: s(notification.isMeetingCard ? 24 : 22))
+                .background(hoveringDismiss && notification.isMeetingCard ? Color.white.opacity(0.10) : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: s(5)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hoveringDismiss = $0 }
+        .accessibilityLabel(uiText("dismiss notification"))
     }
 }
 
@@ -1517,6 +2213,7 @@ private struct OverlayNotificationView: View {
 @available(macOS 13.0, *)
 // App icon button shown at rest. Click opens the timeline.
 struct CollapsedAppIconButton: View {
+    @ObservedObject private var uiLocalization = UILocalization.shared
     let scale: CGFloat
     let action: () -> Void
 
@@ -1569,6 +2266,9 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
     private var overlayShortcut = "⌘⌃S"
     private var chatShortcut = "⌘⌃L"
     private var searchShortcut = "⌘⌃K"
+    private var starShortcut = "⌘⌃B"
+    private var starredUntil: Int64 = 0
+    private var starredExpiry: DispatchWorkItem?
     private var metrics = OverlayMetrics()
     private var wsTask: URLSessionWebSocketTask?
     private var wsRetryTimer: Timer?
@@ -1629,6 +2329,8 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
     /// Notification currently shown from the pill. Held here rather than on
     /// `metrics` so showing one does not re-render the pill itself.
     private var activeNotification: OverlayNotification?
+    private var notificationStackExpandsDown = true
+    private var notificationPresentation = 0
 
     override init() {
         super.init()
@@ -1653,7 +2355,7 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
     private var healthToolTip: String? {
         guard metrics.healthState == "failure" else { return nil }
         return metrics.healthDetail.isEmpty
-            ? "recording stopped unexpectedly"
+            ? uiText("recording stopped unexpectedly")
             : metrics.healthDetail
     }
 
@@ -1667,10 +2369,11 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
         DispatchQueue.main.async { [self] in
             isVisible = true
             let prevScale = gOverlayScale
+            let prevSimplifiedUI = gSimplifiedUI
             if let shortcuts = shortcuts {
                 parseShortcuts(shortcuts)
             }
-            if panel == nil || prevScale != gOverlayScale {
+            if panel == nil || prevScale != gOverlayScale || prevSimplifiedUI != gSimplifiedUI {
                 dismissOverlayNotification()
                 hideDragStage()
                 isDraggingPill = false
@@ -1931,7 +2634,7 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
                 meetingStopTimeoutWorkItem?.cancel()
                 meetingStopTimeoutWorkItem = nil
                 metrics.meetingStopping = false
-                metrics.meetingStopError = "meeting did not stop — try again"
+                metrics.meetingStopError = uiText("meeting did not stop — try again")
             }
             refreshTranscriptPanelVisibility()
         }
@@ -2073,11 +2776,37 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
                   self.metrics.meetingActive,
                   self.metrics.meetingStopping else { return }
             self.metrics.meetingStopping = false
-            self.metrics.meetingStopError = "still active — try stop again"
+            self.metrics.meetingStopError = uiText("still active — try stop again")
             self.refreshTranscriptPanelVisibility()
         }
         meetingStopTimeoutWorkItem = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: timeout)
+    }
+
+    func setStarredUntil(_ until: Int64) {
+        DispatchQueue.main.async { [self] in
+            guard until != starredUntil else { return }
+            starredUntil = until
+            refreshStarredCountdown()
+        }
+    }
+
+    private func refreshStarredCountdown() {
+        starredExpiry?.cancel()
+        let until = starredUntil
+        let seconds = Double(until) / 1000 - Date().timeIntervalSince1970
+        let minutes = starredMinutesLeft(until: until, now: Date().timeIntervalSince1970)
+        metrics.starredActive = minutes > 0
+        metrics.starredMinutesRemaining = minutes
+        refreshActiveDisclosure()
+        guard minutes > 0 else { return }
+        // Wake only at the next displayed-minute boundary, including expiry.
+        let tick = DispatchWorkItem { [weak self] in
+            guard let self, self.starredUntil == until else { return }
+            self.refreshStarredCountdown()
+        }
+        starredExpiry = tick
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, seconds - Double(minutes - 1) * 60), execute: tick)
     }
 
     /// Apply a recording-health state pushed from Rust. Kept even while the
@@ -2126,9 +2855,12 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
         // Expects shortcut labels, size, and optional authenticated API URLs from Rust.
         guard let data = json.data(using: .utf8),
               let dict = try? JSONDecoder().decode([String: String].self, from: data) else { return }
+        gSimplifiedUI = dict["simplifiedUI"] == "true"
+        metrics.simplifiedUI = gSimplifiedUI
         if let s = dict["overlay"] { overlayShortcut = prettifyShortcut(s) }
         if let s = dict["chat"] { chatShortcut = prettifyShortcut(s) }
         if let s = dict["search"] { searchShortcut = prettifyShortcut(s) }
+        if let s = dict["star"] { starShortcut = prettifyShortcut(s) }
         if let s = dict["shortcutOverlaySize"] { setOverlayScale(s) }
         if let s = dict["shortcutOverlayAnchor"], let anchor = OverlayAnchor.fromStored(s) {
             overlayAnchor = anchor
@@ -2282,6 +3014,7 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
                   overlayShortcut: overlayShortcut,
                   chatShortcut: chatShortcut,
                   searchShortcut: searchShortcut,
+                  starShortcut: starShortcut,
                   metrics: metrics
               ) else {
             disclosurePanel?.orderOut(nil)
@@ -2432,6 +3165,12 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
         if isDraggingPill { return }
         if transcriptPanel == nil {
             createTranscriptPanel()
+        }
+        if transcriptPanel?.isVisible != true {
+            // A reopened card starts at the latest speech. Streaming refreshes
+            // keep the existing native scroll view and its reading position.
+            transcriptHostingView?.removeFromSuperview()
+            transcriptHostingView = nil
         }
         updateTranscriptContent()
         positionTranscriptPanel()
@@ -2992,6 +3731,8 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
             notificationDismissWorkItem?.cancel()
             notificationDismissWorkItem = nil
             activeNotification = parsed
+            notificationStackExpandsDown = metrics.disclosureDown
+            notificationPresentation &+= 1
             ensureNotificationPanel()
             updateNotificationContent()
             positionNotificationPanel()
@@ -3044,8 +3785,10 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
 
     private func ensureNotificationPanel() {
         guard notificationPanel == nil else { return }
-        let w = kBaseNotificationW * gOverlayScale
-        let h = kBaseNotificationH * gOverlayScale
+        guard let notification = activeNotification else { return }
+        let size = notification.size(scale: gOverlayScale)
+        let w = size.width
+        let h = size.height
         let toast = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: Int(w), height: Int(h)),
             styleMask: [.nonactivatingPanel, .borderless],
@@ -3078,15 +3821,26 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
     private func updateNotificationContent() {
         guard let contentView = notificationPanel?.contentView,
               let notification = activeNotification else { return }
+        // The same panel is reused for compact alerts and larger join cards.
+        notificationPanel?.setContentSize(notification.size(scale: gOverlayScale))
+        let presentation = notificationPresentation
         let view = OverlayNotificationView(
             notification: notification,
             scale: gOverlayScale,
+            expandsDown: notificationStackExpandsDown,
+            onStackResize: { [weak self] expanded in
+                guard let self, self.notificationPresentation == presentation,
+                      self.activeNotification != nil else { return }
+                self.notificationPanel?.setContentSize(notification.size(scale: gOverlayScale, stackExpanded: expanded))
+                self.positionNotificationPanel()
+            },
             onAction: { [weak self] action in
                 self?.dismissOverlayNotification()
                 self?.sendAction("notification_action:\(action.payload)")
             },
             onDismiss: { [weak self] in self?.dismissOverlayNotification() }
         )
+        .id(notificationPresentation)
         if let hosting = notificationHostingView {
             hosting.rootView = AnyView(view)
         } else {
@@ -3130,7 +3884,7 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
             height: height,
             gap: margin,
             stacked: transcriptStackHeight(),
-            disclosureDown: metrics.disclosureDown,
+            disclosureDown: activeNotification?.overlaps.isEmpty == false ? notificationStackExpandsDown : metrics.disclosureDown,
             visible: visible,
             edgeInset: margin
         )
@@ -3181,11 +3935,11 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
     /// behavior from macOS.
     private func showShortcutContextMenu(at point: NSPoint) {
         guard let contentView = panel?.contentView else { return }
-        let menu = NSMenu(title: "shortcut reminder")
+        let menu = NSMenu(title: uiText("shortcut reminder"))
         menu.autoenablesItems = false
 
         let snooze = NSMenuItem(
-            title: "Hide for 1 hour",
+            title: uiText("Hide for 1 hour"),
             action: #selector(hideShortcutReminderForHour),
             keyEquivalent: ""
         )
@@ -3195,13 +3949,13 @@ class ShortcutReminderController: NSObject, NSWindowDelegate {
         menu.addItem(.separator())
 
         let settings = NSMenuItem(
-            title: "Settings…",
+            title: uiText("Settings…"),
             action: #selector(openShortcutReminderSettings),
             keyEquivalent: ""
         )
         settings.target = self
-        settings.isEnabled = true
-        menu.addItem(settings)
+        settings.isEnabled = !gSimplifiedUI
+        if !gSimplifiedUI { menu.addItem(settings) }
 
         menu.popUp(
             positioning: nil,
@@ -3777,4 +4531,16 @@ public func shortcutGetFrame(
         return 0
     }
     return -2
+}
+
+@_cdecl("shortcut_set_ui_locale")
+public func shortcut_set_ui_locale(_ json: UnsafePointer<CChar>?) {
+    UILocalization.shared.update(json)
+}
+
+@_cdecl("shortcut_set_starred_until")
+public func shortcutSetStarredUntil(_ until: Int64) {
+    if #available(macOS 13.0, *) {
+        ShortcutReminderController.shared.setStarredUntil(until)
+    }
 }

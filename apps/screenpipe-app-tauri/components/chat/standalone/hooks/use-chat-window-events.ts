@@ -22,6 +22,9 @@ import {
   type SessionRecord,
 } from "@/lib/stores/chat-store";
 import { useChatPrefillEvents } from "@/components/chat/standalone/hooks/use-chat-prefill-events";
+import { useGT } from "gt-react";
+import { useUiLocale as useLocale } from "@/lib/i18n/provider";
+
 
 type SendMessageRef = React.MutableRefObject<
   ((msg: string, displayLabel?: string, imageDataUrls?: string[]) => Promise<void>) | undefined
@@ -212,7 +215,6 @@ export function useChatPrefillListener({
             if (sendMessageRef.current) {
               await sendMessageRef.current(fullMessage, visiblePrompt, prefillImages);
               setInput("");
-              if (inputRef.current) inputRef.current.style.height = "auto";
             }
           } finally {
             autoSendBypassRef.current = false;
@@ -284,6 +286,8 @@ export function useChatConversationRoutingEvents({
   focusMessageById,
   openFilePreview,
 }: UseChatConversationRoutingEventsOptions) {
+  const uiLanguage = useLocale();
+  const ui = useGT();
   const loadConversationRef = useRef(loadConversation);
   const startNewConversationRef = useRef(startNewConversation);
   loadConversationRef.current = loadConversation;
@@ -320,7 +324,7 @@ export function useChatConversationRoutingEvents({
     if (session) {
       loadConversationRef.current({
         id: convId,
-        title: session.title || "untitled",
+        title: session.title || ui("Untitled"),
         messages: [],
         createdAt: session.createdAt,
         updatedAt: session.updatedAt,
@@ -330,7 +334,7 @@ export function useChatConversationRoutingEvents({
 
     await startNewConversationRef.current(convId);
     emit("chat-current-session", { id: convId });
-  }, [piSessionIdRef, renderedMessagesRef]);
+  }, [piSessionIdRef, renderedMessagesRef, uiLanguage]);
 
   useEffect(() => {
     const unlisten = listen<ChatLoadConversationPayload>("chat-load-conversation", async (event) => {
@@ -406,6 +410,7 @@ export function useChatE2EGlobals({
   setIsStreaming,
   setPiStarting,
 }: UseChatE2EGlobalsOptions) {
+  const ui = useGT();
   useEffect(() => {
     if (typeof window === "undefined") return;
     const seedE2eSessionMessage = (
@@ -423,7 +428,7 @@ export function useChatE2EGlobals({
       if (!existing) {
         store.actions.upsert({
           id: sid,
-          title: "e2e",
+          title: "E2e",
           preview,
           status: "idle",
           messageCount: nextMessages.length,
@@ -605,7 +610,7 @@ export function useChatE2EGlobals({
       if (!store.sessions[sid]) {
         store.actions.upsert({
           id: sid,
-          title: "untitled",
+          title: "Untitled",
           preview: "",
           status: "idle",
           messageCount: 0,

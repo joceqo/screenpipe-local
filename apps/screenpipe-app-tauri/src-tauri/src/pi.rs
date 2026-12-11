@@ -8,7 +8,7 @@
 
 use screenpipe_core::agents::pi::{
     apply_custom_provider_compat, screenpipe_cloud_models, PI_AI_PACKAGE, PI_NAMESPACE_DIR,
-    PI_PACKAGE, SCREENPIPE_API_URL,
+    PI_PACKAGE, REQUIRED_PI_EXTENSION_PACKAGE, SCREENPIPE_API_URL, TINFOIL_SDK_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -80,10 +80,10 @@ const TEXT_DELTA_EMIT_BATCH_CHARS: usize = 1_200;
 /// text-delta batching so titles stream visibly token-by-token.
 /// Keep in sync with TypeScript: lib/utils/internal-session.ts → INTERNAL_TITLE_PREFIX
 const TITLE_SESSION_PREFIX: &str = "__title:";
+const AI_SEARCH_SESSION_PREFIX: &str = "__title:search-";
 /// Reserved namespace for temporary side chats. Keep in sync with
 /// `lib/chat/ephemeral-side-conversation.ts`.
 const EPHEMERAL_SIDE_CONVERSATION_PREFIX: &str = "temporary-side-chat-";
-const REQUIRED_PI_EXTENSION_PACKAGE: &str = "npm:pi-subagents";
 const CONVERSATION_HISTORY_OPEN: &str = "<conversation_history>";
 const CONVERSATION_HISTORY_CLOSE: &str = "</conversation_history>";
 const PI_INSTALL_ARGS: [&str; 2] = ["install", "--ignore-scripts"];
@@ -112,7 +112,7 @@ fn is_ephemeral_side_conversation_id(session_id: &str) -> bool {
 }
 
 fn apply_pi_session_persistence(command: &mut Command, session_id: &str) {
-    if is_ephemeral_side_conversation_id(session_id) {
+    if is_ephemeral_side_conversation_id(session_id) || session_id.starts_with(AI_SEARCH_SESSION_PREFIX) {
         command.arg("--no-session");
     }
 }
@@ -250,17 +250,25 @@ use tracing::{debug, error, info, warn};
 
 /// Signals that the background Pi install has finished (success or failure).
 static PI_INSTALL_DONE: AtomicBool = AtomicBool::new(false);
+static MANAGED_PI_REPAIR: ManagedPiRepair = ManagedPiRepair {
+    failure: std::sync::Mutex::new(None),
+};
 static REQUIRED_PI_PACKAGE_INSTALL_LOCK: std::sync::OnceLock<Mutex<()>> =
     std::sync::OnceLock::new();
 static PI_EXTENSION_SAFE_MODE_PROJECTS: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::OnceLock::new();
 
-const MANAGED_PI_EXTENSION_FILES: [&str; 5] = [
+const MANAGED_PI_EXTENSION_FILES: [&str; 10] = [
+    "answer-recovery.ts",
     "web-search.ts",
     "mcp-bridge.ts",
     "save-artifact.ts",
     "live-views.ts",
     "connection-gate.ts",
+    "context-pruning.ts",
+    "tinfoil.ts",
+    "work-context.ts",
+    "workflow-feedback.ts",
 ];
 
 fn extension_safe_mode_projects() -> &'static std::sync::Mutex<HashSet<String>> {
@@ -294,6 +302,21 @@ fn managed_pi_extension_paths(project_dir: &str) -> Vec<PathBuf> {
         .map(|name| extension_dir.join(name))
         .filter(|path| path.exists())
         .collect()
+}
+
+fn ai_search_extension_path(project_dir: &str) -> PathBuf {
+    Path::new(project_dir).join("search-captures.ts")
+}
+
+fn apply_ai_search_resources(command: &mut Command, project_dir: &str) {
+    command.args([
+        "--no-extensions",
+        "--no-skills",
+        "--no-context-files",
+        "--no-prompt-templates",
+        "--extension",
+    ]);
+    command.arg(ai_search_extension_path(project_dir));
 }
 
 fn apply_pi_extension_safe_mode(command: &mut Command, project_dir: &str) {
@@ -894,6 +917,7 @@ pub struct PiManager {
     launch_fingerprint: Option<u64>,
     app_handle: AppHandle,
     last_activity: std::time::Instant,
+    managed_package: Option<std::fs::File>,
     /// Guard: ensures only one `pi_terminated` event is emitted per session.
     terminated_emitted: Arc<AtomicBool>,
     /// Channels waiting for RPC responses, keyed by request ID.
@@ -957,6 +981,7 @@ impl PiManager {
             launch_fingerprint: None,
             app_handle,
             last_activity: std::time::Instant::now(),
+            managed_package: None,
             terminated_emitted: Arc::new(AtomicBool::new(false)),
             pending_responses: Arc::new(std::sync::Mutex::new(HashMap::new())),
             queue_handle: None,
@@ -983,6 +1008,7 @@ impl PiManager {
                     );
                     self.child = None;
                     self.stdin = None;
+                    self.managed_package = None;
                     false
                 }
                 Ok(None) => true, // Still running
@@ -992,6 +1018,7 @@ impl PiManager {
                 }
             }
         } else {
+            self.managed_package = None;
             false
         }
     }
@@ -1072,6 +1099,7 @@ impl PiManager {
             }
             let _ = child.wait();
         }
+        self.managed_package = None;
         self.stdin = None;
         self.is_acp = false;
         self.project_dir = None;
@@ -1220,6 +1248,7 @@ fn seed_pi_package_json(install_dir: &std::path::Path) {
     // main app exits with code 255. macOS Enterprise v2.4.244 hit this on
     // every upgrade from 243.
     let expected_sdk = json!("^0.91.1");
+    let expected_tinfoil = json!(TINFOIL_SDK_VERSION);
     let expected_pi_version = json!(PI_PACKAGE.rsplit('@').next().unwrap_or(""));
     let expected_pi_ai_version = json!(PI_AI_PACKAGE.rsplit('@').next().unwrap_or(""));
     let expected_cross_spawn = json!("^7.0.6");
@@ -1274,6 +1303,10 @@ fn seed_pi_package_json(install_dir: &std::path::Path) {
                             );
                             changed = true;
                         }
+                        if deps_obj.get("tinfoil") != Some(&expected_tinfoil) {
+                            deps_obj.insert("tinfoil".to_string(), expected_tinfoil.clone());
+                            changed = true;
+                        }
                         if deps_obj.get("cross-spawn") != Some(&expected_cross_spawn) {
                             deps_obj
                                 .insert("cross-spawn".to_string(), expected_cross_spawn.clone());
@@ -1315,6 +1348,7 @@ fn seed_pi_package_json(install_dir: &std::path::Path) {
     let pkg_json = json!({
         "dependencies": {
             "@anthropic-ai/sdk": expected_sdk,
+            "tinfoil": expected_tinfoil,
             "@earendil-works/pi-coding-agent": expected_pi_version,
             "@earendil-works/pi-ai": expected_pi_ai_version,
             "cross-spawn": expected_cross_spawn,
@@ -1408,6 +1442,16 @@ fn local_pi_install_integrity_error(install_dir: &Path) -> Option<String> {
         return Some(format!("Pi package version is not {}", PI_PACKAGE));
     }
 
+    let tinfoil_dir = node_module_package_dir(install_dir, "tinfoil");
+    let tinfoil_version = std::fs::read_to_string(tinfoil_dir.join("package.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["version"].as_str().map(str::to_owned));
+    if tinfoil_version.as_deref() != Some(TINFOIL_SDK_VERSION)
+        || !tinfoil_dir.join("dist/index.js").is_file()
+    {
+        return Some("missing or outdated Tinfoil SDK".to_string());
+    }
     let resolve_start = pi_dir.join("dist");
     for package_name in ["@earendil-works/pi-ai", "@anthropic-ai/sdk", "cross-spawn"] {
         if resolve_node_module_package_from(&resolve_start, install_dir, package_name).is_none() {
@@ -1422,11 +1466,23 @@ fn local_pi_install_integrity_error(install_dir: &Path) -> Option<String> {
     None
 }
 
-fn clear_pi_install_artifacts(install_dir: &Path) {
-    let _ = std::fs::remove_dir_all(install_dir.join("node_modules"));
-    let _ = std::fs::remove_file(install_dir.join("bun.lock"));
-    let _ = std::fs::remove_file(install_dir.join("bun.lockb"));
-    let _ = std::fs::remove_file(install_dir.join("package-lock.json"));
+fn remove_pi_artifact(result: std::io::Result<()>, name: &str) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not remove managed Pi {name}: {error}")),
+    }
+}
+
+fn clear_pi_install_artifacts(install_dir: &Path) -> Result<(), String> {
+    remove_pi_artifact(
+        std::fs::remove_dir_all(install_dir.join("node_modules")),
+        "node_modules",
+    )?;
+    for name in ["bun.lock", "bun.lockb", "package-lock.json"] {
+        remove_pi_artifact(std::fs::remove_file(install_dir.join(name)), name)?;
+    }
+    Ok(())
 }
 
 /// Local alias so the many call sites below stay unchanged while there is only
@@ -1522,7 +1578,9 @@ fn verify_pi_package_install(install_dir: &Path) -> Result<(), String> {
             "Pi install completed but dependency verification failed: {}",
             error
         )),
-        None => Ok(()),
+        None => screenpipe_core::agents::pi_compaction::ensure(install_dir).map_err(|error| {
+            format!("Pi install completed but dependency verification failed: compaction: {error}")
+        }),
     }
 }
 
@@ -1566,7 +1624,7 @@ fn run_pi_package_install(install_dir: &Path, bun: &str) -> Result<(), String> {
         "Pi install verification failed; self-healing (clearing node_modules + lockfiles): {}",
         e
     );
-    clear_pi_install_artifacts(install_dir);
+    clear_pi_install_artifacts(install_dir)?;
     seed_pi_package_json(install_dir);
     let second = run_pi_package_install_once(install_dir, bun);
     let Err(e) = second else {
@@ -1581,8 +1639,11 @@ fn run_pi_package_install(install_dir: &Path, bun: &str) -> Result<(), String> {
         "Pi install still failing verification; self-healing (wiping bun cache too): {}",
         e
     );
-    clear_pi_install_artifacts(install_dir);
-    let _ = std::fs::remove_dir_all(install_dir.join(".bun-cache"));
+    clear_pi_install_artifacts(install_dir)?;
+    remove_pi_artifact(
+        std::fs::remove_dir_all(install_dir.join(".bun-cache")),
+        ".bun-cache",
+    )?;
     seed_pi_package_json(install_dir);
     match run_pi_package_install_once(install_dir, bun) {
         Ok(()) => {
@@ -1653,9 +1714,121 @@ fn run_pi_package_install_once(install_dir: &Path, bun: &str) -> Result<(), Stri
 
 fn repair_local_pi_install(install_dir: &Path, bun: &str, reason: &str) -> Result<(), String> {
     warn!("Repairing local pi-agent install: {}", reason);
-    clear_pi_install_artifacts(install_dir);
+    clear_pi_install_artifacts(install_dir)?;
     seed_pi_package_json(install_dir);
     run_pi_package_install(install_dir, bun)
+}
+
+#[derive(Default)]
+struct ManagedPiRepair {
+    failure: std::sync::Mutex<Option<(String, String)>>,
+}
+
+fn managed_package_lease(install_dir: &Path, exclusive: bool) -> Result<std::fs::File, String> {
+    screenpipe_core::agents::pi::try_lock_managed_pi_package(install_dir, exclusive)
+        .map_err(|error| format!("Could not lock the managed Pi package: {error}"))?
+        .ok_or_else(|| {
+            "The managed Pi package is in use by another agent or installer. Pi repair is deferred."
+                .to_string()
+        })
+}
+
+impl ManagedPiRepair {
+    fn ensure(
+        &self,
+        install_dir: &Path,
+        retry_failed: bool,
+        repair: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use std::sync::TryLockError;
+        let (mut failure, retry_failed) = match self.failure.try_lock() {
+            Ok(failure) => (failure, retry_failed),
+            Err(TryLockError::WouldBlock) => (
+                self.failure
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+                false,
+            ),
+            Err(TryLockError::Poisoned(error)) => (error.into_inner(), retry_failed),
+        };
+        {
+            let _lease = managed_package_lease(install_dir, false)?;
+            if local_pi_install_integrity_error(install_dir).is_none() {
+                *failure = None;
+                return Ok(());
+            }
+        }
+
+        let _lease = managed_package_lease(install_dir, true)?;
+        let Some(reason) = local_pi_install_integrity_error(install_dir) else {
+            *failure = None;
+            return Ok(());
+        };
+        // An automatic caller may be a timer. Preserve the failed attempt
+        // until the install is observed healthy or Install Pi is requested
+        // again, instead of re-running the package manager on each tick.
+        if !retry_failed {
+            if let Some((failed_reason, error)) = failure.as_ref() {
+                if *failed_reason == reason {
+                    return Err(error.clone());
+                }
+            }
+        }
+
+        info!(%reason, "Managed Pi repair started");
+        match repair(&reason)
+            .and_then(|()| local_pi_install_integrity_error(install_dir).map_or(Ok(()), Err))
+        {
+            Ok(()) => {
+                *failure = None;
+                warn!(%reason, outcome = "repaired", "Managed Pi integrity failure recovered");
+                Ok(())
+            }
+            Err(error) => {
+                let error = format!("Managed Pi repair failed ({reason}): {error}");
+                warn!("{error}");
+                *failure = Some((reason, error.clone()));
+                Err(error)
+            }
+        }
+    }
+}
+
+async fn prepare_managed_pi_for_start(state: &PiState, retry_failed: bool) -> Result<(), String> {
+    // Preserve the existing startup wait, without holding the session pool.
+    if !PI_INSTALL_DONE.load(Ordering::SeqCst) && find_pi_executable().is_none() {
+        info!("Pi not found yet, waiting for background install to finish...");
+        for _ in 0..60 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if PI_INSTALL_DONE.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+    }
+    let Some(install_dir) = pi_local_install_dir().filter(|dir| dir.join("package.json").exists())
+    else {
+        return Ok(());
+    };
+    if local_pi_install_integrity_error(&install_dir).is_some() {
+        reap_exited_managed_pi_sessions(state).await;
+    }
+    tokio::task::spawn_blocking(move || {
+        MANAGED_PI_REPAIR.ensure(&install_dir, retry_failed, |reason| {
+            let bun = find_bun_executable().ok_or("Bundled Bun was not found")?;
+            repair_local_pi_install(&install_dir, &bun, reason)
+        })
+    })
+    .await
+    .map_err(|error| format!("Managed Pi repair worker failed: {error}"))?
+}
+
+async fn reap_exited_managed_pi_sessions(state: &PiState) {
+    let mut pool = state.0.lock().await;
+    for manager in pool.sessions.values_mut() {
+        if manager.managed_package.is_some() {
+            manager.is_running();
+        }
+    }
 }
 
 /// Find the JS entrypoint for the locally-installed pi package.
@@ -1790,6 +1963,14 @@ fn ensure_context_usage_extension(project_dir: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to install context-usage extension: {}", e))
 }
 
+/// Install Screenpipe's context guard so native Pi chat and pi-acp use the
+/// same bounded pruning and provider-overflow recovery as background pipes.
+fn ensure_context_pruning_extension(project_dir: &str) -> Result<(), String> {
+    use screenpipe_core::agents::pi::PiExecutor;
+    PiExecutor::ensure_context_pruning_extension(std::path::Path::new(project_dir))
+        .map_err(|e| format!("Failed to install context-pruning extension: {}", e))
+}
+
 /// Every extension both Pi harnesses must load. Native Pi and pi-acp run the
 /// SAME pi binary against the same project dir, so an extension seeded on one
 /// path and not the other is always a bug — and the two lists drifted once
@@ -1798,9 +1979,19 @@ fn ensure_context_usage_extension(project_dir: &str) -> Result<(), String> {
 /// makes that class of drift impossible; only the deliberately different
 /// web-search variant stays per-branch.
 fn ensure_shared_pi_extensions(project_dir: &str) -> Result<(), String> {
+    let ext_dir = Path::new(project_dir).join(".pi").join("extensions");
+    std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
+    std::fs::write(
+        ext_dir.join("answer-recovery.ts"),
+        include_str!("../assets/extensions/answer-recovery.ts"),
+    )
+    .map_err(|e| format!("Failed to install answer-recovery extension: {}", e))?;
     ensure_self_improvement_extension(project_dir)?;
     ensure_chat_control_extension(project_dir)?;
     ensure_context_usage_extension(project_dir)?;
+    ensure_context_pruning_extension(project_dir)?;
+    screenpipe_core::agents::pi::PiExecutor::ensure_tinfoil_extension(Path::new(project_dir))
+        .map_err(|e| e.to_string())?;
     // MCP bridge: lets the agent reach user-registered MCP servers.
     ensure_mcp_bridge_extension(project_dir)?;
     // Save artifact: lets the agent register deliverables in the Artifacts library.
@@ -1818,14 +2009,44 @@ fn ensure_shared_pi_extensions(project_dir: &str) -> Result<(), String> {
 /// The files [`ensure_shared_pi_extensions`] writes, for the parity assertion.
 #[cfg(test)]
 const SHARED_PI_EXTENSION_FILES: &[&str] = &[
+    "answer-recovery.ts",
     "self-improvement.ts",
     "chat-control.ts",
     "context-usage.ts",
+    "context-pruning.ts",
+    "tinfoil.ts",
     "mcp-bridge.ts",
     "save-artifact.ts",
     "live-views.ts",
     "connection-gate.ts",
 ];
+
+fn ensure_workflow_feedback_extension(project_dir: &str) -> Result<(), String> {
+    let ext_dir = std::path::Path::new(project_dir).join(".pi").join("extensions");
+    std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
+    std::fs::write(ext_dir.join("workflow-feedback.ts"),
+        include_str!("../../../../packages/workflows-ui/src/feedback-tool.ts"))
+        .map_err(|e| format!("Failed to install feedback tool: {}", e))
+}
+
+fn ensure_workflow_video_extension(project_dir: &str) -> Result<(), String> {
+    let ext_dir = std::path::Path::new(project_dir).join(".pi").join("extensions");
+    std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
+    let skill_dir = std::path::Path::new(project_dir).join(".pi/skills/video-sop");
+    std::fs::create_dir_all(&skill_dir).map_err(|e| e.to_string())?;
+    std::fs::write(skill_dir.join("SKILL.md"), include_str!("../../../../packages/workflows-ui/skills/video-sop/SKILL.md")).map_err(|e| e.to_string())?;
+    std::fs::write(ext_dir.join("workflow-video.ts"),
+        include_str!("../../../../packages/workflows-ui/src/video-tool.ts"))
+        .map_err(|e| format!("Failed to install video editing tool: {}", e))
+}
+
+fn ensure_work_context_extension(project_dir: &str) -> Result<(), String> {
+    let ext_dir = std::path::Path::new(project_dir).join(".pi").join("extensions");
+    std::fs::create_dir_all(&ext_dir).map_err(|e| e.to_string())?;
+    std::fs::write(ext_dir.join("work-context.ts"),
+        include_str!("../../../../packages/workflows-ui/src/context-tool.ts"))
+        .map_err(|e| format!("Failed to install context tool: {}", e))
+}
 
 /// Stage the Enterprise-only team skill outside Pi's auto-discovery tree.
 /// Consumer builds return `None` without touching this path; the Enterprise
@@ -2831,6 +3052,16 @@ pub async fn pi_start_inner(
     coding_workspace: Option<crate::coding_workspace::CodingWorkspaceLaunch>,
 ) -> Result<PiInfo, String> {
     info!("pi_start stage=requested session='{}'", session_id);
+    if crate::search_only::is_active() {
+        return Err("Open Screenpipe before starting an agent.".into());
+    }
+    let assistant_context = if session_id.starts_with("__title:workflow-assistant-") {
+        Some(crate::workflows_runtime::assistant_agent_context(&app).await?)
+    } else { None };
+    let user_token = assistant_context.as_ref().map(|(_, token)| token.clone()).or(user_token);
+    let workflow_api = if session_id.starts_with("__title:workflows-") {
+        Some(crate::workflows_runtime::workflow_recorder_context(&app).await?)
+    } else { None };
     let project_dir = project_dir.trim().to_string();
     if project_dir.is_empty() {
         return Err("Project directory is required".to_string());
@@ -2869,7 +3100,19 @@ pub async fn pi_start_inner(
         .map_err(|e| format!("Failed to create project directory: {}", e))?;
 
     let use_acp = uses_acp_backend(provider_config.as_ref());
+    let ai_search = session_id.starts_with(AI_SEARCH_SESSION_PREFIX);
     ensure_ephemeral_side_chat_backend_supported(session_id, use_acp)?;
+    if ai_search
+        && (use_acp || !provider_config.as_ref().is_some_and(|config| {
+            config.provider == "screenpipe-cloud"
+                && config.model == "auto"
+                && config.allowed_tools.as_deref().is_some_and(|tools| {
+                    tools.len() == 1 && tools[0] == "search_captures"
+                })
+        }))
+    {
+        return Err("AI Search requires Screenpipe Auto and the capture search tool".into());
+    }
 
     if use_acp {
         let acp = provider_config
@@ -2900,9 +3143,12 @@ pub async fn pi_start_inner(
         }
     }
 
-    // Ensure screenpipe skills exist in project
-    ensure_screenpipe_skill(&project_dir)?;
-    let enterprise_team_skill = ensure_enterprise_team_skill(&project_dir)?;
+    let enterprise_team_skill = if ai_search {
+        None
+    } else {
+        ensure_screenpipe_skill(&project_dir)?;
+        ensure_enterprise_team_skill(&project_dir)?
+    };
 
     // The pi-acp ACP agent wraps the SAME @earendil-works/pi-coding-agent we run
     // natively, in the same project dir and PI_CODING_AGENT_DIR — but it drops
@@ -2916,10 +3162,44 @@ pub async fn pi_start_inner(
             .map(|agent| agent.id.as_str())
             == Some("pi-acp");
 
+    if !use_acp || is_pi_acp {
+        // Private background turns (first-run summaries, Activity and
+        // workflow generation) may retry on a timer. Interactive starts
+        // may try again after an earlier repair fails.
+        prepare_managed_pi_for_start(state, !session_id.starts_with("__title:")).await?;
+    }
+
+    if !ai_search && (!use_acp || is_pi_acp) {
+        if provider_config.as_ref().and_then(|config| config.allowed_tools.as_ref())
+            .is_some_and(|tools| tools.iter().any(|tool| tool == "refine_workflow")) {
+            ensure_workflow_feedback_extension(&project_dir)?;
+        }
+        if provider_config.as_ref().and_then(|config| config.allowed_tools.as_ref())
+            .is_some_and(|tools| tools.iter().any(|tool| tool == "edit_video_sop")) {
+            ensure_workflow_video_extension(&project_dir)?;
+        }
+        // The form tool has a receiver only in explicitly scoped Context runs.
+        if provider_config.as_ref().and_then(|config| config.allowed_tools.as_ref())
+            .is_some_and(|tools| tools.iter().any(|tool| tool == "fill_work_context")) {
+            ensure_work_context_extension(&project_dir)?;
+        }
+        screenpipe_core::agents::pi::PiExecutor::ensure_context_pruning_extension(
+            std::path::Path::new(&project_dir),
+        )
+        .map_err(|e| format!("Failed to install context guard: {}", e))?;
+    }
+
     // ACP agents receive Screenpipe via MCP during session/new. Pi-only
     // extensions and packages must not be installed or required there — except
     // pi-acp, which is pi and can't consume the MCP servers.
-    if !use_acp {
+    if ai_search {
+        std::fs::write(
+            ai_search_extension_path(&project_dir),
+            include_str!("../assets/extensions/search-captures.ts"),
+        )
+        .map_err(|error| format!("Failed to install capture search: {error}"))?;
+        ensure_pi_config(user_token.as_deref(), provider_config.as_ref()).await?;
+    } else if !use_acp {
         ensure_shared_pi_extensions(&project_dir)?;
 
         // Install web-search extension only for screenpipe-cloud presets
@@ -2991,8 +3271,34 @@ pub async fn pi_start_inner(
         None => ("screenpipe".to_string(), "auto".to_string()),
     };
 
+    // Hold a shared lease from executable resolution through the child’s
+    // lifetime so installer work never replaces modules under a running Pi.
+    let managed_package = if !use_acp || is_pi_acp {
+        pi_local_install_dir()
+            .filter(|dir| dir.join("package.json").exists())
+            .map(|dir| managed_package_lease(&dir, false))
+            .transpose()?
+    } else {
+        None
+    };
+    let pi_path = if use_acp {
+        String::new()
+    } else {
+        find_pi_executable().ok_or_else(|| {
+            if find_bun_executable().is_none() {
+                return "Pi could not start because bundled Bun was not found.".to_string();
+            }
+            take_pi_install_error()
+                .map(|error| format!("Pi could not start. Install error: {error}"))
+                .unwrap_or_else(|| "Pi could not start because the installation is missing.".to_string())
+        })?
+    };
+
     info!("pi_start stage=waiting_for_pool session='{}'", sid);
     let mut pool = state.0.lock().await;
+    if crate::search_only::is_active() {
+        return Err("Open Screenpipe before starting an agent.".into());
+    }
     info!("pi_start stage=pool_acquired session='{}'", sid);
 
     // Stop existing instance for this session if running
@@ -3088,39 +3394,8 @@ pub async fn pi_start_inner(
     pool.sessions
         .insert(sid.clone(), PiManager::new(app.clone()));
 
-    // ACP uses this executable's hidden Rust runtime; raw Pi keeps the existing
-    // self-healing package installation path.
-    let pi_path = if use_acp {
-        String::new()
-    } else {
-        match find_pi_executable() {
-            Some(p) => p,
-            None => {
-                if !PI_INSTALL_DONE.load(Ordering::SeqCst) {
-                    info!("Pi not found yet, waiting for background install to finish...");
-                    for _ in 0..60 {
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                        if PI_INSTALL_DONE.load(Ordering::SeqCst) {
-                            break;
-                        }
-                    }
-                }
-                find_pi_executable()
-                    .ok_or_else(|| {
-                        let bun_found = find_bun_executable().is_some();
-                        if bun_found {
-                            let install_err = take_pi_install_error()
-                                .map(|e| format!(" Install error: {}", e))
-                                .unwrap_or_default();
-                            format!("Pi not found after install attempt.{} Try restarting the app or delete ~/.screenpipe/pi-agent and restart.", install_err)
-                        } else {
-                            format!("Pi not found: bun is not installed. Screenpipe needs bun to run the AI assistant. Expected bundled bun next to the app executable.")
-                        }
-                    })?
-            }
-        }
-    };
-
+    screenpipe_core::agents::pi_compaction::ensure_for_entrypoint(Path::new(&pi_path))
+        .map_err(|error| format!("Failed to prepare Pi compaction: {error}"))?;
     let bun_path = find_bun_executable().unwrap_or_else(|| "NOT FOUND".to_string());
     info!(
         "Starting {} from {} in dir: {} with provider: {} model: {} bun: {}",
@@ -3151,7 +3426,9 @@ pub async fn pi_start_inner(
         let mut command = build_command_for_path(&pi_path);
         command.args(["--mode", "rpc"]);
         apply_pi_session_persistence(&mut command, session_id);
-        if coding_workspace.is_some() {
+        if ai_search {
+            apply_ai_search_resources(&mut command, &project_dir);
+        } else if coding_workspace.is_some() {
             // Never trust executable .pi resources from the selected repository.
             // Screenpipe-managed resources live in the separate runtime directory
             // and are loaded explicitly so changing cwd cannot change this trust
@@ -3172,7 +3449,7 @@ pub async fn pi_start_inner(
                 skill_path
             );
         }
-        if extension_safe_mode {
+        if extension_safe_mode && !ai_search {
             warn!(
                 "Starting Pi in extension safe mode for '{}'; third-party extension packages are disabled",
                 project_dir
@@ -3186,7 +3463,7 @@ pub async fn pi_start_inner(
         workspace.revalidate()?;
     }
     cmd.current_dir(&launch_dir);
-    if !use_acp && extension_safe_mode {
+    if !use_acp && extension_safe_mode && !ai_search {
         warn!(
             "Starting Pi in extension safe mode for '{}'; third-party extension packages are disabled",
             project_dir
@@ -3526,19 +3803,20 @@ pub async fn pi_start_inner(
         }
     }
 
+    // The video skill invokes this binary's headless renderer. Credentials stay
+    // in the inherited account environment, never in a project or model prompt.
+    if provider_config.as_ref().is_some_and(|config| config.allowed_tools.as_ref().is_some_and(|tools| tools.iter().any(|tool| tool == "render_video_sop"))) {
+        cmd.env("SCREENPIPE_VIDEO_CLI", std::env::current_exe().map_err(|e| e.to_string())?);
+    }
+
     // Pass local API config so the Pi agent can authenticate to the runtime local API.
     {
         use crate::recording::local_api_context_from_app;
-        let api = local_api_context_from_app(&app);
+        let api = assistant_context.as_ref().map(|(api, _)| api.clone()).or(workflow_api)
+            .unwrap_or_else(|| local_api_context_from_app(&app));
         apply_local_api_context(&mut cmd, &api);
     }
 
-    // Tag this chat's local API calls with its session id so the owned-browser
-    // sidebar reveals the agent's browser only in the chat that launched it.
-    // `sid` equals the frontend `conversationId`; the bash shim forwards it as
-    // x-screenpipe-session and the navigate handler rides it to the frontend.
-    // If the user switches to another chat mid-run, this agent's later
-    // navigations no longer match the on-screen conversation and stay hidden.
     cmd.env("SCREENPIPE_SESSION_ID", &sid);
 
     // Chat session ID for per-session artifact isolation
@@ -3621,6 +3899,20 @@ pub async fn pi_start_inner(
         cmd.env_remove(screenpipe_core::agents::acp::CLOUD_API_KEY_ENV);
     }
 
+    // The Business MCP capability is available only to native interactive Chat.
+    cmd.env_remove("SCREENPIPE_DESKTOP_TEAM_KEY");
+    if !use_acp
+        && !session_id.starts_with(TITLE_SESSION_PREFIX)
+        && provider_config
+            .as_ref()
+            .is_none_or(|cfg| cfg.allowed_tools.is_none())
+    {
+        cmd.env(
+            "SCREENPIPE_DESKTOP_TEAM_KEY",
+            screenpipe_engine::routes::data_sync_proxy::desktop_team_key(),
+        );
+    }
+
     // Spawn process
     let mut child = cmd
         .spawn()
@@ -3658,6 +3950,7 @@ pub async fn pi_start_inner(
         m.queue_task = Some(queue_task);
 
         m.child = Some(child);
+        m.managed_package = managed_package;
         m.stdin = None; // stdin is now owned by the queue
         m.is_acp = use_acp;
         m.starting = true;
@@ -4080,6 +4373,7 @@ pub async fn pi_start_inner(
                         error!("Pi process exited immediately with code {} — check 'Pi stderr:' warnings above for details (bun path: {})", code, bun_path);
                         m.child = None;
                         m.stdin = None;
+                        m.managed_package = None;
                         m.starting = false;
                         m.release_when_idle = false;
                         let install_hint = take_pi_install_error()
@@ -4198,7 +4492,7 @@ async fn resolve_user_mcp_servers_json() -> Option<String> {
     let servers = store.list().await.ok()?;
     let mut out = Vec::new();
     for cfg in servers {
-        if !cfg.enabled || cfg.name.eq_ignore_ascii_case("screenpipe") {
+        if !cfg.enabled || screenpipe_connect::mcp_servers::is_screenpipe_mcp_config(&cfg) {
             continue;
         }
         let is_stdio = matches!(cfg.transport, McpTransport::Stdio);
@@ -4470,6 +4764,68 @@ pub(crate) async fn pi_queue_prompt_inner(
     Ok(queue_id)
 }
 
+/// Queue a prompt and expose a terminal receipt for backend workflows that
+/// must distinguish "accepted" from "finished". The normal composer keeps
+/// using `pi_queue_prompt_inner`, which intentionally returns immediately.
+pub(crate) async fn pi_queue_prompt_tracked_inner(
+    app: &AppHandle,
+    state: &PiState,
+    sid: &str,
+    message: String,
+    display_preview: Option<String>,
+) -> Result<
+    (
+        String,
+        oneshot::Receiver<Result<(), String>>,
+    ),
+    String,
+> {
+    let mut conversation = acquire_pi_conversation_lease(state, sid).await?;
+    let message = conversation.prepare_prompt(message);
+    let preview = display_preview.unwrap_or_else(|| message.clone());
+    let message = attach_foreground_connections_context(app, sid, message).await;
+    #[cfg(feature = "e2e")]
+    emit_e2e_pi_wire_prompt(app, sid, "queue", &message);
+    let cmd = build_prompt_command(message, None, &preview)?;
+    let (queue_id, acceptance_rx, completion_rx) = conversation
+        .queue
+        .send_prompt_tracked(
+            cmd,
+            crate::pi_command_queue::WaitMode::Prompt,
+            preview,
+            true,
+        )
+        .await?;
+
+    let state_for_watchdog = state.clone();
+    let sid_for_watchdog = sid.to_string();
+    if conversation.is_synced() {
+        drop(conversation);
+        tokio::spawn(async move {
+            if let Err(error) =
+                await_prompt_start(&state_for_watchdog, &sid_for_watchdog, acceptance_rx).await
+            {
+                warn!(
+                    "tracked Pi prompt failed before it started for session {}: {}",
+                    sid_for_watchdog, error
+                );
+            }
+        });
+    } else {
+        tokio::spawn(async move {
+            match await_prompt_start(&state_for_watchdog, &sid_for_watchdog, acceptance_rx).await {
+                Ok(()) => conversation.mark_synced(),
+                Err(error) => warn!(
+                    "tracked Pi prompt failed before it started for session {}: {}",
+                    sid_for_watchdog, error
+                ),
+            }
+        });
+    }
+
+    Ok((queue_id, completion_rx))
+}
+
 /// Steer the active Pi reply using Pi's native steering command.
 /// Unlike `pi_prompt`, this is intentionally not added to the follow-up queue:
 /// Pi interrupts the current stream and resumes with the steering instruction.
@@ -4561,11 +4917,19 @@ pub async fn pi_cancel_queued(
     prompt_id: String,
 ) -> Result<bool, String> {
     let sid = session_id.unwrap_or_else(|| "chat".to_string());
+    pi_cancel_queued_inner(state.inner(), &sid, prompt_id).await
+}
+
+pub(crate) async fn pi_cancel_queued_inner(
+    state: &PiState,
+    sid: &str,
+    prompt_id: String,
+) -> Result<bool, String> {
     let queue = {
         let pool = state.0.lock().await;
         let m = pool
             .sessions
-            .get(&sid)
+            .get(sid)
             .ok_or("session not found".to_string())?;
         m.queue_handle
             .clone()
@@ -4659,9 +5023,13 @@ pub async fn pi_abort_active(
     session_id: Option<String>,
 ) -> Result<(), String> {
     let sid = session_id.unwrap_or_else(|| "chat".to_string());
+    pi_abort_active_inner(state.inner(), &sid).await
+}
+
+pub(crate) async fn pi_abort_active_inner(state: &PiState, sid: &str) -> Result<(), String> {
     let queue = {
         let mut pool = state.0.lock().await;
-        let m = pool.sessions.get_mut(&sid).ok_or("Pi not initialized")?;
+        let m = pool.sessions.get_mut(sid).ok_or("Pi not initialized")?;
         if !m.is_running() {
             return Err("Pi is not running".to_string());
         }
@@ -5160,45 +5528,9 @@ fn is_required_pi_extension_package_source(source: &str) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("pi-subagents"))
 }
 
-fn normalize_required_pi_extension_setting(
-    settings: &mut serde_json::Value,
-) -> Result<bool, String> {
-    if !settings.is_object() {
-        *settings = json!({});
-    }
-    let obj = settings
-        .as_object_mut()
-        .ok_or_else(|| "Pi settings must be a JSON object".to_string())?;
-    let packages = obj
-        .entry("packages".to_string())
-        .or_insert_with(|| json!([]));
-    if !packages.is_array() {
-        *packages = json!([]);
-    }
-    let entries = packages
-        .as_array_mut()
-        .ok_or_else(|| "Pi packages must be a JSON array".to_string())?;
-    let already_canonical = entries
-        .iter()
-        .filter(|package| {
-            package_source_string(package).is_some_and(is_required_pi_extension_package_source)
-        })
-        .count()
-        == 1
-        && entries
-            .iter()
-            .any(|package| package.as_str() == Some(REQUIRED_PI_EXTENSION_PACKAGE));
-    if already_canonical {
-        return Ok(false);
-    }
-    // Replace version-pinned or filtered object entries with the canonical,
-    // unrestricted package. A filtered `{ source, extensions: [...] }` entry
-    // can otherwise list pi-subagents while silently hiding its tool.
-    entries.retain(|package| {
-        !package_source_string(package).is_some_and(is_required_pi_extension_package_source)
-    });
-    entries.push(json!(REQUIRED_PI_EXTENSION_PACKAGE));
-    Ok(true)
+fn normalize_required_pi_extension_setting(settings: &mut serde_json::Value) -> Result<bool, String> {
+    screenpipe_core::agents::pi::normalize_required_pi_extension_setting(settings)
+        .map_err(|error| error.to_string())
 }
 
 fn ensure_required_pi_extension_setting() -> Result<(), String> {
@@ -5346,6 +5678,9 @@ fn valid_github_path_part(part: &str) -> bool {
 }
 
 fn pi_package_source_looks_installed(source: &str) -> bool {
+    if is_required_pi_extension_package_source(source) {
+        return get_pi_config_dir().is_ok_and(|dir| required_pi_extension_is_installed(&dir));
+    }
     if let Some(package_name) = npm_package_name_from_source(source) {
         if let Ok(config_dir) = get_pi_config_dir() {
             return config_dir
@@ -5357,24 +5692,6 @@ fn pi_package_source_looks_installed(source: &str) -> bool {
     }
 
     true
-}
-
-fn ensure_pi_package_manager_settings(bun: &str) -> Result<(), String> {
-    let mut settings = read_pi_settings()?;
-    if !settings.is_object() {
-        settings = json!({});
-    }
-
-    let obj = settings
-        .as_object_mut()
-        .ok_or_else(|| "Pi settings must be a JSON object".to_string())?;
-
-    if !obj.contains_key("npmCommand") {
-        obj.insert("npmCommand".to_string(), json!([bun]));
-        write_pi_settings(&settings)?;
-    }
-
-    Ok(())
 }
 
 fn package_command_failure(action: &str, output: &Output) -> String {
@@ -5396,27 +5713,20 @@ fn package_command_failure(action: &str, output: &Output) -> String {
     )
 }
 
-fn ensure_pi_cli_for_package_command() -> Result<(String, String), String> {
-    let bun = find_bun_executable().ok_or(
-        "Could not find bundled bun. Restart screenpipe or reinstall the app before installing Pi extensions.",
-    )?;
+fn ensure_pi_cli_for_package_command() -> Result<(String, String, std::fs::File), String> {
+    let bun =
+        find_bun_executable().ok_or("Could not find bundled Bun for the Pi extension command.")?;
     let install_dir = pi_local_install_dir()
         .ok_or_else(|| "Cannot determine home directory for Pi install".to_string())?;
     std::fs::create_dir_all(&install_dir)
-        .map_err(|e| format!("Failed to create Pi install dir: {}", e))?;
+        .map_err(|error| format!("Failed to create Pi install directory: {error}"))?;
 
-    seed_pi_package_json(&install_dir);
-    if let Some(integrity_error) = local_pi_install_integrity_error(&install_dir) {
-        repair_local_pi_install(&install_dir, &bun, &integrity_error)?;
-    }
-
-    let pi_path = find_local_pi_entrypoint()
-        .or_else(find_pi_executable)
-        .ok_or_else(|| {
-            "Pi could not be installed. Restart screenpipe and try again.".to_string()
-        })?;
-
-    Ok((bun, pi_path))
+    MANAGED_PI_REPAIR.ensure(&install_dir, false, |reason| {
+        repair_local_pi_install(&install_dir, &bun, reason)
+    })?;
+    let lease = managed_package_lease(&install_dir, false)?;
+    let pi_path = find_local_pi_entrypoint().ok_or("The managed Pi entrypoint is unavailable.")?;
+    Ok((bun, pi_path, lease))
 }
 
 fn prepend_to_command_path(cmd: &mut Command, path: &Path) {
@@ -5431,8 +5741,12 @@ fn prepend_to_command_path(cmd: &mut Command, path: &Path) {
 }
 
 fn run_pi_package_command_blocking(args: Vec<String>) -> Result<(), String> {
-    let (bun, pi_path) = ensure_pi_cli_for_package_command()?;
-    ensure_pi_package_manager_settings(&bun)?;
+    let (bun, pi_path, _lease) = ensure_pi_cli_for_package_command()?;
+    screenpipe_core::agents::pi::ensure_pi_package_manager_settings(
+        &get_pi_config_dir()?,
+        &bun,
+    )
+    .map_err(|error| format!("Failed to update Pi package-manager settings: {error}"))?;
 
     let project_dir = screenpipe_core::paths::default_screenpipe_data_dir().join("pi-chat");
     std::fs::create_dir_all(&project_dir)
@@ -5464,18 +5778,34 @@ async fn run_pi_package_command(args: Vec<String>) -> Result<(), String> {
         .map_err(|e| format!("Pi package command panicked: {}", e))?
 }
 
+fn required_pi_extension_is_installed(config_dir: &Path) -> bool {
+    let manifest = config_dir.join("npm/node_modules/pi-subagents/package.json");
+    let installed = std::fs::read(manifest)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    installed
+        .as_ref()
+        .and_then(|value| value.get("version"))
+        .and_then(|v| v.as_str())
+        == REQUIRED_PI_EXTENSION_PACKAGE.strip_prefix("npm:pi-subagents@")
+}
+
 async fn ensure_required_pi_extension_package() -> Result<(), String> {
     let lock = REQUIRED_PI_PACKAGE_INSTALL_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().await;
     ensure_required_pi_extension_setting()?;
-    if pi_package_source_looks_installed(REQUIRED_PI_EXTENSION_PACKAGE) {
+    if required_pi_extension_is_installed(&get_pi_config_dir()?) {
         return Ok(());
     }
     run_pi_package_command(vec![
         "install".to_string(),
         REQUIRED_PI_EXTENSION_PACKAGE.to_string(),
     ])
-    .await
+    .await?;
+    if !required_pi_extension_is_installed(&get_pi_config_dir()?) {
+        return Err(format!("Required Pi extension was not installed: {}", REQUIRED_PI_EXTENSION_PACKAGE));
+    }
+    Ok(())
 }
 
 async fn stop_idle_pi_sessions_for_package_change(state: &PiState) -> Result<(), String> {
@@ -5518,6 +5848,11 @@ pub async fn pi_install_extension_package(
     source: String,
 ) -> Result<Vec<PiExtensionPackage>, String> {
     let source = validate_pi_extension_package_source(&source)?;
+    let source = if is_required_pi_extension_package_source(&source) {
+        REQUIRED_PI_EXTENSION_PACKAGE.to_string()
+    } else {
+        source
+    };
     stop_idle_pi_sessions_for_package_change(&state).await?;
     run_pi_package_command(vec!["install".to_string(), source]).await?;
     stop_idle_pi_sessions_for_package_change(&state).await?;
@@ -5709,11 +6044,13 @@ pub async fn pi_install(app: AppHandle) -> Result<(), String> {
         pi_local_install_dir().ok_or("Cannot determine home directory for Pi install")?;
     std::fs::create_dir_all(&install_dir)
         .map_err(|e| format!("Failed to create Pi install dir: {}", e))?;
+    reap_exited_managed_pi_sessions(app.state::<PiState>().inner()).await;
 
     let app_handle = app.clone();
     std::thread::spawn(move || {
-        seed_pi_package_json(&install_dir);
-        match run_pi_package_install(&install_dir, &bun) {
+        match MANAGED_PI_REPAIR.ensure(&install_dir, true, |reason| {
+            repair_local_pi_install(&install_dir, &bun, reason)
+        }) {
             Ok(()) => {
                 info!("Pi installed successfully");
                 let _ = app_handle.emit("pi_installed", true);
@@ -5871,156 +6208,63 @@ pub fn ensure_pi_installed_background() {
             });
     }
 
-    // If Pi is already installed locally, check if it needs dependency fixes,
-    // a version upgrade, or a repair after a partial/interrupted install.
-    if find_local_pi_entrypoint().is_some() {
-        if let Some(install_dir) = pi_local_install_dir() {
-            if let Some(integrity_error) = local_pi_install_integrity_error(&install_dir) {
-                if let Some(bun) = find_bun_executable() {
-                    let _ = std::thread::Builder::new()
-                        .name("pi-repair".to_string())
-                        .spawn(move || {
-                            match repair_local_pi_install(&install_dir, &bun, &integrity_error) {
-                                Ok(()) => info!("Pi repair install successful"),
-                                Err(e) => {
-                                    error!("Pi repair install failed: {}", e);
-                                    set_pi_install_error(e);
-                                }
-                            }
-                            PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-                        });
-                } else {
-                    set_pi_install_error(format!(
-                        "Pi install is corrupt ({}) and bundled bun was not found",
-                        integrity_error
-                    ));
-                    PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-                }
-                return;
-            }
-
-            let pkg_path = install_dir.join("package.json");
-            let pkg_contents = pkg_path
-                .exists()
-                .then(|| std::fs::read_to_string(&pkg_path).ok())
-                .flatten()
-                .unwrap_or_default();
-            let needs_lru_fix = !pkg_contents.is_empty() && !pkg_contents.contains("overrides");
-            let needs_anthropic_sdk =
-                !pkg_contents.is_empty() && !pkg_contents.contains("@anthropic-ai/sdk");
-            let needs_upgrade = !is_local_pi_version_current(&install_dir);
-
-            if needs_lru_fix || needs_anthropic_sdk || needs_upgrade {
-                if needs_lru_fix {
-                    info!("Pi installed but missing lru-cache overrides — patching");
-                }
-                if needs_anthropic_sdk {
-                    info!("Pi installed but missing @anthropic-ai/sdk dependency — patching");
-                }
-                if needs_upgrade {
-                    info!(
-                        "Pi version mismatch — upgrading to {} in background",
-                        PI_PACKAGE
-                    );
-                }
-                seed_pi_package_json(&install_dir);
-                // Drop bun.lock whenever ANY patch fires — a stale lockfile
-                // pins the resolved tree to the prior version graph, so a
-                // version bump without lockfile invalidation leaves bun
-                // reinstalling the same broken set.
-                if needs_lru_fix || needs_anthropic_sdk || needs_upgrade {
-                    let _ = std::fs::remove_file(install_dir.join("bun.lock"));
-                    let _ = std::fs::remove_file(install_dir.join("bun.lockb"));
-                }
-                // Run upgrade/reinstall in background but do NOT set PI_INSTALL_DONE
-                // until it completes — otherwise pi_start will launch the stale version
-                // while node_modules is being overwritten, causing import errors.
-                if let Some(bun) = find_bun_executable() {
-                    let _ = std::thread::Builder::new()
-                        .name("pi-upgrade".to_string())
-                        .spawn(move || {
-                            match run_pi_package_install(&install_dir, &bun) {
-                                Ok(()) => {
-                                    info!("Pi upgrade/fix: install successful");
-                                }
-                                Err(e) => {
-                                    error!("Pi upgrade/fix: install failed: {}", e);
-                                    set_pi_install_error(e);
-                                }
-                            }
-                            PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-                        });
-                } else {
-                    PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-                }
-            } else {
-                debug!("Pi already installed locally, skipping background install");
-                PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-            }
-        } else {
-            PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-        }
-        return;
-    }
-
-    match std::thread::Builder::new()
+    let result = std::thread::Builder::new()
         .name("pi-install".to_string())
-        .spawn(move || {
-            let result = std::panic::catch_unwind(|| {
-                let bun = match find_bun_executable() {
-                    Some(b) => b,
-                    None => {
-                        warn!("Bun not found at any known path, cannot install Pi. Checked: bundled exe dir, ~/.bun/bin/bun.exe, ~/AppData/Local/bun/bin/bun.exe");
-                        return;
-                    }
-                };
-
-                let install_dir = match pi_local_install_dir() {
-                    Some(d) => d,
-                    None => {
-                        warn!("Cannot determine home directory for Pi install");
-                        return;
-                    }
-                };
-
-                if let Err(e) = std::fs::create_dir_all(&install_dir) {
-                    warn!("Failed to create Pi install dir {}: {}", install_dir.display(), e);
-                    return;
+        .spawn(|| {
+            match std::panic::catch_unwind(install_pi_at_startup) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!("Pi background install did not finish: {error}");
+                    set_pi_install_error(error);
                 }
-
-                info!(
-                    "Pi not found — installing into {} via bundled package manager",
-                    install_dir.display()
-                );
-
-                // Seed package.json with overrides to fix lru-cache resolution on Windows
-                seed_pi_package_json(&install_dir);
-
-                match run_pi_package_install(&install_dir, &bun) {
-                    Ok(()) => {
-                        info!("Pi installed successfully into {}", install_dir.display());
-                    }
-                    Err(e) => {
-                        error!("Pi background install failed: {}", e);
-                        set_pi_install_error(e);
-                    }
-                }
-            });
-
-            if let Err(e) = result {
-                error!("Pi background install panicked (non-fatal): {:?}", e);
+                Err(error) => error!("Pi background install panicked: {error:?}"),
             }
-
-            // Always mark done, even on failure, so pi_start stops waiting
             PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-        })
-    {
-        Ok(_) => { /* thread running */ }
-        Err(e) => {
-            error!("Failed to spawn pi-install thread (non-fatal): {}", e);
-            PI_INSTALL_DONE.store(true, Ordering::SeqCst);
-        }
+        });
+    if let Err(error) = result {
+        error!("Failed to spawn pi-install thread: {error}");
+        PI_INSTALL_DONE.store(true, Ordering::SeqCst);
     }
+}
+
+fn install_pi_at_startup() -> Result<(), String> {
+    let _install = MANAGED_PI_REPAIR
+        .failure
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let install_dir = pi_local_install_dir()
+        .ok_or_else(|| "Cannot determine home directory for Pi install".to_string())?;
+    std::fs::create_dir_all(&install_dir)
+        .map_err(|error| format!("Failed to create Pi install directory: {error}"))?;
+
+    let _lease = managed_package_lease(&install_dir, true)?;
+    if install_dir.join("package.json").exists() || find_local_pi_entrypoint().is_some() {
+        if let Some(reason) = local_pi_install_integrity_error(&install_dir) {
+            let bun = find_bun_executable().ok_or("Bundled Bun was not found")?;
+            repair_local_pi_install(&install_dir, &bun, &reason)?;
+            info!("Pi startup repair succeeded; verified package is ready");
+            return Ok(());
+        }
+        screenpipe_core::agents::pi_compaction::ensure(&install_dir)
+            .map_err(|error| format!("Failed to prepare Pi compaction: {error}"))?;
+
+        let manifest =
+            std::fs::read_to_string(install_dir.join("package.json")).unwrap_or_default();
+        if manifest.is_empty()
+            || (manifest.contains("overrides") && manifest.contains("@anthropic-ai/sdk"))
+        {
+            return Ok(());
+        }
+        // An outdated manifest can leave Bun reusing the previous tree.
+        let _ = std::fs::remove_file(install_dir.join("bun.lock"));
+        let _ = std::fs::remove_file(install_dir.join("bun.lockb"));
+    }
+
+    let bun = find_bun_executable().ok_or("Bundled Bun was not found")?;
+    seed_pi_package_json(&install_dir);
+    run_pi_package_install(&install_dir, &bun)?;
+    info!("Pi startup install succeeded; verified package is ready");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6042,6 +6286,20 @@ mod tests {
     fn managed_pi_installs_disable_dependency_lifecycle_scripts() {
         assert!(super::PI_INSTALL_ARGS.contains(&"--ignore-scripts"));
         assert!(super::NPM_INSTALL_ARGS.contains(&"--ignore-scripts"));
+    }
+
+    #[test]
+    fn ai_search_pi_loads_only_its_tool_and_disables_session_history() {
+        let mut command = Command::new("pi");
+        super::apply_pi_session_persistence(&mut command, "__title:search-test");
+        super::apply_ai_search_resources(&mut command, "test-dir");
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(&args[..6], &[
+            "--no-session", "--no-extensions", "--no-skills", "--no-context-files",
+            "--no-prompt-templates", "--extension",
+        ]);
+        assert_eq!(args[6], super::ai_search_extension_path("test-dir").as_os_str());
+        assert_eq!(args.len(), 7);
     }
 
     #[test]
@@ -6448,9 +6706,24 @@ mod tests {
         assert!(super::normalize_required_pi_extension_setting(&mut settings).unwrap());
         assert_eq!(
             settings["packages"],
-            json!(["npm:other-tool", "npm:pi-subagents"])
+            json!(["npm:other-tool", super::REQUIRED_PI_EXTENSION_PACKAGE])
         );
         assert!(!super::normalize_required_pi_extension_setting(&mut settings).unwrap());
+    }
+
+    #[test]
+    fn required_subagents_install_check_rejects_incompatible_or_broken_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let package_dir = dir.path().join("npm/node_modules/pi-subagents");
+        std::fs::create_dir_all(&package_dir).unwrap();
+        assert!(!super::required_pi_extension_is_installed(dir.path()));
+        for manifest in [r#"{"version":"0.78.0"}"#, "invalid", "{}"] {
+            std::fs::write(package_dir.join("package.json"), manifest).unwrap();
+            assert!(!super::required_pi_extension_is_installed(dir.path()));
+        }
+        let version = super::REQUIRED_PI_EXTENSION_PACKAGE.rsplit('@').next().unwrap();
+        std::fs::write(package_dir.join("package.json"), json!({"version":version}).to_string()).unwrap();
+        assert!(super::required_pi_extension_is_installed(dir.path()));
     }
 
     #[test]
@@ -6821,6 +7094,10 @@ printf '%s\n' '{"type":"agent_end"}'
     }
 
     fn write_pi_package(install_dir: &std::path::Path) {
+        let tinfoil_dir = super::node_module_package_dir(install_dir, "tinfoil");
+        write_package_json(&tinfoil_dir, "tinfoil", super::TINFOIL_SDK_VERSION);
+        std::fs::create_dir_all(tinfoil_dir.join("dist")).unwrap();
+        std::fs::write(tinfoil_dir.join("dist/index.js"), "// fixture").unwrap();
         let pi_dir = super::pi_package_dir(install_dir);
         write_package_json(
             &pi_dir,
@@ -6835,6 +7112,126 @@ printf '%s\n' '{"type":"agent_end"}'
             "export class AgentSessionRuntime {}",
         )
         .expect("write agent session runtime");
+    }
+
+    fn write_pi_dependencies(install_dir: &std::path::Path) {
+        for (name, version) in [
+            (
+                "@earendil-works/pi-ai",
+                super::PI_AI_PACKAGE.rsplit('@').next().unwrap(),
+            ),
+            ("@anthropic-ai/sdk", "0.91.1"),
+            ("cross-spawn", "7.0.6"),
+        ] {
+            write_package_json(
+                &super::node_module_package_dir(install_dir, name),
+                name,
+                version,
+            );
+        }
+    }
+
+    #[test]
+    fn managed_pi_repair_restores_missing_entrypoint_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let repair = super::ManagedPiRepair::default();
+        let lease = super::managed_package_lease(dir.path(), false).unwrap();
+        let deferred = repair.ensure(dir.path(), false, |_| panic!("active Pi owns the lease"));
+        assert!(deferred.unwrap_err().contains("repair is deferred"));
+        drop(lease);
+
+        repair
+            .ensure(dir.path(), false, |reason| {
+                assert!(reason.contains("missing Pi entrypoint"));
+                write_pi_package(dir.path());
+                write_pi_dependencies(dir.path());
+                Ok(())
+            })
+            .unwrap();
+        repair
+            .ensure(dir.path(), false, |_| {
+                panic!("healthy package needs no repair")
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn managed_pi_repair_joins_an_in_progress_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path();
+        let repair = super::ManagedPiRepair::default();
+        let (installing, started) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let repair = &repair;
+            let install = scope.spawn(move || {
+                repair.ensure(package, false, |_| {
+                    installing.send(()).unwrap();
+                    wait.recv().unwrap();
+                    write_pi_package(package);
+                    write_pi_dependencies(package);
+                    Ok(())
+                })
+            });
+            started.recv().unwrap();
+            let second = scope.spawn(move || {
+                repair.ensure(package, true, |_| panic!("the first repair owns installation"))
+            });
+            resume.send(()).unwrap();
+            install.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn managed_pi_repair_preserves_failure_and_recovery_in_support_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        let package = dir.path().join("pi-agent");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&package).unwrap();
+        let current = logs.join("screenpipe-app.2026-12-02.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(std::fs::File::create(&current).unwrap())
+            .finish();
+        let repair = super::ManagedPiRepair::default();
+        tracing::subscriber::with_default(subscriber, || {
+            let error = repair.ensure(&package, false, |_| {
+                Err("bun could not complete package installation (os error 5) for private-person@example.com".to_string())
+            }).unwrap_err();
+            assert!(error.contains("missing Pi entrypoint"));
+            assert_eq!(
+                repair.ensure(&package, false, |_| panic!(
+                    "background retries reuse failure"
+                )),
+                Err(error)
+            );
+            repair
+                .ensure(&package, true, |_| {
+                    write_pi_package(&package);
+                    write_pi_dependencies(&package);
+                    Ok(())
+                })
+                .unwrap();
+        });
+        let raw_log = std::fs::read_to_string(&current).unwrap();
+        assert!(raw_log.contains("Managed Pi integrity failure recovered"));
+        std::fs::rename(&current, logs.join("screenpipe-app.2026-12-02.1.log")).unwrap();
+        std::fs::write(&current, "Pi runtime available after in-app repair\n").unwrap();
+        let report = crate::diagnostic_logs::collect_redacted_from_dirs_at_root(
+            &[logs],
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+        assert!(report.contains("Managed Pi repair failed"));
+        assert!(report.contains("missing Pi entrypoint"));
+        assert!(report.contains("os error 5"));
+        assert!(report.contains("Managed Pi integrity failure recovered"));
+        assert!(report.contains("outcome=\"repaired\""));
+        assert!(!report.contains("private-person@example.com"));
     }
 
     /// Regression guard for the empty "Pi background install failed: " log
@@ -7018,6 +7415,18 @@ printf '%s\n' '{"type":"agent_end"}'
         );
 
         assert_eq!(super::local_pi_install_integrity_error(install_dir), None);
+        let tinfoil_dir = super::node_module_package_dir(install_dir, "tinfoil");
+        write_package_json(&tinfoil_dir, "tinfoil", "0.0.0");
+        assert_eq!(
+            super::local_pi_install_integrity_error(install_dir).as_deref(),
+            Some("missing or outdated Tinfoil SDK")
+        );
+        write_package_json(&tinfoil_dir, "tinfoil", super::TINFOIL_SDK_VERSION);
+        std::fs::remove_file(tinfoil_dir.join("dist/index.js")).unwrap();
+        assert_eq!(
+            super::local_pi_install_integrity_error(install_dir).as_deref(),
+            Some("missing or outdated Tinfoil SDK")
+        );
     }
 
     #[test]
@@ -7724,9 +8133,11 @@ error: InstallFailed extracting tarball"#;
         let temp = tempfile::tempdir().unwrap();
         let extension_dir = temp.path().join(".pi").join("extensions");
         std::fs::create_dir_all(&extension_dir).unwrap();
+        super::ensure_workflow_feedback_extension(temp.path().to_str().unwrap()).unwrap();
         let header = "// screenpipe — AI that knows everything you've seen, said, or heard\n";
         std::fs::write(extension_dir.join("mcp-bridge.ts"), header).unwrap();
         std::fs::write(extension_dir.join("live-views.ts"), header).unwrap();
+        std::fs::write(extension_dir.join("context-pruning.ts"), header).unwrap();
         std::fs::write(extension_dir.join("third-party.ts"), header).unwrap();
 
         let mut command = Command::new("pi");
@@ -7737,9 +8148,11 @@ error: InstallFailed extracting tarball"#;
             .collect::<Vec<_>>();
 
         assert_eq!(args[0], "--no-extensions");
-        assert_eq!(args.iter().filter(|arg| *arg == "--extension").count(), 2);
+        assert_eq!(args.iter().filter(|arg| *arg == "--extension").count(), 4);
         assert!(args.iter().any(|arg| arg.ends_with("mcp-bridge.ts")));
         assert!(args.iter().any(|arg| arg.ends_with("live-views.ts")));
+        assert!(args.iter().any(|arg| arg.ends_with("context-pruning.ts")));
+        assert!(args.iter().any(|arg| arg.ends_with("workflow-feedback.ts")));
         assert!(!args.iter().any(|arg| arg.ends_with("third-party.ts")));
     }
 
@@ -8201,18 +8614,34 @@ error: InstallFailed extracting tarball"#;
         let project = tempfile::tempdir().expect("project dir");
         let project_dir = project.path().to_str().expect("utf8 path");
 
-        super::ensure_shared_pi_extensions(project_dir).expect("seed shared extensions");
-
         let ext_dir = project.path().join(".pi").join("extensions");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("workflow-memory.ts"), "legacy override").unwrap();
+        super::ensure_shared_pi_extensions(project_dir).expect("seed shared extensions");
+        assert!(!ext_dir.join("workflow-memory.ts").exists());
         for file in super::SHARED_PI_EXTENSION_FILES {
             assert!(
                 ext_dir.join(file).is_file(),
                 "{file} must be seeded for every Pi harness, native and pi-acp"
             );
         }
+        let transport = std::fs::read_to_string(ext_dir.join("tinfoil.ts"))
+            .expect("read seeded Tinfoil extension");
+        assert!(!transport.contains("__SCREENPIPE_PI_PACKAGE_JSON__"));
+        assert!(transport.contains("package.json"));
+        assert!(ext_dir.join("lib/tinfoil-transport.ts").is_file());
+        assert!(ext_dir.join("lib/glm-protocol.ts").is_file());
         assert!(
             super::SHARED_PI_EXTENSION_FILES.contains(&"context-usage.ts"),
             "context-usage must stay in the shared set so pi-acp keeps the breakdown"
         );
+        assert!(
+            super::SHARED_PI_EXTENSION_FILES.contains(&"context-pruning.ts"),
+            "context-pruning must stay in the shared set for native Pi and pi-acp"
+        );
+        let pruning = std::fs::read_to_string(ext_dir.join("context-pruning.ts"))
+            .expect("read seeded context-pruning extension");
+        assert!(pruning.contains("normalizeContextOverflowError"));
+        assert!(!pruning.contains("ctx.compact("));
     }
 }

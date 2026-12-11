@@ -9,6 +9,10 @@
 //! to the event bus every 60s for meeting detection.
 //! All EventKit calls go through `spawn_blocking` (EKEventStore is !Send).
 
+mod snapshots;
+pub(crate) mod reminders;
+pub(crate) use snapshots::{publish_calendar_events, CalendarSource};
+
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tracing::{debug, error, info, warn};
@@ -22,6 +26,18 @@ pub struct CalendarStatus {
     pub authorized: bool,
     pub authorization_status: String,
     pub calendar_count: u32,
+}
+
+/// Per-account invite evidence for reminders only. Ordered by reminder priority.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ReminderParticipation {
+    Declined,
+    NotInvited,
+    #[default]
+    Unknown,
+    Invited,
+    Accepted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -40,6 +56,13 @@ pub struct CalendarEventItem {
     pub attendees: Vec<String>,
     pub location: Option<String>,
     pub meeting_url: Option<String>,
+    /// Local join hint for reminders. Excluded from calendar API and bus payloads.
+    #[serde(skip)]
+    pub(crate) reminder_account_email: Option<String>,
+    #[serde(skip)]
+    pub(crate) reminder_participation: ReminderParticipation,
+    #[serde(skip)]
+    pub(crate) calendar_event_url: Option<String>,
     pub calendar_name: String,
     pub is_all_day: bool,
     /// Source identifier: "native" for OS calendar, "ics" for ICS feeds.
@@ -345,26 +368,37 @@ pub async fn calendar_get_current_meeting() -> Result<Vec<CalendarEventItem>, St
 
 /// Background loop that publishes calendar events to the event bus every 60s.
 /// Consumed by meetings.rs for meeting detection signal #5.
+/// Each refresh checks the current enterprise UI mode so polling can resume
+/// when the policy makes the full app available again.
 ///
-/// Publishes on every cycle — even an empty list when there are no events or
-/// no auth — so subscribers can distinguish "publisher hasn't run yet" from
+/// Publishes every successful snapshot, including empty lists or no auth.
+/// Read failures preserve the previous snapshot, rather than reporting events
+/// as deleted to the reminder scheduler. Subscribers can distinguish
+/// "publisher hasn't run yet" from
 /// "publisher ran and there's nothing." Subscribers (meeting_live_notes) use
 /// the first publication to mark their cache as authoritative and stop
 /// duplicating the fetch.
 pub async fn start_calendar_events_publisher() {
     info!("calendar events publisher: started");
     loop {
-        let items: Vec<CalendarEventItem> = collect_calendar_events().await;
-
-        if let Err(e) = screenpipe_events::send_event("calendar_events", items) {
-            debug!("calendar publisher: failed to send event: {}", e);
+        if let Some(items) = collect_calendar_events()
+            .await
+            .filter(|_| !crate::enterprise_policy::is_app_ui_hidden())
+        {
+            if let Err(e) = publish_calendar_events(CalendarSource::Native, items) {
+                debug!("calendar publisher: failed to send event: {}", e);
+            }
         }
 
         tokio::time::sleep(tokio::time::Duration::from_secs(60)).await;
     }
 }
 
-async fn collect_calendar_events() -> Vec<CalendarEventItem> {
+async fn collect_calendar_events() -> Option<Vec<CalendarEventItem>> {
+    if crate::enterprise_policy::is_app_ui_hidden() {
+        return None;
+    }
+
     #[cfg(target_os = "macos")]
     {
         use screenpipe_connect::calendar::ScreenpipeCalendar;
@@ -377,7 +411,7 @@ async fn collect_calendar_events() -> Vec<CalendarEventItem> {
         if format!("{}", status) != "Full Access"
             && !ScreenpipeCalendar::access_granted_this_session()
         {
-            return Vec::new();
+            return Some(Vec::new());
         }
 
         match tokio::task::spawn_blocking(|| {
@@ -386,17 +420,17 @@ async fn collect_calendar_events() -> Vec<CalendarEventItem> {
         })
         .await
         {
-            Ok(Ok(events)) => events.into_iter().map(calendar_event_to_item).collect(),
+            Ok(Ok(events)) => Some(events.into_iter().map(calendar_event_to_item).collect()),
             Ok(Err(e)) => {
                 warn!(
                     "calendar publisher: fetch failed (status={}): {}",
                     status, e
                 );
-                Vec::new()
+                None
             }
             Err(e) => {
                 error!("calendar publisher: task panicked: {}", e);
-                Vec::new()
+                None
             }
         }
     }
@@ -419,22 +453,22 @@ async fn collect_calendar_events() -> Vec<CalendarEventItem> {
         {
             Ok(Ok(events)) => {
                 info!("calendar publisher: fetched {} events", events.len());
-                events.into_iter().map(calendar_event_to_item_win).collect()
+                Some(events.into_iter().map(calendar_event_to_item_win).collect())
             }
             Ok(Err(e)) => {
                 warn!("calendar publisher: fetch failed: {}", e);
-                Vec::new()
+                None
             }
             Err(e) => {
                 error!("calendar publisher: task panicked: {}", e);
-                Vec::new()
+                None
             }
         }
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        Vec::new()
+        Some(Vec::new())
     }
 }
 
@@ -455,6 +489,14 @@ fn calendar_event_to_item(event: screenpipe_connect::calendar::CalendarEvent) ->
         attendees: event.attendees,
         location: event.location,
         meeting_url: event.meeting_url,
+        reminder_account_email: event.current_participant_email,
+        reminder_participation: match event.reminder_participation {
+            screenpipe_connect::calendar::CalendarParticipation::Accepted => ReminderParticipation::Accepted,
+            screenpipe_connect::calendar::CalendarParticipation::Invited => ReminderParticipation::Invited,
+            screenpipe_connect::calendar::CalendarParticipation::NotInvited => ReminderParticipation::NotInvited,
+            screenpipe_connect::calendar::CalendarParticipation::Unknown => ReminderParticipation::Unknown,
+        },
+        calendar_event_url: None,
         calendar_name: event.calendar_name,
         is_all_day: event.is_all_day,
         source: "native".to_string(),
@@ -478,6 +520,9 @@ fn calendar_event_to_item_win(
         attendees: event.attendees,
         location: event.location,
         meeting_url: event.meeting_url,
+        reminder_account_email: None,
+        reminder_participation: Default::default(),
+        calendar_event_url: None,
         calendar_name: event.calendar_name,
         is_all_day: event.is_all_day,
         source: "native".to_string(),

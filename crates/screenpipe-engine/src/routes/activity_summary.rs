@@ -26,10 +26,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tracing::error;
 
-use super::request_origin::ExplicitApiClient;
 use crate::history_access::HistoryAccessPolicy;
 use crate::server::AppState;
-use crate::{analytics, qualified_value::ApiOutcomeKind};
 use screenpipe_db::{DatabaseManager, Order, SemanticContextQuery};
 
 /// Frames more than this many seconds apart are treated as idle (screen
@@ -97,6 +95,9 @@ pub struct ActivitySummaryQuery {
     /// need to know whether parsed evidence exists without loading excerpts.
     #[serde(default)]
     pub include_parsed_count: bool,
+    /// Include up to ten recent starred intervals. Omitted for app/data-restricted reads.
+    #[serde(default = "default_true")]
+    pub include_starred: bool,
 
     /// Cap on combined screen+audio snippets returned. Default 8, max 12.
     #[serde(default = "default_max_snippets")]
@@ -241,6 +242,12 @@ pub struct ActivityGuidance {
 
 #[derive(Serialize, OaSchema)]
 pub struct ActivitySummaryResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privacy: Option<super::search::SearchPrivacy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) starred_sessions: Option<Vec<super::starred::StarredSession>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) starred_sessions_has_more: Option<bool>,
     // --- existing fields (stable schema for Receipts panel + AI summary) ---
     /// Per-app usage. Omitted when `include_apps=false`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -310,10 +317,10 @@ pub struct ActivitySummaryResponse {
 /// `include_windows=false`, and especially `include_key_texts=false` (the
 /// heaviest field) — each omits its field from the response when disabled.
 #[oasgen]
-pub async fn get_activity_summary(
+pub(crate) async fn get_activity_summary(
     State(state): State<Arc<AppState>>,
     Query(mut query): Query<ActivitySummaryQuery>,
-    api_client: ExplicitApiClient,
+    super::search::OptionalPipePerms(perms): super::search::OptionalPipePerms,
 ) -> Result<JsonResponse<ActivitySummaryResponse>, (StatusCode, JsonResponse<Value>)> {
     if query.start_time >= query.end_time {
         return Err((
@@ -388,18 +395,56 @@ pub async fn get_activity_summary(
         }
     );
 
+    let starred = if query.include_starred
+        && query.app_name.is_none()
+        && !perms.as_ref().is_some_and(|p| p.has_data_restrictions())
+    {
+        match state
+            .db
+            .list_starred_sessions(
+                &super::starred::stamp(query.start_time),
+                &super::starred::stamp(query.end_time),
+                11,
+                0,
+            )
+            .await
+        {
+            Ok(mut rows) => {
+                let cutoff = state
+                    .history_access
+                    .cutoff(Utc::now())
+                    .map(super::starred::stamp);
+                rows.retain(|s| cutoff.as_ref().is_none_or(|c| &s.start >= c));
+                let has_more = rows.len() > 10;
+                let rows = rows.into_iter().take(10).map(Into::into).collect();
+                Some((rows, has_more))
+            }
+            Err(e) => {
+                error!("activity summary: starred intervals failed: {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (starred_sessions, starred_sessions_has_more) = match starred {
+        Some((rows, more)) => (Some(rows), Some(more)),
+        None => (None, None),
+    };
+
     let snippets_for_status = snippets_opt.as_deref().unwrap_or(&[]);
     let memories_for_status = memories_opt.as_deref().unwrap_or(&[]);
-    let data_status =
-        compute_data_status(&summary_core, recording_opt.as_ref(), snippets_for_status);
+    let sources_ready = state.db.activity_sources_ready(query.start_time, query.end_time).await
+        .map_err(|error| {
+            error!(%error, "activity summary privacy readiness failed");
+            (StatusCode::SERVICE_UNAVAILABLE, JsonResponse(json!({"error":"Privacy processing is pending", "code":"privacy_pending", "retryable":true})))
+        })?;
+    let data_status = if sources_ready {
+        compute_data_status(&summary_core, recording_opt.as_ref(), snippets_for_status)
+    } else {
+        "privacy_processing".into()
+    };
     let query_status = compute_query_status(memory_query, memories_for_status, snippets_for_status);
-
-    if api_client.is_direct_api() && data_status == "ok" {
-        analytics::capture_event_nonblocking(
-            "qualified_value_event",
-            crate::qualified_value::api_outcome_properties(ApiOutcomeKind::ActivitySummary),
-        );
-    }
 
     let guidance = if query.include_guidance {
         Some(build_guidance(
@@ -413,6 +458,9 @@ pub async fn get_activity_summary(
     };
 
     Ok(JsonResponse(ActivitySummaryResponse {
+        privacy: super::search::search_privacy(state.db.protected_reads_enabled()),
+        starred_sessions,
+        starred_sessions_has_more,
         apps: query.include_apps.then_some(summary_core.apps),
         windows: query.include_windows.then_some(summary_core.windows),
         key_texts: query.include_key_texts.then_some(summary_core.key_texts),
@@ -456,6 +504,9 @@ fn empty_activity_summary_response(query: &ActivitySummaryQuery) -> ActivitySumm
         "not_requested"
     };
     ActivitySummaryResponse {
+        privacy: None,
+        starred_sessions: None,
+        starred_sessions_has_more: None,
         apps: query.include_apps.then(Vec::new),
         windows: query.include_windows.then(Vec::new),
         key_texts: query.include_key_texts.then(Vec::new),
@@ -509,16 +560,21 @@ struct SummaryCore {
 /// may not have that link, so the second fallback uses the latest named UI event
 /// strictly inside the same idle window used by the activity-duration math.
 fn resolved_frames_cte(start: &str, end: &str) -> String {
+    // Point lookups keep the logical ui_events view selective on hybrid
+    // storage. A LEFT JOIN can materialize that entire view, decoding archived
+    // window titles and URLs even for events outside the requested range.
+    // IDs, timestamps, frame links and app names remain resident; select IDs
+    // from main so the archive view cannot interfere with index ordering.
     format!(
         "WITH frame_fallback AS MATERIALIZED ( \
            SELECT f.id, f.timestamp, f.app_name, f.window_name, f.browser_url, \
              f.focused, f.document_path, \
              CASE WHEN f.app_name IS NULL OR f.app_name = '' THEN COALESCE( \
-               (SELECT u.id FROM ui_events u \
+               (SELECT u.id FROM main.ui_events u \
                 WHERE u.frame_id = f.id \
                   AND u.app_name IS NOT NULL AND u.app_name != '' \
                 ORDER BY u.timestamp DESC, u.id DESC LIMIT 1), \
-               (SELECT u.id FROM ui_events u \
+               (SELECT u.id FROM main.ui_events u \
                 WHERE u.timestamp <= f.timestamp \
                   AND u.timestamp > datetime(f.timestamp, '-{IDLE_CAP_SECS} seconds') \
                   AND u.app_name IS NOT NULL AND u.app_name != '' \
@@ -528,24 +584,106 @@ fn resolved_frames_cte(start: &str, end: &str) -> String {
            WHERE f.timestamp BETWEEN '{}' AND '{}' \
          ), resolved_frames AS MATERIALIZED ( \
            SELECT f.id, f.timestamp, \
-             COALESCE(NULLIF(f.app_name, ''), NULLIF(u.app_name, '')) AS app_name, \
+             COALESCE(NULLIF(f.app_name, ''), \
+               (SELECT NULLIF(u.app_name, '') FROM ui_events u WHERE u.id = f.fallback_event_id)) AS app_name, \
              CASE WHEN f.app_name IS NULL OR f.app_name = '' \
-               THEN NULLIF(u.window_title, '') ELSE NULLIF(f.window_name, '') END AS window_name, \
+               THEN (SELECT NULLIF(u.window_title, '') FROM ui_events u WHERE u.id = f.fallback_event_id) \
+               ELSE NULLIF(f.window_name, '') END AS window_name, \
              CASE WHEN f.app_name IS NULL OR f.app_name = '' \
-               THEN NULLIF(u.browser_url, '') ELSE NULLIF(f.browser_url, '') END AS browser_url, \
+               THEN (SELECT NULLIF(u.browser_url, '') FROM ui_events u WHERE u.id = f.fallback_event_id) \
+               ELSE NULLIF(f.browser_url, '') END AS browser_url, \
              f.focused, f.document_path, \
              CASE \
                WHEN f.app_name IS NOT NULL AND f.app_name != '' THEN 'frame' \
-               WHEN u.app_name IS NOT NULL AND u.app_name != '' THEN 'ui_event' \
+               WHEN f.fallback_event_id IS NOT NULL THEN 'ui_event' \
                ELSE NULL \
              END AS attribution_source \
            FROM frame_fallback f \
-           LEFT JOIN ui_events u ON u.id = f.fallback_event_id \
          )",
         sql_escape(start),
         sql_escape(end)
     )
 }
+
+const MAX_KEY_TEXT_FRAMES_PER_CONTEXT: usize = 3;
+const MAX_KEY_TEXT_SAMPLED_FRAMES: usize = 300;
+
+fn key_texts_query(resolved_frames_cte: &str, app_filter_f: &str) -> String {
+    // One representative text per app+window context. Prefer user input
+    // (AXTextArea/AXTextField) over static text, cap at 300 chars to skip
+    // marketing copy walls.
+    // Sample a bounded number of recent frames per (day, app, window) before
+    // joining `elements` so multi-day ranges do not probe millions of
+    // accessibility elements just to return 20 rows.
+    // CROSS JOIN keeps the bounded frame set outermost even without planner
+    // statistics; an ordinary JOIN can scan all historical accessibility text.
+    format!(
+        "{resolved_frames_cte}, context_frames AS ( \
+           SELECT f.id, f.timestamp, f.app_name, f.window_name, \
+             DATE(f.timestamp) AS bucket, \
+             ROW_NUMBER() OVER ( \
+               PARTITION BY DATE(f.timestamp), f.app_name, f.window_name \
+               ORDER BY f.timestamp DESC, f.id DESC \
+             ) AS frame_rn \
+           FROM resolved_frames f \
+           WHERE 1 = 1{app_filter_f} \
+         ), recent_contexts AS ( \
+           SELECT bucket, app_name, window_name, \
+             ROW_NUMBER() OVER ( \
+               PARTITION BY bucket \
+               ORDER BY timestamp DESC, id DESC \
+             ) AS ctx_rn \
+           FROM context_frames \
+           WHERE frame_rn = 1 \
+         ), sampled_frames AS MATERIALIZED ( \
+           SELECT cf.id, cf.timestamp, cf.app_name, cf.window_name, cf.bucket \
+           FROM context_frames cf \
+           JOIN recent_contexts rc \
+             ON rc.bucket = cf.bucket \
+            AND rc.app_name IS cf.app_name \
+            AND rc.window_name IS cf.window_name \
+           WHERE cf.frame_rn <= {MAX_KEY_TEXT_FRAMES_PER_CONTEXT} \
+           ORDER BY rc.ctx_rn ASC, cf.frame_rn ASC, cf.timestamp DESC \
+           LIMIT {MAX_KEY_TEXT_SAMPLED_FRAMES} \
+         ), ranked_contexts AS ( \
+           SELECT e.text, f.app_name, \
+             COALESCE(f.window_name, '') as window_name, \
+             f.timestamp, \
+             f.bucket, \
+             ROW_NUMBER() OVER ( \
+               PARTITION BY f.bucket, f.app_name, f.window_name \
+               ORDER BY \
+                 CASE WHEN e.role IN ('AXTextArea', 'AXTextField') THEN 0 ELSE 1 END, \
+                 LENGTH(e.text) DESC, \
+                 f.timestamp DESC \
+             ) as rn \
+           FROM sampled_frames f \
+           CROSS JOIN elements e ON e.frame_id = f.id \
+           WHERE e.text IS NOT NULL \
+           AND e.source = 'accessibility' \
+           AND LENGTH(e.text) BETWEEN 30 AND 300 \
+           AND e.text NOT LIKE 'http%' \
+           AND e.text NOT LIKE 'cdn.%' \
+         ), balanced AS ( \
+           SELECT text, app_name, window_name, timestamp, bucket, \
+             ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY timestamp DESC) AS bucket_rank \
+           FROM ranked_contexts \
+           WHERE rn = 1 \
+         ) \
+         SELECT text, app_name, window_name, timestamp \
+         FROM balanced \
+         ORDER BY bucket_rank ASC, timestamp ASC \
+         LIMIT 20"
+    )
+}
+
+#[cfg(test)]
+#[path = "activity_summary_key_text_tests.rs"]
+mod key_text_tests;
+
+#[cfg(test)]
+#[path = "activity_summary_hybrid_tests.rs"]
+mod hybrid_tests;
 
 async fn collect_summary_core(
     db: &DatabaseManager,
@@ -712,41 +850,7 @@ async fn collect_summary_core(
          ORDER BY section_order, row_order"
     );
 
-    // One representative text per app+window context. Prefer user input
-    // (AXTextArea/AXTextField) over static text, cap at 300 chars to skip
-    // marketing copy walls.
-    let texts_query = format!(
-        "{resolved_frames_cte}, ranked_contexts AS ( \
-           SELECT e.text, f.app_name, \
-             COALESCE(f.window_name, '') as window_name, \
-             f.timestamp, \
-             DATE(f.timestamp) AS bucket, \
-             ROW_NUMBER() OVER ( \
-               PARTITION BY DATE(f.timestamp), f.app_name, f.window_name \
-               ORDER BY \
-                 CASE WHEN e.role IN ('AXTextArea', 'AXTextField') THEN 0 ELSE 1 END, \
-                 LENGTH(e.text) DESC, \
-                 f.timestamp DESC \
-             ) as rn \
-           FROM elements e \
-           JOIN resolved_frames f ON f.id = e.frame_id \
-           WHERE 1 = 1{app_filter_f} \
-           AND e.text IS NOT NULL \
-           AND e.source = 'accessibility' \
-           AND LENGTH(e.text) BETWEEN 30 AND 300 \
-           AND e.text NOT LIKE 'http%' \
-           AND e.text NOT LIKE 'cdn.%' \
-         ), balanced AS ( \
-           SELECT text, app_name, window_name, timestamp, bucket, \
-             ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY timestamp DESC) AS bucket_rank \
-           FROM ranked_contexts \
-           WHERE rn = 1 \
-         ) \
-         SELECT text, app_name, window_name, timestamp \
-         FROM balanced \
-         ORDER BY bucket_rank ASC, timestamp ASC \
-         LIMIT 20"
-    );
+    let texts_query = key_texts_query(&resolved_frames_cte, &app_filter_f);
 
     let audio_speakers_query = format!(
         "SELECT COALESCE(s.name, 'Unknown') as speaker_name, COUNT(*) as segment_count \
@@ -776,7 +880,7 @@ async fn collect_summary_core(
     let should_query_texts = query.include_key_texts || query.include_snippets;
     let texts_future = async {
         if should_query_texts {
-            db.query_raw_sql(&texts_query).await
+            db.query_activity_summary_sql(&texts_query).await
         } else {
             Ok(Value::Array(Vec::new()))
         }
@@ -789,11 +893,11 @@ async fn collect_summary_core(
         audio_transcripts_result,
         edited_files_result,
     ) = tokio::join!(
-        db.query_raw_sql(&frame_summary_query),
+        db.query_activity_summary_sql(&frame_summary_query),
         texts_future,
-        db.query_raw_sql(&audio_speakers_query),
-        db.query_raw_sql(&audio_transcripts_query),
-        db.query_raw_sql(&edited_files_query),
+        db.query_activity_summary_sql(&audio_speakers_query),
+        db.query_activity_summary_sql(&audio_transcripts_query),
+        db.query_activity_summary_sql(&edited_files_query),
     );
 
     let mut apps = Vec::new();
@@ -992,7 +1096,10 @@ async fn load_recording_status(
          (SELECT ROUND((JULIANDAY('{now}') - JULIANDAY(MAX(timestamp))) * 86400) FROM audio_transcriptions) AS seconds_since_last_audio"
     );
 
-    let rows = db.query_raw_sql(&query).await.map_err(|e| e.to_string())?;
+    let rows = db
+        .query_activity_summary_sql(&query)
+        .await
+        .map_err(|e| e.to_string())?;
     let row = rows
         .as_array()
         .and_then(|a| a.first())
@@ -1154,7 +1261,7 @@ async fn load_snippets(
     }
 
     let audio_rows = db
-        .query_raw_sql(&audio_query)
+        .query_activity_summary_sql(&audio_query)
         .await
         .map_err(|e| e.to_string())?;
     if let Some(rows) = audio_rows.as_array() {
@@ -1756,6 +1863,7 @@ mod tests {
             include_snippets: true,
             include_guidance: true,
             include_parsed_count: false,
+            include_starred: true,
             max_snippets: 8,
             max_snippet_chars: 500,
             max_memories: 5,
@@ -1907,7 +2015,7 @@ mod db_tests {
     /// A throwaway migrated DB. We use a temp FILE rather than `sqlite::memory:`
     /// because the manager opens a multi-connection pool and each connection to
     /// `:memory:` is a separate database; a file is shared across the pool.
-    async fn fresh_db() -> (DatabaseManager, tempfile::TempDir) {
+    pub(super) async fn fresh_db() -> (DatabaseManager, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("test.db");
         let db = DatabaseManager::new(path.to_str().unwrap(), Default::default())
@@ -1967,7 +2075,7 @@ mod db_tests {
 
     async fn last_frame_id(db: &DatabaseManager) -> i64 {
         let rows = db
-            .query_raw_sql("SELECT MAX(id) AS id FROM frames")
+            .query_activity_summary_sql("SELECT MAX(id) AS id FROM frames")
             .await
             .expect("select latest frame id");
         rows.as_array()
@@ -1994,6 +2102,7 @@ mod db_tests {
             include_snippets: false,
             include_guidance: false,
             include_parsed_count: false,
+            include_starred: true,
             max_snippets: 8,
             max_snippet_chars: 500,
             max_memories: 5,
@@ -2876,7 +2985,7 @@ mod db_tests {
         let (db, _d) = fresh_db().await;
         // Mirrors the WHERE clause shared by the apps / windows / active-ts queries.
         let plan = db
-            .query_raw_sql(
+            .query_activity_summary_sql(
                 "EXPLAIN QUERY PLAN SELECT timestamp FROM frames \
                  WHERE timestamp BETWEEN '2026-05-15T00:00:00Z' AND '2026-05-15T01:00:00Z' \
                  AND app_name IS NOT NULL AND app_name != ''",
@@ -2974,6 +3083,9 @@ mod include_flag_tests {
             timestamp: "2026-06-02T10:00:30Z".to_string(),
         }];
         ActivitySummaryResponse {
+            privacy: None,
+            starred_sessions: None,
+            starred_sessions_has_more: None,
             apps: include_apps.then_some(apps),
             windows: include_windows.then_some(windows),
             key_texts: include_key_texts.then_some(key_texts),

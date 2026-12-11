@@ -6,6 +6,10 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import posthog from "posthog-js";
+import {
+  FEATURE_FLAG_REFRESH_INTERVAL_MS,
+  subscribeToFeatureFlagRefresh,
+} from "@/lib/feature-flag-refresh";
 import { useRouter } from "next/navigation";
 import { getIdentifier, getName } from "@tauri-apps/api/app";
 import { useTauriEvent } from "./use-tauri-event";
@@ -45,13 +49,13 @@ import {
  * rendering; it cannot name code, components, scripts, or arbitrary events.
  */
 export const ANNOUNCEMENT_FLAG_KEY = "app-announcement";
-export const ANNOUNCEMENT_REFRESH_INTERVAL_MS = 60_000;
+export const ANNOUNCEMENT_REFRESH_INTERVAL_MS = FEATURE_FLAG_REFRESH_INTERVAL_MS;
 
 interface UseAnnouncementResult {
   announcement: Announcement | null;
   /** dismiss the current announcement — persists "seen" so it never returns. */
   dismiss: () => void;
-  /** act on the cta (navigate / open url) then dismiss. */
+  /** Act on the CTA; persistent sidebar cards remain until dismissed. */
   activateCta: () => void;
   /** report only after a surface is actually mounted. */
   reportShown: () => void;
@@ -99,7 +103,7 @@ export function useAnnouncement(): UseAnnouncementResult {
 
     let cancelled = false;
     let unsubscribe: (() => void) | undefined;
-    let refreshTimer: ReturnType<typeof setInterval> | undefined;
+    let stopRefreshing: (() => void) | undefined;
 
     const read = () => {
       if (cancelled) return;
@@ -114,22 +118,6 @@ export function useAnnouncement(): UseAnnouncementResult {
       } catch {
         setPayload(null);
       }
-    };
-
-    const refresh = () => {
-      if (cancelled || document.visibilityState === "hidden") return;
-      try {
-        if (!posthog.has_opted_out_capturing?.()) {
-          posthog.reloadFeatureFlags();
-        }
-      } catch {
-        // PostHog is not initialized or the network is unavailable. The
-        // cached one-shot read still keeps the UI usable.
-      }
-    };
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") refresh();
     };
 
     const start = async () => {
@@ -149,13 +137,11 @@ export function useAnnouncement(): UseAnnouncementResult {
       } catch {
         // posthog not ready / disabled — the one-shot read above is enough.
       }
-      // A release webview can stay open for days. Refresh on foreground and
-      // once per minute so a newly enabled PostHog payload reaches an already
-      // running app instead of requiring a restart.
-      window.addEventListener("focus", refresh);
-      document.addEventListener("visibilitychange", onVisibilityChange);
-      refreshTimer = setInterval(refresh, ANNOUNCEMENT_REFRESH_INTERVAL_MS);
-      refresh();
+      // Share five-minute polling with other flag consumers. Foreground
+      // events refresh after one minute; repeated focus events reuse the cache.
+      stopRefreshing = subscribeToFeatureFlagRefresh(
+        () => !posthog.has_opted_out_capturing?.(),
+      );
     };
 
     start().catch(() => {
@@ -165,9 +151,7 @@ export function useAnnouncement(): UseAnnouncementResult {
     return () => {
       cancelled = true;
       unsubscribe?.();
-      if (refreshTimer) clearInterval(refreshTimer);
-      window.removeEventListener("focus", refresh);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
+      stopRefreshing?.();
     };
   }, []);
 
@@ -262,6 +246,9 @@ export function useAnnouncement(): UseAnnouncementResult {
         .then((m) => m.open(cta.url!))
         .catch((err) => console.error("failed to open announcement url:", err));
     }
+
+    // Persistent sidebar cards stay available until explicitly dismissed.
+    if (announcement.sidebarStyle === "card") return;
 
     // acting on the cta also marks it seen.
     setDismissedIds(markDismissed(announcement.id));

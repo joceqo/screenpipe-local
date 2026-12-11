@@ -14,8 +14,11 @@ edition = { workspace = true }
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+screenpipe-fs = { path = "../screenpipe-fs" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+json5 = "0.4.1"
+jsonc-parser = { version = "0.33.2", features = ["cst", "serde_json"] }
 serde_yaml = { workspace = true }
 libc = { workspace = true }
 oasgen = { workspace = true }
@@ -89,8 +92,9 @@ dirs = { workspace = true }
 # Password input (no-echo for vault CLI)
 rpassword = "5"
 
-# Client http
+# Client http and WebSocket
 reqwest = { workspace = true }
+tokio-tungstenite = { workspace = true, features = ["native-tls"] }
 
 # Tinfoil enclave attestation: AMD SEV-SNP attestation + Sigstore code-provenance
 # verification + TLS cert pinning for the privacy-filter PII redaction service
@@ -144,11 +148,12 @@ dhat = { version = "0.3", optional = true }
 tikv-jemallocator = { version = "0.6", optional = true }
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["functions"] }
+tokio = { workspace = true, features = ["test-util"] }
 chrono-tz = "0.10"
 env_logger = { workspace = true }
 serial_test = "3.2.0"
 tempfile = { workspace = true }
-tokio-tungstenite = { workspace = true }
 tower = { version = "0.4", features = ["util"] }
 tiktoken-rs = "0.11.0"
 wiremock = { workspace = true }
@@ -203,6 +208,10 @@ jemalloc = ["tikv-jemallocator"]
 name = "screenpipe"
 path = "src/bin/screenpipe-engine.rs"
 
+[[test]]
+name = "native_multi_monitor"
+harness = false
+
 [[bench]]
 name = "hot_frame_cache"
 harness = false
@@ -248,3 +257,6 @@ objc2-core-wlan = { version = "0.3.2", default-features = false, features = [
 # screenpipe-redact is wired into the engine binary (image-PII
 # reconciliation worker, screenpipe-engine.rs:1571).
 ignored = []
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+xcap = { workspace = true }

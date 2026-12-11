@@ -6,7 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+#[cfg(test)]
 use screenpipe_core::pii_removal::remove_pii;
+use screenpipe_core::pii_removal::PiiRemovalScope;
 use screenpipe_db::{DatabaseManager, NewDiarizationSegment, Speaker, SpeakerEmbeddingMatch};
 use tracing::{debug, error, warn};
 
@@ -15,9 +17,7 @@ use crate::speaker::identify_gate::{
     segment_duration_secs, speaker_identify_decision, SpeakerIdentifyDecision,
 };
 
-use super::{
-    text_utils::longest_common_word_substring, AudioInput, TranscriptionDiarizationSegment,
-};
+use super::{AudioInput, TranscriptionDiarizationSegment};
 
 #[derive(Debug, Clone)]
 pub struct TranscriptionResult {
@@ -34,30 +34,23 @@ pub struct TranscriptionResult {
 }
 
 impl TranscriptionResult {
-    // TODO --optimize
+    /// Remove only a matching suffix/prefix at a verified audio overlap.
+    /// The caller must establish overlapping capture intervals first. Never
+    /// rewrite the previous transcript: it is the retained copy of these words.
     pub fn cleanup_overlap(&mut self, previous_transcript: String) -> Option<(String, String)> {
-        if let Some(transcription) = &self.transcription {
-            let transcription = transcription.to_string();
-            if let Some((prev_idx, cur_idx, match_len)) =
-                longest_common_word_substring(previous_transcript.as_str(), transcription.as_str())
-            {
-                // strip old transcript from prev_idx word pos (keep words before the overlap)
-                let prev_words: Vec<&str> = previous_transcript.split_whitespace().collect();
-                let new_prev = prev_words[..prev_idx].join(" ");
-
-                // strip new transcript AFTER the overlap ends (skip the overlapped portion)
-                let curr_words: Vec<&str> = transcription.split_whitespace().collect();
-                let skip_until = cur_idx + match_len;
-                let new_cur = if skip_until < curr_words.len() {
-                    curr_words[skip_until..].join(" ")
-                } else {
-                    String::new() // Entire current transcript was overlap
-                };
-
-                return Some((new_prev, new_cur));
+        let current = self.transcription.as_ref()?;
+        let previous_words: Vec<&str> = previous_transcript.split_whitespace().collect();
+        let current_words: Vec<&str> = current.split_whitespace().collect();
+        // One or two common words are too weak to establish a speech boundary.
+        for count in (3..=previous_words.len().min(current_words.len())).rev() {
+            let matches = previous_words[previous_words.len() - count..]
+                .iter()
+                .zip(&current_words[..count])
+                .all(|(left, right)| left.eq_ignore_ascii_case(right));
+            if matches {
+                return Some((previous_transcript, current_words[count..].join(" ")));
             }
         }
-
         None
     }
 }
@@ -81,7 +74,7 @@ pub async fn process_transcription_result(
     diarization_mode: &str,
     previous_transcript: Option<String>,
     previous_transcript_id: Option<i64>,
-    use_pii_removal: bool,
+    pii_removal_scope: impl Into<PiiRemovalScope>,
     // Configured data dir. A chunk+transcription insert that exhausts its
     // retries persists an orphaned-chunk marker here for the reconciliation
     // sweep to recover, instead of silently dropping the audio.
@@ -122,13 +115,8 @@ pub async fn process_transcription_result(
         }
     };
 
-    let raw_transcription = result.transcription.clone().unwrap();
-    // Apply PII removal if enabled
-    let transcription = if use_pii_removal {
-        remove_pii(&raw_transcription)
-    } else {
-        raw_transcription
-    };
+    let scope = pii_removal_scope.into();
+    let transcription = scope.redact(result.transcription.as_deref().unwrap());
     let transcription_engine = audio_transcription_engine.to_string();
     let mut chunk_id: Option<i64> = None;
 
@@ -136,11 +124,7 @@ pub async fn process_transcription_result(
     if let Some(id) = previous_transcript_id {
         if let Some(prev_transcript) = previous_transcript {
             // Apply PII removal to previous transcript update as well
-            let sanitized_prev = if use_pii_removal {
-                remove_pii(&prev_transcript)
-            } else {
-                prev_transcript
-            };
+            let sanitized_prev = scope.redact(&prev_transcript);
             match db
                 .update_audio_transcription(id, sanitized_prev.as_str())
                 .await
@@ -190,7 +174,7 @@ pub async fn process_transcription_result(
                     "Inserted audio chunk+transcription for device {} using {}",
                     result.input.device, transcription_engine
                 );
-                let segments = diarization_segments_for_insert(&result, speaker_id);
+                let segments = diarization_segments_for_insert(&result, speaker_id, scope);
                 let provider = result.diarization_provider.as_deref().unwrap_or(
                     if result.speaker_embedding.is_empty() {
                         "none"
@@ -300,6 +284,7 @@ pub async fn process_transcription_result(
 fn diarization_segments_for_insert(
     result: &TranscriptionResult,
     speaker_id: Option<i64>,
+    scope: PiiRemovalScope,
 ) -> Vec<NewDiarizationSegment> {
     if !result.diarization_segments.is_empty() {
         return result
@@ -315,7 +300,11 @@ fn diarization_segments_for_insert(
                 overlap: segment.overlap,
                 metadata: Some(
                     serde_json::json!({
-                        "text": segment.transcription,
+                        "text": if scope == PiiRemovalScope::SecretsOnly {
+                            scope.redact(&segment.transcription)
+                        } else {
+                            segment.transcription.clone()
+                        },
                     })
                     .to_string(),
                 ),
@@ -610,6 +599,69 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].file_path, file_path);
+    }
+
+    #[tokio::test]
+    async fn pii_removal_scope_persists_redacted_transcript() -> anyhow::Result<()> {
+        let db = DatabaseManager::new("sqlite::memory:", Default::default()).await?;
+        let dir = tempfile::tempdir()?;
+        let now = Utc::now();
+        let raw = "Jane Example at jane@example.com, password: sample-password";
+
+        for (scope, expected) in [
+            (
+                PiiRemovalScope::All,
+                "Jane Example at [EMAIL], password: [PASSWORD]",
+            ),
+            (
+                PiiRemovalScope::SecretsOnly,
+                "Jane Example at jane@example.com, password: [PASSWORD]",
+            ),
+            (PiiRemovalScope::Disabled, raw),
+        ] {
+            let path = format!("{}.wav", uuid::Uuid::new_v4());
+            let result = TranscriptionResult {
+                path: path.clone(),
+                input: AudioInput {
+                    data: Arc::new(vec![]),
+                    sample_rate: 16_000,
+                    channels: 1,
+                    device: Arc::new(crate::core::device::AudioDevice::new(
+                        "test-mic (input)".to_string(),
+                        crate::core::device::DeviceType::Input,
+                    )),
+                    capture_timestamp: now.timestamp() as u64,
+                },
+                speaker_embedding: vec![],
+                transcription: Some(raw.to_owned()),
+                timestamp: now.timestamp() as u64,
+                error: None,
+                start_time: 0.0,
+                end_time: 1.0,
+                diarization_provider: None,
+                diarization_segments: Vec::new(),
+            };
+            let inserted = process_transcription_result(
+                &db,
+                result,
+                Arc::new(AudioTranscriptionEngine::WhisperLargeV3Turbo),
+                "background",
+                None,
+                None,
+                scope,
+                dir.path(),
+            )
+            .await?
+            .expect("stored transcript");
+            let rows = db
+                .query_raw_sql(&format!(
+                    "SELECT transcription FROM audio_transcriptions WHERE audio_chunk_id = {}",
+                    inserted.audio_chunk_id,
+                ))
+                .await?;
+            assert_eq!(rows[0]["transcription"], expected);
+        }
+        Ok(())
     }
 
     // SCREENPIPE-CLI-RC: when the chunk+transcription insert exhausts its

@@ -151,6 +151,10 @@ impl OverlaySize {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TranscriptItem {
+    /// Stable feed identity. The window uses this to keep the same utterance
+    /// under the reader when partial text changes or old history rolls away.
+    #[serde(default)]
+    pub id: String,
     pub speaker: String,
     pub text: String,
     /// `"input"` (our mic) or `"output"` (the room). Decides the attribution
@@ -163,6 +167,7 @@ pub struct TranscriptItem {
 /// a frame is always internally consistent — no half-applied update can paint.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct OverlayState {
+    pub simplified_ui: bool,
     pub size: OverlaySize,
     pub anchor: Anchor,
     pub health: Health,
@@ -185,10 +190,21 @@ pub struct OverlayState {
     pub shortcut_timeline: String,
     pub shortcut_search: String,
     pub shortcut_chat: String,
+    pub shortcut_star: String,
     pub shortcut_overlay: String,
 
     pub notification: Option<Notification>,
+    /// Hovering any part of a meeting reminder reveals its tucked occurrences.
+    pub meeting_stack_expanded: bool,
+    /// Eased geometry progress; 0 is tucked and 1 is fully revealed.
+    pub meeting_stack_progress: f32,
+    /// Which meeting card owns the open recording-options menu: 0 is the
+    /// primary card and 1/2 are invited overlap rows.
+    pub meeting_join_menu: Option<u8>,
     pub transcript: Vec<TranscriptItem>,
+    /// Lines between the rendered viewport and the newest transcript item.
+    /// Owned by the native window; caller state replacement must not reset it.
+    pub transcript_scroll_from_latest: usize,
     pub transcript_pinned: bool,
     /// The live meeting, if any. The note button routes by id, so without one
     /// there is nothing to open.
@@ -209,6 +225,7 @@ pub enum Control {
     Brand,
     Search,
     Chat,
+    Star,
     Timeline,
     Audio,
     Settings,
@@ -217,6 +234,19 @@ pub enum Control {
     NotificationAction0,
     NotificationAction1,
     NotificationDismiss,
+    MeetingOverlapAction0,
+    MeetingOverlapAction1,
+    MeetingOverlapAction2,
+    MeetingOverlapAction3,
+    NotificationJoinOptions,
+    NotificationJoinStandard,
+    NotificationJoinHd,
+    MeetingOverlap0JoinOptions,
+    MeetingOverlap0JoinStandard,
+    MeetingOverlap0JoinHd,
+    MeetingOverlap1JoinOptions,
+    MeetingOverlap1JoinStandard,
+    MeetingOverlap1JoinHd,
     TranscriptPin,
     TranscriptOpenNote,
 }
@@ -337,6 +367,7 @@ mod tests {
         };
         assert!(!s.shows_transcript(), "no lines yet");
         s.transcript.push(TranscriptItem {
+            id: "1".into(),
             speaker: "louis".into(),
             text: "hello".into(),
             device_type: "input".into(),

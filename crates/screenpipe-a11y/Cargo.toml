@@ -1,3 +1,6 @@
+# screenpipe — AI that knows everything you've seen, said, or heard
+# https://screenpipe.com
+
 [package]
 name = "screenpipe-a11y"
 version = "0.1.0"
@@ -61,6 +64,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Native Windows APIs - no rdev dependency
+tokio = { workspace = true }
 windows-core = "0.58"
 windows = { workspace = true, features = [
     "implement",
@@ -91,6 +95,7 @@ libc = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true }
 tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
 # Linux debug examples are compiled by `cargo clippy --all-targets` on every
 # developer OS, so keep their D-Bus dependency available outside Linux too.
 zbus = { workspace = true }

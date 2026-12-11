@@ -7,8 +7,8 @@
             "exceptionDomain": "screenpipe.com",
             "provisioningProfile": null,
             "files": {
-                "MacOS/mlx.metallib": "mlx.metallib",
-                "MacOS/libonnxruntime.dylib": "libonnxruntime.dylib"
+                "Resources": "../.localization/macos-resources",
+                ".": "../.macos-sidecars"
             },
             "dmg": {
                 "background": "assets/dmg-background.png"

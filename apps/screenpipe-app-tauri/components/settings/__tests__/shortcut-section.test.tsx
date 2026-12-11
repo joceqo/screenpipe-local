@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
     startAudioShortcut: "Control+Super+A",
     stopAudioShortcut: "Control+Super+Z",
     lockVaultShortcut: "",
+    starSessionShortcut: "Control+Super+B",
   },
 }));
 
@@ -28,7 +29,7 @@ vi.mock("@/lib/hooks/use-platform", () => ({
   usePlatform: () => ({ isMac: true }),
 }));
 vi.mock("@/lib/hooks/use-settings", () => ({
-  createDefaultSettingsObject: () => mocks.settings,
+  createDefaultSettingsObject: () => ({ ...mocks.settings, starSessionShortcut: "Control+Super+B" }),
   useSettings: () => ({
     settings: mocks.settings,
     updateSettings: vi.fn(),
@@ -49,24 +50,31 @@ import ShortcutSection from "@/components/settings/shortcut-section";
 afterEach(() => {
   cleanup();
   mocks.experimentalEnabled = false;
+  mocks.settings.starSessionShortcut = "Control+Super+B";
 });
 
 describe("ShortcutSection experimental rollout", () => {
+  it("allows restoring defaults when only the star shortcut changed", () => {
+    mocks.settings.starSessionShortcut = "CTRL+SUPER+J";
+    render(<ShortcutSection />);
+    expect(screen.getByRole("button", { name: /restore defaults/i })).toBeEnabled();
+  });
+
   it("keeps the stable global-shortcut view for users outside the flag", () => {
     render(<ShortcutSection />);
 
     expect(screen.getByText("Keyboard shortcuts and hotkeys")).toBeVisible();
-    expect(screen.queryByText("in app")).toBeNull();
-    expect(screen.queryByText("next chat tab")).toBeNull();
-    expect(screen.getByText("toggle screenpipe overlay")).toBeVisible();
+    expect(screen.queryByText("In app")).toBeNull();
+    expect(screen.queryByText("Next chat tab")).toBeNull();
+    expect(screen.getByText("Toggle screenpipe overlay")).toBeVisible();
   });
 
   it("shows in-app navigation commands for experimental users", () => {
     mocks.experimentalEnabled = true;
     render(<ShortcutSection />);
 
-    expect(screen.getByText("in-app commands and global hotkeys")).toBeVisible();
-    expect(screen.getByText("in app")).toBeVisible();
-    expect(screen.getByText("next chat tab")).toBeVisible();
+    expect(screen.getByText("In-app commands and global hotkeys")).toBeVisible();
+    expect(screen.getByText("In app")).toBeVisible();
+    expect(screen.getByText("Next chat tab")).toBeVisible();
   });
 });

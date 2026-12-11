@@ -33,6 +33,7 @@ use tokio::time;
 use tracing::{debug, info, warn};
 
 use super::frame_redactor::{redact_frame, FrameRedactionOutcome};
+use super::temporal_memory::TemporalSensitivityMemory;
 use super::{ImageRedactionPolicy, ImageRedactor};
 use crate::DatabaseErrorHook;
 
@@ -71,7 +72,11 @@ impl Default for ImageWorkerConfig {
         Self {
             poll_interval: Duration::from_secs(10),
             idle_between_frames: Duration::from_millis(20),
-            max_cpu_cooldown: Duration::from_secs(60),
+            // Per-frame ceiling (not multi-table batch): CoreML/DirectML offloads
+            // RF-DETR onto ANE/NPU, and capping single-frame cooldown at 5 s (>=720
+            // frames/hr) prevents foreground/capture CPU spikes from stalling both
+            // image and text workers behind a 60 s shared-lane sleep.
+            max_cpu_cooldown: Duration::from_secs(5),
             resource_governor: Some(ResourceGovernor::global()),
             min_age_seconds: 60,
             max_a11y_age_seconds: 5,
@@ -93,11 +98,14 @@ pub struct ImageWorkerStatus {
 
 #[derive(Clone)]
 pub struct ImageWorker {
+    release_db: Option<Arc<screenpipe_db::DatabaseManager>>,
+    release_oldest: Arc<AtomicBool>,
     pool: SqlitePool,
     writer: SqliteWritePool,
     redactor: Arc<dyn ImageRedactor>,
     cfg: ImageWorkerConfig,
     status: Arc<Mutex<ImageWorkerStatus>>,
+    temporal: Arc<Mutex<TemporalSensitivityMemory>>,
     paused: Arc<AtomicBool>,
     database_error_hook: Option<DatabaseErrorHook>,
 }
@@ -115,11 +123,14 @@ impl ImageWorker {
         cfg: ImageWorkerConfig,
     ) -> Self {
         Self {
+            release_db: None,
+            release_oldest: Arc::new(AtomicBool::new(false)),
             pool,
             writer,
             redactor,
             cfg,
             status: Arc::new(Mutex::new(ImageWorkerStatus::default())),
+            temporal: Arc::new(Mutex::new(TemporalSensitivityMemory::default())),
             paused: Arc::new(AtomicBool::new(false)),
             database_error_hook: None,
         }
@@ -129,6 +140,11 @@ impl ImageWorker {
     /// not invoke this hook even when their text happens to mention I/O.
     pub fn with_database_error_hook(mut self, hook: DatabaseErrorHook) -> Self {
         self.database_error_hook = Some(hook);
+        self
+    }
+
+    pub fn with_release_storage(mut self, db: Arc<screenpipe_db::DatabaseManager>) -> Self {
+        self.release_db = Some(db);
         self
     }
 
@@ -188,7 +204,9 @@ impl ImageWorker {
         }
 
         loop {
-            if self.paused.load(Ordering::SeqCst) {
+            if self.paused.load(Ordering::SeqCst)
+                || screenpipe_resource::background_work::is_suspended()
+            {
                 self.set_paused(true).await;
                 if race(time::sleep(self.cfg.poll_interval), shutdown.as_ref())
                     .await
@@ -221,51 +239,44 @@ impl ImageWorker {
                 None => Some(self.process_one().await),
             };
 
-            let nap = match result {
-                None => {
-                    info!("image redact worker: shutdown signal received mid-frame, exiting");
-                    return;
-                }
-                Some(Ok(Some(_))) => {
-                    let worked = work_started.elapsed();
-                    let cpu_sample = cpu_permit.as_ref().map(|permit| {
-                        permit.finish(
+            if result.is_none() {
+                info!("image redact worker: shutdown signal received mid-frame, exiting");
+                return;
+            }
+            // Charge failures and stale publication too, but never hold the
+            // shared CPU lane during an idle poll or retry delay.
+            let worked = work_started.elapsed();
+            let cooldown = cpu_permit
+                .as_ref()
+                .map(|permit| {
+                    permit
+                        .finish(
                             worked,
                             self.cfg.idle_between_frames,
                             self.cfg.max_cpu_cooldown,
                         )
-                    });
-                    let nap = cpu_sample
-                        .map(|sample| sample.cooldown)
-                        .unwrap_or(self.cfg.idle_between_frames);
-                    debug!(
-                        active_cpu_percent =
-                            cpu_sample.and_then(|sample| sample.active_cpu_percent),
-                        idle_cpu_percent = cpu_sample.and_then(|sample| sample.idle_cpu_percent),
-                        worked_ms = worked.as_millis(),
-                        cooldown_ms = nap.as_millis(),
-                        target_cpu_percent = cpu_sample.map(|sample| sample.target_cpu_percent),
-                        "image redact worker: adaptive CPU cooldown"
-                    );
-                    nap
-                }
-                Some(Ok(None)) => {
-                    drop(cpu_permit);
-                    self.cfg.poll_interval
-                }
-                Some(Err(e)) => {
-                    drop(cpu_permit);
+                        .cooldown
+                })
+                .unwrap_or(self.cfg.idle_between_frames);
+            if race(time::sleep(cooldown), shutdown.as_ref())
+                .await
+                .is_none()
+            {
+                return;
+            }
+            drop(cpu_permit);
+            let nap = match result.unwrap() {
+                Ok(Some(_)) => Duration::ZERO,
+                Ok(None) => self.cfg.poll_interval,
+                Err(e) => {
                     crate::notify_database_error(self.database_error_hook.as_ref(), &e);
                     warn!(error = %e, "image reconciliation error; backing off");
-                    let mut s = self.status.lock().await;
-                    s.last_error = Some(e.to_string());
-                    drop(s);
+                    self.status.lock().await.last_error = Some(e.to_string());
                     Duration::from_secs(2)
                 }
             };
 
-            // For successful work, keep `cpu_permit` alive during this sleep
-            // so another background subsystem cannot consume the cooldown.
+            // CPU cooldown was already paid with the permit held above.
             if race(time::sleep(nap), shutdown.as_ref()).await.is_none() {
                 info!("image redact worker: shutdown signal received, exiting");
                 return;
@@ -282,9 +293,23 @@ impl ImageWorker {
     /// `Ok(Some(outcome))` if work was done, `Ok(None)` if the queue
     /// was empty.
     async fn process_one(&self) -> Result<Option<FrameRedactionOutcome>, anyhow::Error> {
-        let row = sqlx::query(
+        if let Some(db) = &self.release_db {
+            if db.release_policy().await?.images {
+                return self.process_release_image(db).await;
+            }
+        }
+        let order = if self.release_oldest.fetch_xor(true, Ordering::SeqCst) {
+            "ASC"
+        } else {
+            "DESC"
+        };
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
-            SELECT f.id, f.name,
+            SELECT f.id,
+                   f.name,
+                   f.app_name,
+                   f.window_name,
+                   CAST(strftime('%s', f.timestamp) AS INTEGER) AS ts_secs,
                    CASE
                      WHEN ctx.id IS NOT NULL
                       AND ABS((julianday(f.timestamp) - julianday(ctx.timestamp)) * 86400.0) <= ?2
@@ -292,18 +317,28 @@ impl ImageWorker {
                       AND f.app_name = ctx.app_name
                       AND f.window_name IS NOT NULL
                       AND f.window_name = ctx.window_name
-                       THEN COALESCE(ctx.accessibility_tree_json, f.accessibility_tree_json)
-                     ELSE f.accessibility_tree_json
+                       THEN ctx.id
+                     ELSE NULL
+                   END AS valid_ctx_id,
+                   CASE
+                     WHEN ctx.id IS NOT NULL
+                      AND ABS((julianday(f.timestamp) - julianday(ctx.timestamp)) * 86400.0) <= ?2
+                      AND f.app_name IS NOT NULL
+                      AND f.app_name = ctx.app_name
+                      AND f.window_name IS NOT NULL
+                      AND f.window_name = ctx.window_name
+                       THEN COALESCE(NULLIF(ctx.accessibility_tree_json, ''), NULLIF(f.accessibility_tree_json, ''))
+                     ELSE NULLIF(f.accessibility_tree_json, '')
                    END AS accessibility_tree_json
               FROM frames f
               LEFT JOIN frames ctx ON ctx.id = f.elements_ref_frame_id
              WHERE f.name IS NOT NULL
                AND f.image_redacted_at IS NULL
                AND ( strftime('%s','now') - CAST(strftime('%s', f.timestamp) AS INTEGER) ) >= ?1
-             ORDER BY f.id DESC
+             ORDER BY f.id {order}
              LIMIT 1
             "#,
-        )
+        )))
         .bind(self.cfg.min_age_seconds)
         .bind(self.cfg.max_a11y_age_seconds)
         .fetch_optional(&self.pool)
@@ -312,7 +347,45 @@ impl ImageWorker {
         let Some(row) = row else { return Ok(None) };
         let id: i64 = row.get("id");
         let name: String = row.get("name");
-        let accessibility_tree_json: Option<String> = row.get("accessibility_tree_json");
+        let app_name: Option<String> = row.get("app_name");
+        let window_name: Option<String> = row.get("window_name");
+        let ts_secs: Option<i64> = row.get("ts_secs");
+        let valid_ctx_id: Option<i64> = row.get("valid_ctx_id");
+        let mut accessibility_tree_json: Option<String> = row.get("accessibility_tree_json");
+
+        // In HybridParquetV1 storage, `frames.accessibility_tree_json` is cleared
+        // to NULL once the frame payload is staged/sealed into `frame_payloads`.
+        // Read `Projection::Detail` from `release_db` so V4 role-fusion and
+        // deterministic password/secret input regions still receive the tree on
+        // personal desktop installs (`release_policy().images == false`).
+        if accessibility_tree_json.as_deref().is_none_or(str::is_empty) {
+            if let Some(db) = &self.release_db {
+                if db.storage_mode() == screenpipe_db::storage::StorageMode::HybridParquetV1 {
+                    let mut lookup_ids = vec![id];
+                    if let Some(ctx_id) = valid_ctx_id {
+                        if ctx_id != id {
+                            lookup_ids.push(ctx_id);
+                        }
+                    }
+                    let payloads = db
+                        .frame_payloads(&lookup_ids, screenpipe_db::storage::Projection::Detail)
+                        .await?;
+                    let from_ctx = valid_ctx_id.and_then(|ctx_id| {
+                        payloads
+                            .get(&ctx_id)
+                            .and_then(|p| p.accessibility_tree_json.as_deref())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
+                    let from_self = payloads
+                        .get(&id)
+                        .and_then(|p| p.accessibility_tree_json.as_deref())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    accessibility_tree_json = from_ctx.or(from_self);
+                }
+            }
+        }
 
         let path = std::path::Path::new(&name);
         if !path.exists() {
@@ -350,18 +423,34 @@ impl ImageWorker {
 
         // RF-DETR always runs. Accessibility is an additive semantic/spatial
         // signal, never a gate that skips image inference.
-        let mut regions = self.redactor.detect(path).await?;
+        let ax_nodes = accessibility_tree_json
+            .as_deref()
+            .map(crate::a11y_context::extract_text_free_ax_nodes)
+            .filter(|nodes| !nodes.is_empty());
+        let mut regions = self
+            .redactor
+            .detect_with_a11y(path, ax_nodes.as_deref())
+            .await?;
+        let (image_width, image_height) = image::image_dimensions(path)
+            .map_err(|e| anyhow::anyhow!("read image dimensions for {}: {e}", path.display()))?;
         if let Some(tree) = accessibility_tree_json.as_deref() {
-            let (image_width, image_height) = image::image_dimensions(path).map_err(|e| {
-                anyhow::anyhow!("read image dimensions for {}: {e}", path.display())
-            })?;
-
             // Parse once and add only deterministic high-confidence fields.
             // Generic inputs remain RF-DETR-confirmed. If text redaction ran
             // first, values it marked `[SECRET]` are also force-masked here.
             let context = crate::a11y_context::A11yContext::parse(tree).unwrap_or_default();
             let a11y_regions = context.forced_image_regions(image_width, image_height);
             crate::a11y_context::merge_image_regions(&mut regions, a11y_regions);
+        }
+        {
+            let mut temporal = self.temporal.lock().await;
+            temporal.apply_and_record(
+                app_name.as_deref(),
+                window_name.as_deref(),
+                ts_secs,
+                (image_width, image_height),
+                &mut regions,
+                &self.cfg.policy,
+            );
         }
         let outcome =
             redact_frame(path, &regions, &self.cfg.policy).map_err(anyhow::Error::from)?;
@@ -375,6 +464,108 @@ impl ImageWorker {
         s.last_error = None;
 
         Ok(Some(outcome))
+    }
+
+    async fn process_release_image(
+        &self,
+        db: &Arc<screenpipe_db::DatabaseManager>,
+    ) -> Result<Option<FrameRedactionOutcome>, anyhow::Error> {
+        for job in db
+            .release_pending_ordered(
+                "image",
+                16,
+                self.cfg.min_age_seconds,
+                self.release_oldest.fetch_xor(true, Ordering::SeqCst),
+            )
+            .await?
+        {
+            let id: i64 = job.id.parse()?;
+            let timestamp = match db.get_frame_timestamp(id).await {
+                Ok(timestamp) => timestamp,
+                // A legacy/malformed value can pass SQLite's age predicate
+                // but fail DateTime decoding. Hold that row for retry without
+                // preventing valid screenshots behind it from progressing.
+                Err(sqlx::Error::ColumnDecode { .. }) => {
+                    db.defer_release(&job).await?;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if timestamp
+                .is_none_or(|at| (chrono::Utc::now() - at).num_seconds() < self.cfg.min_age_seconds)
+            {
+                continue;
+            }
+            let Some(path) = job
+                .values
+                .get("snapshot_path")
+                .and_then(|s| s.as_deref())
+                .filter(|s| !s.is_empty())
+                .or_else(|| job.values.get("name").and_then(|s| s.as_deref()))
+            else {
+                db.defer_release(&job).await?;
+                continue;
+            };
+            let path = std::path::Path::new(path);
+            if !matches!(
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref(),
+                Some("jpg" | "jpeg" | "png" | "webp" | "bmp")
+            ) || !path.is_file()
+            {
+                db.defer_release(&job).await?;
+                continue;
+            }
+            let process = async {
+                let before = tokio::fs::metadata(path).await?;
+                let payloads = db
+                    .frame_payloads(&[id], screenpipe_db::storage::Projection::Detail)
+                    .await?;
+                let tree_json = payloads
+                    .get(&id)
+                    .and_then(|p| p.accessibility_tree_json.as_deref());
+                let ax_nodes = tree_json
+                    .map(crate::a11y_context::extract_text_free_ax_nodes)
+                    .filter(|nodes| !nodes.is_empty());
+                let mut regions = self
+                    .redactor
+                    .detect_with_a11y(path, ax_nodes.as_deref())
+                    .await?;
+                if let Some(tree) = tree_json {
+                    let (width, height) = image::image_dimensions(path)?;
+                    let context = crate::a11y_context::A11yContext::parse(tree).unwrap_or_default();
+                    crate::a11y_context::merge_image_regions(
+                        &mut regions,
+                        context.forced_image_regions(width, height),
+                    );
+                }
+                let after = tokio::fs::metadata(path).await?;
+                if before.len() != after.len() || before.modified()? != after.modified()? {
+                    anyhow::bail!("image changed during privacy processing");
+                }
+                let outcome = redact_frame(path, &regions, &self.cfg.policy)?;
+                if !db.publish_image_release(&job).await? {
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                let mut status = self.status.lock().await;
+                status.frames_redacted_total += 1;
+                status.regions_redacted_total += outcome.regions_redacted as u64;
+                status.last_redacted_at = Some(chrono::Utc::now());
+                status.last_error = None;
+                Ok(Some(outcome))
+            }
+            .await;
+            match process {
+                Ok(outcome) => return Ok(outcome),
+                Err(error) => {
+                    db.defer_release(&job).await?;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn mark_redacted(&self, frame_id: i64) -> Result<(), sqlx::Error> {
@@ -427,6 +618,130 @@ mod tests {
         .await
         .unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn background_image_history_progresses_while_new_frames_arrive() {
+        let pool = setup().await;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("image.png");
+        white_test_image(&path);
+        sqlx::query("INSERT INTO frames(id,timestamp,name) VALUES(1,'2020-01-01',?)")
+            .bind(path.to_str().unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let worker = ImageWorker::new(pool.clone(), Arc::new(StubRedactor), Default::default());
+        for id in 2..=5 {
+            sqlx::query("INSERT INTO frames(id,timestamp,name) VALUES(?,'2020-01-02',?)")
+                .bind(id)
+                .bind(path.to_str().unwrap())
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(worker.process_one().await.unwrap().is_some());
+        }
+        let done: bool =
+            sqlx::query_scalar("SELECT image_redacted_at IS NOT NULL FROM frames WHERE id=1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(done, "new images starved historical background processing");
+    }
+
+    #[tokio::test]
+    async fn empty_image_queue_releases_cpu_lane_before_idle_poll() {
+        let pool = setup().await;
+        let governor = ResourceGovernor::new(Default::default());
+        let initial = governor.acquire_background_cpu().await;
+        let worker = ImageWorker::new(
+            pool,
+            Arc::new(StubRedactor),
+            ImageWorkerConfig {
+                poll_interval: Duration::from_secs(10),
+                max_cpu_cooldown: Duration::from_millis(20),
+                idle_between_frames: Duration::ZERO,
+                resource_governor: Some(governor.clone()),
+                ..Default::default()
+            },
+        );
+        let shutdown = Arc::new(Notify::new());
+        let monitor = worker.clone();
+        let task = worker.spawn_with_shutdown(shutdown.clone());
+        while !monitor.status().await.running {
+            tokio::task::yield_now().await;
+        }
+        // The worker is queued behind our initial permit. A later background
+        // task must acquire promptly after the empty lookup, not after 10s.
+        tokio::task::yield_now().await;
+        drop(initial);
+        let next =
+            tokio::time::timeout(Duration::from_secs(1), governor.acquire_background_cpu()).await;
+        shutdown.notify_one();
+        task.await.unwrap();
+        assert!(
+            next.is_ok(),
+            "idle image worker held the shared lane during polling"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_image_timestamp_does_not_starve_valid_work() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            screenpipe_db::DatabaseManager::new(
+                root.path().join("db.sqlite").to_str().unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        db.configure_release(&screenpipe_db::privacy_release::ReleasePolicy {
+            identity: "test:image-timestamp".into(),
+            text: false,
+            images: true,
+        })
+        .await
+        .unwrap();
+        let bad = root.path().join("bad.png");
+        let good = root.path().join("good.png");
+        white_test_image(&bad);
+        white_test_image(&good);
+        for (id, timestamp, path) in [(1, "2020-01-01", &bad), (2, "2020-01-01T00:00:00Z", &good)] {
+            let mut tx = db.begin_immediate_with_retry().await.unwrap();
+            sqlx::query("INSERT INTO frames(id,timestamp,name) VALUES(?,?,?)")
+                .bind(id)
+                .bind(timestamp)
+                .bind(path.to_str().unwrap())
+                .execute(&mut **tx.conn())
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let worker = ImageWorker::new_with_writer(
+            db.pool.clone(),
+            db.coordinated_writer(),
+            Arc::new(StubRedactor),
+            ImageWorkerConfig::default(),
+        )
+        .with_release_storage(db.clone());
+        worker.release_oldest.store(true, Ordering::SeqCst);
+        assert!(worker.process_release_image(&db).await.unwrap().is_some());
+        assert!(!db.release_ready("image", "1").await.unwrap());
+        assert!(db.release_ready("image", "2").await.unwrap());
+        let attempts: i64 = sqlx::query_scalar(
+            "SELECT attempts FROM _privacy_release WHERE kind='image' AND id='1'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(attempts, 1);
+        db.execute_raw_sql_write("UPDATE frames SET timestamp='2020-01-01T00:00:00Z' WHERE id=1")
+            .await
+            .unwrap();
+        assert!(worker.process_release_image(&db).await.unwrap().is_some());
+        assert!(db.release_ready("image", "1").await.unwrap());
+        db.close().await;
     }
 
     /// Stub redactor — flags one region per frame.
@@ -704,5 +1019,144 @@ mod tests {
             .unwrap();
         let when: Option<i64> = row.get(0);
         assert!(when.is_some(), "must mark redacted_at to skip");
+    }
+
+    struct CapturingA11yDetector {
+        captured: tokio::sync::Mutex<Option<Vec<crate::a11y_context::AxNode>>>,
+    }
+
+    #[async_trait]
+    impl ImageRedactor for CapturingA11yDetector {
+        fn name(&self) -> &str {
+            "capturing-a11y"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        async fn detect(&self, _path: &Path) -> Result<Vec<ImageRegion>, RedactError> {
+            panic!("worker must call detect_with_a11y");
+        }
+        async fn detect_with_a11y(
+            &self,
+            _path: &Path,
+            ax_nodes: Option<&[crate::a11y_context::AxNode]>,
+        ) -> Result<Vec<ImageRegion>, RedactError> {
+            *self.captured.lock().await = ax_nodes.map(|s| s.to_vec());
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forwards_text_free_ax_nodes_into_redactor() {
+        let pool = setup().await;
+        let dir = tempfile::tempdir().unwrap();
+        let image_path = dir.path().join("frame.png");
+        white_test_image(&image_path);
+        let tree = r#"[
+          {"role":"AXToolbar","depth":1,"bounds":{"left":0.0,"top":0.0,"width":1.0,"height":0.08}},
+          {"role":"AXButton","depth":2,"text":"SCR-1183","bounds":{"left":0.1,"top":0.02,"width":0.1,"height":0.04}}
+        ]"#;
+        sqlx::query(
+            "INSERT INTO frames (id, timestamp, name, app_name, window_name, accessibility_tree_json) VALUES (1, datetime('now','-1 hour'), ?1, 'Linear', 'Board', ?2)",
+        )
+        .bind(image_path.to_string_lossy().into_owned())
+        .bind(tree)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let detector = Arc::new(CapturingA11yDetector {
+            captured: tokio::sync::Mutex::new(None),
+        });
+        let worker = ImageWorker::new(
+            pool,
+            detector.clone(),
+            ImageWorkerConfig {
+                min_age_seconds: 0,
+                resource_governor: None,
+                ..Default::default()
+            },
+        );
+        let _ = worker.process_one().await.unwrap().unwrap();
+        let captured = detector
+            .captured
+            .lock()
+            .await
+            .clone()
+            .expect("ax_nodes passed");
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[1].role, "AXButton");
+        assert_eq!(captured[1].landmark, "toolbar");
+        let json = serde_json::to_string(&captured).unwrap();
+        assert!(!json.contains("SCR-1183"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_sealed_frame_forwards_ax_nodes_and_forced_regions_when_sql_column_is_null() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            screenpipe_db::DatabaseManager::new_hybrid(
+                root.path(),
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let image_path = root.path().join("sealed_frame.png");
+        white_test_image(&image_path);
+        let tree = r#"[
+          {"role":"AXWindow","depth":0,"bounds":{"left":0.0,"top":0.0,"width":1.0,"height":1.0}},
+          {"role":"AXSecureTextField","depth":1,"is_password":true,"bounds":{"left":0.1,"top":0.1,"width":0.5,"height":0.2}}
+        ]"#;
+        db.execute_raw_sql_write(&format!(
+            "INSERT INTO frames (id, timestamp, name, snapshot_path, app_name, window_name, accessibility_tree_json) \
+             VALUES (1, '2026-09-11T00:00:00Z', '{p}', '{p}', 'Notion Calendar', 'Week', '{tree}')",
+            p = image_path.display()
+        ))
+        .await
+        .unwrap();
+        db.seal_frame_payloads().await.unwrap();
+
+        let sql_col: Option<String> =
+            sqlx::query_scalar("SELECT accessibility_tree_json FROM frames WHERE id = 1")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(
+            sql_col.is_none(),
+            "sealing hybrid payload clears frames.accessibility_tree_json to NULL"
+        );
+
+        let detector = Arc::new(CapturingA11yDetector {
+            captured: tokio::sync::Mutex::new(None),
+        });
+        let worker = ImageWorker::new_with_writer(
+            db.pool.clone(),
+            db.coordinated_writer(),
+            detector.clone(),
+            ImageWorkerConfig {
+                min_age_seconds: 0,
+                resource_governor: None,
+                ..Default::default()
+            },
+        )
+        .with_release_storage(Arc::clone(&db));
+
+        let outcome = worker.process_one().await.unwrap().unwrap();
+        let captured = detector
+            .captured
+            .lock()
+            .await
+            .clone()
+            .expect("ax_nodes loaded from hybrid frame_payloads");
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[1].role, "AXSecureTextField");
+        assert!(captured[1].is_password);
+        assert_eq!(
+            outcome.regions_redacted, 1,
+            "forced password region from sealed payload must be masked"
+        );
+        db.close().await;
     }
 }

@@ -22,7 +22,9 @@ import {
   IntegrationInfo,
 } from "@/components/settings/connections-section";
 import { ComposioCard } from "@/components/settings/composio-card";
+import { ImapCard } from "@/components/settings/imap-card";
 import { localFetch } from "@/lib/api";
+import { readImapAccounts } from "@/lib/imap-accounts";
 import {
   COMPOSIO_CONNECTIONS,
   composioStatusToMap,
@@ -37,6 +39,8 @@ import {
   pipeConnectionInstanceName,
   pipeConnectionLookupKey,
 } from "@/lib/pipe-connections";
+import { useGT } from "gt-react";
+
 
 interface PostInstallConnectionsModalProps {
   open: boolean;
@@ -101,12 +105,15 @@ export function PostInstallConnectionsModal({
   connections,
   onConnectionRemoved,
 }: PostInstallConnectionsModalProps) {
+
+  const ui = useGT();
   const { settings } = useSettings();
   const composioToken = settings.user?.token;
   const [statuses, setStatuses] = useState<Record<string, ConnectionStatus>>({});
   const [expanded, setExpanded] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [removingConnection, setRemovingConnection] = useState<string | null>(null);
+  const [imapRevision, setImapRevision] = useState(0);
 
   useEffect(() => {
     if (!open || connections.length === 0) return;
@@ -121,12 +128,16 @@ export function PostInstallConnectionsModal({
             (connection) => connection.id === baseId
           );
         });
-        const [res, mcpRes, composioStatus] = await Promise.all([
+        const needsImap = connections.some((id) => pipeConnectionLookupKey(id) === "imap");
+        const [res, mcpRes, composioStatus, imapAccounts] = await Promise.all([
           localFetch("/connections"),
           localFetch("/mcp-servers").catch(() => null),
           needsComposio && composioToken
             ? fetchComposioStatus(composioToken)
             : Promise.resolve(null),
+          needsImap
+            ? localFetch("/connections/imap/instances").then(readImapAccounts).catch(() => [])
+            : Promise.resolve([]),
         ]);
         const data = await res.json();
         const integrations: IntegrationInfo[] = data.data || [];
@@ -191,6 +202,19 @@ export function PostInstallConnectionsModal({
 
           const integration = integrations.find((i) => i.id === baseId) || null;
 
+          if (baseId === "imap") {
+            const account = imapAccounts.find((item) => item.instance === instanceName);
+            newStatuses[connId] = {
+              integration,
+              configured: !!account,
+              loading: false,
+              kind: "connection",
+              displayName: account?.username || (instanceName ? "Disconnected email account" : "Default email inbox"),
+              instanceName: account?.server || null,
+            };
+            continue;
+          }
+
           let configured = integration?.connected ?? false;
 
           // for non-OAuth named instances, check the specific instance status
@@ -237,7 +261,7 @@ export function PostInstallConnectionsModal({
     };
 
     init();
-  }, [open, connections, composioToken]);
+  }, [open, connections, composioToken, imapRevision]);
 
   const handleSaved = (connId: string) => {
     setStatuses((prev) => ({
@@ -336,18 +360,18 @@ export function PostInstallConnectionsModal({
       <DialogContent className="max-w-lg max-h-[80vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="text-sm">
-            set up connections for &quot;{pipeName}&quot;
+            Set up connections for &quot;{pipeName}&quot;
           </DialogTitle>
           <DialogDescription className="text-xs">
-            this scheduled task requires the following connections to work properly.
-            configure them now or skip and set them up later in settings.
+            This scheduled task requires the following connections to work properly.
+            Configure them now or skip and set them up later in settings.
           </DialogDescription>
         </DialogHeader>
 
         {loading ? (
           <div className="flex items-center gap-2 py-6 justify-center text-xs text-muted-foreground">
             <Loader2 className="h-3 w-3 animate-spin" />
-            loading connections...
+            Loading connections...
           </div>
         ) : (
           <div className="space-y-2 my-2">
@@ -415,7 +439,23 @@ export function PostInstallConnectionsModal({
                     )}
                   </button>
 
-                  {isExpanded && integration && integration.fields.length > 0 && (
+                  {isExpanded && integration?.id === "imap" && (
+                    <div className="px-3 pb-3 border-t border-border pt-3 space-y-2">
+                      <ImapCard onChanged={() => setImapRevision((revision) => revision + 1)} />
+                      {!status?.configured && onConnectionRemoved && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={removingConnection === connId}
+                          onClick={() => void removeConnectionFromPipe(connId)}
+                        >
+                          {ui("Remove from scheduled task")}
+                        </Button>
+                      )}
+                    </div>
+                  )}
+
+                  {isExpanded && integration && integration.id !== "imap" && integration.fields.length > 0 && (
                     <div className="px-3 pb-3 border-t border-border pt-3">
                       <ConnectionCredentialForm
                         integrationId={integration.id}
@@ -431,28 +471,28 @@ export function PostInstallConnectionsModal({
                       {status?.missingReason === "deleted_mcp" ? (
                         <>
                           <p className="text-xs text-muted-foreground">
-                            this MCP server was deleted or is no longer available.
-                            remove it from this scheduled task or add a new MCP server from the dropdown.
+                            This MCP server was deleted or is no longer available.
+                            Remove it from this scheduled task or add a new MCP server from the dropdown.
                           </p>
                           {status.serverId && (
                             <p className="text-[10px] text-muted-foreground font-mono">
-                              id: {status.serverId}
+                              ID: {status.serverId}
                             </p>
                           )}
                         </>
                       ) : status?.missingReason === "disabled_mcp" ? (
                         <p className="text-xs text-muted-foreground">
-                          this MCP server is disabled. enable it in custom MCP
+                          This MCP server is disabled. Enable it in custom MCP
                           settings or remove it from this scheduled task.
                         </p>
                       ) : status?.missingReason === "unknown_mcp" ? (
                         <p className="text-xs text-muted-foreground">
-                          MCP server status could not be loaded. try again or
+                          MCP server status could not be loaded. Try again or
                           manage custom MCP servers in settings.
                         </p>
                       ) : (
                         <p className="text-xs text-muted-foreground">
-                          custom MCP servers are configured once, then selected by scheduled tasks.
+                          Custom MCP servers are configured once, then selected by scheduled tasks.
                         </p>
                       )}
                       <div className="flex flex-wrap gap-2">
@@ -467,10 +507,10 @@ export function PostInstallConnectionsModal({
                             {removingConnection === connId ? (
                               <>
                                 <Loader2 className="h-3 w-3 animate-spin mr-1" />
-                                removing...
+                                Removing...
                               </>
                             ) : (
-                              "remove from scheduled task"
+                              ui("Remove from scheduled task")
                             )}
                           </Button>
                         )}
@@ -481,7 +521,7 @@ export function PostInstallConnectionsModal({
                           onClick={openCustomMcpSettings}
                         >
                           <ExternalLink className="h-3 w-3" />
-                          manage MCP servers
+                          Manage MCP servers
                         </Button>
                       </div>
                     </div>
@@ -509,10 +549,10 @@ export function PostInstallConnectionsModal({
                         {status?.loading ? (
                           <>
                             <Loader2 className="h-3 w-3 animate-spin mr-1" />
-                            connecting...
+                            Connecting...
                           </>
                         ) : (
-                          <>connect with {integration.name}</>
+                          <>Connect with {integration.name}</>
                         )}
                       </Button>
                     </div>
@@ -521,8 +561,8 @@ export function PostInstallConnectionsModal({
                   {isExpanded && integration && !integration.is_oauth && integration.fields.length === 0 && (
                     <div className="px-3 pb-3 border-t border-border pt-3">
                       <p className="text-xs text-muted-foreground">
-                        connect {integration.name} in{" "}
-                        <strong>settings &gt; connections</strong> then come back here.
+                        Connect {integration.name} in{" "}
+                        <strong>Settings &gt; connections</strong> then come back here.
                       </p>
                     </div>
                   )}
@@ -530,7 +570,7 @@ export function PostInstallConnectionsModal({
                   {isExpanded && !integration && !isMcp && !isComposio && (
                     <div className="px-3 pb-3 border-t border-border pt-3">
                       <p className="text-xs text-muted-foreground">
-                        connection &quot;{connId}&quot; is not available. it
+                        Connection &quot;{connId}&quot; is not available. It
                         may need to be configured manually in settings &gt;
                         connections.
                       </p>
@@ -549,7 +589,7 @@ export function PostInstallConnectionsModal({
             className="text-xs"
             onClick={() => onOpenChange(false)}
           >
-            skip
+            Skip
           </Button>
           <Button
             size="sm"
@@ -557,7 +597,7 @@ export function PostInstallConnectionsModal({
             onClick={() => onOpenChange(false)}
             disabled={!allConfigured && false}
           >
-            {allConfigured ? "done" : "done"}
+            {allConfigured ? ui("Done") : ui("Done")}
           </Button>
         </DialogFooter>
       </DialogContent>

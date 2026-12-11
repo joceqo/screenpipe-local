@@ -19,7 +19,6 @@ import type {
   ConversationKind,
   PipeContext,
 } from "@/lib/hooks/use-settings";
-import { deleteCachedBrowserState } from "@/lib/browser-state-cache";
 import { commands } from "@/lib/utils/tauri";
 import {
   CHAT_PROCESSING_PLACEHOLDER,
@@ -30,6 +29,7 @@ import {
 } from "@/lib/chat-dedup";
 import { mergeConversations } from "@/lib/chat-merge";
 import { isEphemeralSideConversationNamespaceId } from "@/lib/chat/ephemeral-side-conversation";
+import { normalizeImportedCodexConversation } from "@/lib/chat/external-chat-parser";
 
 // Cap on how many (most-recent) conversation files a content search will open
 // and scan. Title matches are cheap over the full ordered list; only the
@@ -67,6 +67,8 @@ export interface ConversationListOptions {
   offset?: number;
   /** Preserve hidden rows unless a caller is rendering normal user-facing lists. */
   includeHidden?: boolean;
+  /** Legacy imports remain in History and in explicitly pinned or archived lists. */
+  excludeImportedRecents?: boolean;
   /** Only return hidden rows (for the archived tab). Storage-level filter so
    *  pagination offsets line up — post-filtering in JS would skew the page size. */
   hiddenOnly?: boolean;
@@ -218,8 +220,9 @@ async function persistWithMerge(conv: ChatConversation): Promise<void> {
 
   // Conflict: someone else wrote this conversation after we loaded it. Keep
   // both sides' work instead of letting the last rename win.
-  const resolved =
-    disk && diskRev > baseRev ? mergeConversations(disk, conv) : conv;
+  const resolved = normalizeImportedCodexConversation(
+    disk && diskRev > baseRev ? mergeConversations(disk, conv) : conv,
+  );
 
   await writeConversationFile({ ...resolved, rev: Math.max(diskRev, baseRev) + 1 });
 }
@@ -287,7 +290,7 @@ export async function loadConversationFile(
   try {
     if (!(await exists(filePath))) return null;
     const text = await readTextFile(filePath);
-    return JSON.parse(text) as ChatConversation;
+    return normalizeImportedCodexConversation(JSON.parse(text) as ChatConversation);
   } catch {
     return null;
   }
@@ -305,7 +308,6 @@ export async function deleteConversationFile(id: string): Promise<void> {
   } catch {
     // ignore
   } finally {
-    deleteCachedBrowserState(id);
   }
 }
 
@@ -367,12 +369,7 @@ export interface ConversationMeta {
    *  the model selection when switching between chats. */
   presetId?: string;
   /** Provenance for a local Codex or Claude conversation copied into screenpipe. */
-  importedFrom?: {
-    source: "claude-code" | "codex";
-    sourceId: string;
-    importedAt: number;
-    harness?: AgentHarness;
-  };
+  importedFrom?: ChatConversation["importedFrom"];
 }
 
 interface ConversationEntry {
@@ -474,6 +471,9 @@ export function conversationMetaFromJson(conv: any): ConversationMeta | null {
   if (!conv || typeof conv.id !== "string") return null;
   if (isEphemeralSideConversationNamespaceId(conv.id)) return null;
 
+  // Saved imports can outlive the provider discovery window or its source
+  // file. Normalize when history is read; a later normal save persists it.
+  conv = normalizeImportedCodexConversation(conv);
   const messages = Array.isArray(conv.messages) ? conv.messages : [];
   let newestUserMessageAt: number | undefined;
   for (const m of messages) {
@@ -531,6 +531,9 @@ function matchesConversationOptions(
   meta: ConversationMeta,
   options: ConversationListOptions
 ): boolean {
+  if (options.excludeImportedRecents && meta.importedFrom && !meta.pinned && !meta.hidden) {
+    return false;
+  }
   if (options.hiddenOnly === true && !meta.hidden) return false;
   if (options.hiddenOnly !== true && options.includeHidden === false && meta.hidden) {
     return false;
@@ -664,7 +667,7 @@ export async function listConversations(
       }
       candidates.push({
         meta,
-        key: conversationDedupIdentity(conv),
+        key: meta.dedupKey ?? null,
         hasCompletedReply: conversationHasCompletedReply(conv),
       });
       if (limit != null && candidates.length >= limit) break;
@@ -746,7 +749,7 @@ export async function searchConversations(
       const text = await readTextFile(entry.path);
       if (!text.toLowerCase().includes(q)) continue;
 
-      const conv = JSON.parse(text) as ChatConversation;
+      const conv = normalizeImportedCodexConversation(JSON.parse(text) as ChatConversation);
       const meta = conversationMetaFromJson(conv);
       if (!meta || !matchesConversationOptions(meta, options)) continue;
       if (!conversationMatchesQuery(conv, q)) continue;
@@ -756,7 +759,7 @@ export async function searchConversations(
       }
       candidates.push({
         meta,
-        key: conversationDedupIdentity(conv),
+        key: meta.dedupKey ?? null,
         hasCompletedReply: conversationHasCompletedReply(conv),
       });
       if (limit != null && candidates.length >= limit) break;
@@ -782,7 +785,7 @@ export async function searchConversations(
  */
 export async function updateConversationFlags(
   id: string,
-  patch: Partial<Pick<ChatConversation, "pinned" | "hidden" | "title" | "titleSource" | "browserState" | "lastViewedAt" | "sidebarGroup">>
+  patch: Partial<Pick<ChatConversation, "pinned" | "hidden" | "title" | "titleSource" | "browserState" | "lastViewedAt" | "sidebarGroup" | "presetId">>
 ): Promise<void> {
   if (isEphemeralSideConversationNamespaceId(id)) return;
   // The read MUST happen inside the lock. Loading first and saving second was
@@ -801,6 +804,21 @@ export async function updateConversationFlags(
     await notifySaveFailure(e);
     throw e;
   }
+}
+
+// Check the current selection inside the write lock so deleting a preset
+// cannot overwrite a newer model choice made while dependencies were scanned.
+export async function reassignConversationPreset(
+  id: string,
+  removedIds: ReadonlySet<string>,
+  replacementId: string,
+): Promise<void> {
+  if (isEphemeralSideConversationNamespaceId(id)) return;
+  await withConversationLock(id, async () => {
+    const conv = await loadConversationFile(id);
+    if (!conv?.presetId || !removedIds.has(conv.presetId)) return;
+    await persistWithMerge({ ...conv, presetId: replacementId });
+  });
 }
 
 export async function loadAllConversations(

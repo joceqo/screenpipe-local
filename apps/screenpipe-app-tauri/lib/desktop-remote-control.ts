@@ -15,7 +15,7 @@ export const BOOLEAN_REMOTE_CONTROL_DEFINITIONS = {
   semanticContext: {
     flagKey: "semantic-context-control",
     settingKey: "enableSemanticContext",
-    shippedDefault: false,
+    shippedDefault: true,
   },
   coreAudioSystemAudio: {
     flagKey: "coreaudio-system-audio-control",
@@ -25,7 +25,7 @@ export const BOOLEAN_REMOTE_CONTROL_DEFINITIONS = {
   smartRecording: {
     flagKey: "smart-recording-control",
     settingKey: "experimentalMeetingPiggyback",
-    shippedDefault: false,
+    shippedDefault: true,
   },
   filterMusic: {
     flagKey: "music-filter-control",
@@ -144,7 +144,7 @@ export const LOCAL_DESKTOP_REMOTE_POLICY: DesktopRemotePolicySnapshot = {
 
 export const NEW_INSTALL_REMOTE_CONTROL_PREFERENCES: DesktopRemotePreferences =
   {
-    semanticContext: null,
+    semanticContext: true,
     coreAudioSystemAudio: null,
     smartRecording: null,
     filterMusic: null,
@@ -404,6 +404,10 @@ export function resolveBooleanRemoteControlValue(
   platform?: string,
   managedValue?: boolean,
 ): boolean {
+  // Meeting capture is automatic. Legacy preferences, managed opt-outs and
+  // old rollout defaults must not strand existing installs on the old path.
+  // Keep the emergency kill switch available for a backend incident.
+  if (control === "smartRecording") return !policy.forceDisabled;
   const definition = BOOLEAN_REMOTE_CONTROL_DEFINITIONS[
     control
   ] as BooleanRemoteControlDefinition;
@@ -465,19 +469,13 @@ export function normalizeDesktopRemotePreferences(
   settings: RemoteControllableSettings,
 ): DesktopRemotePreferences {
   const current = settings.remoteControlPreferences;
-  const legacySemanticPreference = settings.semanticContextPreference;
   return {
-    semanticContext: validBooleanPreference(current?.semanticContext)
-      ? current.semanticContext
-      : validBooleanPreference(legacySemanticPreference)
-        ? legacySemanticPreference
-        : Boolean(settings.enableSemanticContext ?? false),
+    // Structured app context is built in, including for former opt-outs.
+    semanticContext: true,
     coreAudioSystemAudio: validBooleanPreference(current?.coreAudioSystemAudio)
       ? current.coreAudioSystemAudio
       : Boolean(settings.experimentalCoreaudioSystemAudio ?? true),
-    smartRecording: validBooleanPreference(current?.smartRecording)
-      ? current.smartRecording
-      : Boolean(settings.experimentalMeetingPiggyback ?? false),
+    smartRecording: null,
     filterMusic: validBooleanPreference(current?.filterMusic)
       ? current.filterMusic
       : Boolean(settings.filterMusic ?? true),
@@ -563,13 +561,8 @@ export function buildDesktopRemoteControlPatch(
   const preferences = normalizeDesktopRemotePreferences(settings);
   const managed = settings.enterpriseManagedSettings ?? {};
   const effective = {
-    semanticContext: resolveBooleanRemoteControlValue(
-      "semanticContext",
-      preferences.semanticContext,
-      booleanPolicyOf(policy, "semanticContext"),
-      settings.platform,
-      parseManagedBoolean(managed.enableSemanticContext),
-    ),
+    // Only the emergency shutoff can disable built-in app context.
+    semanticContext: !booleanPolicyOf(policy, "semanticContext").forceDisabled,
     coreAudioSystemAudio: resolveBooleanRemoteControlValue(
       "coreAudioSystemAudio",
       preferences.coreAudioSystemAudio,

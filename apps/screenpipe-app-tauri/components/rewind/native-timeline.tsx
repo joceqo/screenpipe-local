@@ -36,7 +36,12 @@ import {
 import { TimelineDailySummary } from "@/components/rewind/timeline/daily-summary";
 import { showChatWithPrefill } from "@/lib/chat-utils";
 import { useTimelineStore } from "@/lib/hooks/use-timeline-store";
+import { clearTimelineCache } from "@/lib/hooks/use-timeline-cache";
+import { clearTextCache } from "@/lib/hooks/use-frame-text-data";
 import { toast } from "@/components/ui/use-toast";
+import { useGT } from "gt-react";
+import { LoaderCircle } from "lucide-react";
+
 
 export interface NativeTimelineSelectionContext {
   start: string;
@@ -50,6 +55,15 @@ export interface NativeTimelineSelectionContext {
 export interface NativeTimelineExportSelection {
   start: string;
   end: string;
+}
+
+/** Outcome of a range deletion the Swift timeline performed itself. */
+export interface NativeTimelineDeleteRangeResult {
+  start: string;
+  end: string;
+  framesDeleted: number;
+  audioTranscriptionsDeleted: number;
+  error?: string;
 }
 
 export interface NativeTimelineDailySummaryRequest {
@@ -159,6 +173,8 @@ export function NativeTimelineBridge({
   onReturnToActivity?: () => void;
   onToggleSidebar?: () => void;
 } = {}) {
+
+  const ui = useGT();
   const [dailySummaryRequest, setDailySummaryRequest] = useState<{
     date: Date;
     id: number;
@@ -219,11 +235,39 @@ export function NativeTimelineBridge({
             });
         },
       ),
+      listen<NativeTimelineDeleteRangeResult>(
+        "timeline-delete-range",
+        (event) => {
+          const result = event.payload;
+          if (result.error) {
+            toast({
+              variant: "destructive",
+              title: ui("deletion failed"),
+              description: result.error,
+            });
+            return;
+          }
+          toast({
+            title: ui("deleted"),
+            description: ui("removed {value1} frames, {value2} audio segments", { value1: result.framesDeleted, value2: result.audioTranscriptionsDeleted }),
+          });
+          // The React timeline shares these caches; a stale entry would
+          // resurrect deleted frames the next time it mounts.
+          clearTextCache();
+          void clearTimelineCache();
+          posthog.capture("timeline_range_deleted", {
+            duration_ms:
+              new Date(result.end).getTime() - new Date(result.start).getTime(),
+            frames_deleted: result.framesDeleted,
+            native_timeline: true,
+          });
+        },
+      ),
       listen<NativeTimelineExportSelection>(
         "timeline-export-video-selection",
         (event) => {
           const selection = event.payload;
-          toast({ title: "exporting selected timeline…" });
+          toast({ title: ui("Exporting selected timeline…") });
           void localFetch("/export", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -244,8 +288,8 @@ export function NativeTimelineBridge({
               const outputPath = String(result.output_path || "");
               if (outputPath) await revealItemInDir(outputPath);
               toast({
-                title: "timeline video exported",
-                description: outputPath || "Saved in screenpipe exports.",
+                title: ui("Timeline video exported"),
+                description: outputPath || ui("Saved in screenpipe exports."),
               });
               posthog.capture("timeline_selection_exported", {
                 selection_duration_ms:
@@ -261,9 +305,9 @@ export function NativeTimelineBridge({
               );
               toast({
                 variant: "destructive",
-                title: "timeline export failed",
+                title: ui("Timeline export failed"),
                 description:
-                  error instanceof Error ? error.message : "Try again.",
+                  error instanceof Error ? error.message : ui("Try again."),
               });
             });
         },
@@ -289,23 +333,37 @@ export function NativeTimelineBridge({
   );
 }
 
+function TimelineLoading({ waitingForRecorder = false }: { waitingForRecorder?: boolean }) {
+  const ui = useGT();
+  return (
+    <div className="flex h-full min-h-0 items-center justify-center bg-background px-6">
+      <div role="status" className="flex max-w-sm flex-col items-center gap-3 text-center">
+        <LoaderCircle className="size-5 text-muted-foreground motion-safe:animate-spin" aria-hidden="true" />
+        <div>
+          <p className="text-sm font-medium">{waitingForRecorder ? ui("Waiting for Screenpipe…") : ui("Loading Timeline…")}</p>
+          {waitingForRecorder && <p className="mt-1 text-sm text-muted-foreground">{ui("Timeline will load automatically when Screenpipe is ready.")}</p>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /**
  * Reserves the timeline's area and keeps the native window pinned to it.
- *
- * Renders `fallback` instead where the native timeline cannot run — a
- * non-macOS host, or a build whose Swift library was stubbed out — so the
- * section is never blank.
+ * Uses the React timeline on hosts where the native child cannot attach.
  */
 export function NativeTimeline({
   fallback,
   transparentHost = false,
   closeOnEscape = false,
   showActivityReturn = false,
+  waitingForRecorder = false,
 }: {
   fallback: React.ReactNode;
   transparentHost?: boolean;
   closeOnEscape?: boolean;
   showActivityReturn?: boolean;
+  waitingForRecorder?: boolean;
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [available, setAvailable] = useState<boolean | null>(null);
@@ -314,6 +372,7 @@ export function NativeTimeline({
   // that gap permanently pointed Swift at 3030 in isolated dev/E2E builds,
   // even after the webview learned the real port.
   const [apiReady, setApiReady] = useState(false);
+  const showStartup = waitingForRecorder && !apiReady;
   // Null while the first attach is in flight. A failed attach leaves a
   // transparent hole where the timeline should be, which reads as a blank
   // screen, so the React one takes over instead.
@@ -384,6 +443,7 @@ export function NativeTimeline({
   }, []);
 
   useEffect(() => {
+    if (showStartup || apiReady) return;
     let cancelled = false;
     void ensureApiReady().then(() => {
       if (!cancelled) setApiReady(true);
@@ -391,7 +451,7 @@ export function NativeTimeline({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [apiReady, showStartup]);
 
   useEffect(() => {
     const navigation = nativePendingNavigation;
@@ -399,45 +459,48 @@ export function NativeTimeline({
 
     const timestamp = navigation.timestamp || null;
     const frameId = navigation.frameId || null;
+    let cancelled = false;
+    let complete = false;
+    let inFlight = false;
+    const finish = () => {
+      if (cancelled) return;
+      complete = true;
+      setNativePendingNavigation((pending) =>
+        pending === navigation ? null : pending,
+      );
+      const current = useTimelineStore.getState().pendingNavigation;
+      if (
+        current?.timestamp === navigation.timestamp &&
+        current?.frameId === navigation.frameId
+      ) {
+        setPendingNavigation(null);
+      }
+    };
     const timers = NATIVE_TIMELINE_NAVIGATION_RETRY_MS.map((delay) =>
-      window.setTimeout(() => {
-        // Timestamp first ensures a past-day artifact loads the right day.
-        // Frame id then refines a screen artifact to the exact captured frame.
-        if (timestamp) {
-          void commands.nativeTimelineNavigate(timestamp, null).catch(() => {
-            // A later retry runs after the native day finishes loading.
-          });
-        }
-        if (frameId) {
-          void commands.nativeTimelineNavigate(null, frameId).catch(() => {
-            // The target frame may not exist until the timestamp request lands.
-          });
+      window.setTimeout(async () => {
+        if (cancelled || complete || inFlight) return;
+        inFlight = true;
+        try {
+          // Native returns false until the requested day/frame is available.
+          // Once it selects the target, retries must stop: they would undo
+          // any subsequent scrubbing or date change by the user.
+          if (timestamp && !(await commands.nativeTimelineNavigate(timestamp, null))) return;
+          if (cancelled || complete) return;
+          if (frameId && !(await commands.nativeTimelineNavigate(null, frameId))) return;
+          finish();
+        } catch {
+          // Retry only a failed or unresolved hand-off.
+        } finally {
+          inFlight = false;
         }
       }, delay),
     );
     timers.push(
-      window.setTimeout(
-        () => {
-          const current = useTimelineStore.getState().pendingNavigation;
-          if (
-            !current ||
-            (current.timestamp === navigation.timestamp &&
-              current.frameId === navigation.frameId)
-          ) {
-            setNativePendingNavigation((pending) =>
-              pending?.timestamp === navigation.timestamp &&
-              pending?.frameId === navigation.frameId
-                ? null
-                : pending,
-            );
-            setPendingNavigation(null);
-          }
-        },
-        NATIVE_TIMELINE_NAVIGATION_RETRY_MS.at(-1)! + 500,
-      ),
+      window.setTimeout(finish, NATIVE_TIMELINE_NAVIGATION_RETRY_MS.at(-1)! + 500),
     );
 
     return () => {
+      cancelled = true;
       for (const timer of timers) window.clearTimeout(timer);
     };
   }, [attached, available, nativePendingNavigation, setPendingNavigation]);
@@ -448,12 +511,20 @@ export function NativeTimeline({
     if (!host) return;
 
     const detachPayload = { windowLabel: getCurrentWindow().label };
+    let hostHidden = false;
 
     // Rounded, because a fractional rect leaves a seam between the child
     // window and the webview underneath it.
     const place = (underlay = false) => {
       const box = host.getBoundingClientRect();
-      if (box.width < 1 || box.height < 1) return;
+      if (box.width < 1 || box.height < 1) {
+        // Workspace switching keeps this component mounted under display:none.
+        // Its native child must yield too, or it covers the new workspace.
+        if (!hostHidden) void emit("native-timeline-detach", detachPayload);
+        hostHidden = true;
+        return;
+      }
+      hostHidden = false;
       void emit("native-timeline-attach", {
         // Which window is asking. Two surfaces show a timeline — the main
         // window's section and the overlay — and each needs its own.
@@ -524,10 +595,11 @@ export function NativeTimeline({
     };
   }, [apiReady, available, closeOnEscape, transparentHost]);
 
+  if (showStartup) return <TimelineLoading waitingForRecorder />;
+
   // Never render nothing. Returning null while the availability check was in
-  // flight left the overlay window white, and a check that never resolves left
-  // it white for good — the React timeline is the honest thing to show until
-  // the native one has actually taken over.
+  // flight left the overlay window white. Keep the React timeline available
+  // until native availability and API config resolve.
   if (available !== true || !apiReady || attached === false) {
     return <>{fallback}</>;
   }
@@ -540,6 +612,8 @@ export function NativeTimeline({
     <div
       ref={hostRef}
       className={`h-full w-full ${transparentHost ? "bg-transparent" : "bg-black"}`}
-    />
+    >
+      {attached === null && <TimelineLoading />}
+    </div>
   );
 }

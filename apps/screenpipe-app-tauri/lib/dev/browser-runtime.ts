@@ -22,7 +22,7 @@ function parseMode(value: string | undefined): BrowserDevMode | null {
 }
 
 function parseScenario(value: string | undefined): BrowserDevScenario {
-  return value === "empty" || value === "backend-error" ? value : "ready";
+  return value === "empty" || value === "backend-error" || value === "recorder-startup" ? value : "ready";
 }
 
 declare global {
@@ -60,6 +60,7 @@ export function installBrowserRuntime() {
   mockConvertFileSrc("macos");
   mockIPC(
     createBrowserIpcMock({
+      systemLocale: new URLSearchParams(window.location.search).get("mockLocale") ?? undefined,
       mode,
       scenario,
       apiPort,
@@ -67,6 +68,7 @@ export function installBrowserRuntime() {
       onStoreChange: (change) => {
         void emit("store://change", change);
       },
+      onEvent: (event, payload) => { void emit(event, payload); },
       warn: console.warn,
     }),
     { shouldMockEvents: true },

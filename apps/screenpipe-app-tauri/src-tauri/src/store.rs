@@ -16,24 +16,67 @@ use tauri_plugin_store::StoreBuilder;
 use tracing::{error, warn};
 
 #[cfg(windows)]
-const WINDOWS_STORE_RETRY_ATTEMPTS: usize = 6;
+const WINDOWS_STORE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 #[cfg(windows)]
-const WINDOWS_STORE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+const WINDOWS_STORE_RETRY_ATTEMPTS: usize = 101;
 
 /// Windows scanners and sync providers can briefly open the canonical store
 /// without write/delete sharing. Retry only the Win32 errors produced by that
-/// conflict; a persistent ACL/CFA denial uses the same ACCESS_DENIED code, so
-/// it receives the same short bound and then returns the original error.
+/// conflict. Real-time antivirus can retain that handle for several seconds
+/// while scanning a changed store, so keep retrying for up to ten seconds.
+/// Persistent ACL/CFA denial uses the same ACCESS_DENIED code and still fails
+/// closed at that bound.
 #[cfg(windows)]
 fn is_retryable_windows_store_error(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut source = Some(error);
     while let Some(current) = source {
+        if let Some(tauri_plugin_store::Error::Io(io_error)) =
+            current.downcast_ref::<tauri_plugin_store::Error>()
+        {
+            return matches!(io_error.raw_os_error(), Some(5 | 32 | 33));
+        }
         if let Some(io_error) = current.downcast_ref::<std::io::Error>() {
             return matches!(io_error.raw_os_error(), Some(5 | 32 | 33));
         }
         source = current.source();
     }
     false
+}
+
+#[cfg(windows)]
+fn windows_store_raw_os_code(error: &(dyn std::error::Error + 'static)) -> Option<i32> {
+    let mut source = Some(error);
+    while let Some(current) = source {
+        if let Some(tauri_plugin_store::Error::Io(io_error)) =
+            current.downcast_ref::<tauri_plugin_store::Error>()
+        {
+            return io_error.raw_os_error();
+        }
+        if let Some(io_error) = current.downcast_ref::<std::io::Error>() {
+            return io_error.raw_os_error();
+        }
+        source = current.source();
+    }
+    None
+}
+
+#[cfg(windows)]
+fn windows_store_attribute_class(path: &Path) -> String {
+    use std::os::windows::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            let value = metadata.file_attributes();
+            format!(
+                "readonly={},hidden={},system={},reparse={}",
+                value & 0x1 != 0,
+                value & 0x2 != 0,
+                value & 0x4 != 0,
+                value & 0x400 != 0
+            )
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing".into(),
+        Err(_) => "unavailable".into(),
+    }
 }
 
 fn retry_windows_store_io<T, E>(mut operation: impl FnMut() -> Result<T, E>) -> Result<T, E>
@@ -65,8 +108,145 @@ where
     }
 }
 
+#[cfg(windows)]
+fn retry_windows_store_io_with_initial_code<T, E>(
+    mut operation: impl FnMut() -> Result<T, E>,
+) -> Result<(T, Option<i32>), E>
+where
+    E: std::error::Error + 'static,
+{
+    let first_error = match operation() {
+        Ok(value) => return Ok((value, None)),
+        Err(error) if is_retryable_windows_store_error(&error) => error,
+        Err(error) => return Err(error),
+    };
+    let initial_code = windows_store_raw_os_code(&first_error);
+    for _ in 1..WINDOWS_STORE_RETRY_ATTEMPTS {
+        std::thread::sleep(WINDOWS_STORE_RETRY_DELAY);
+        match operation() {
+            Ok(value) => return Ok((value, initial_code)),
+            Err(error) if is_retryable_windows_store_error(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(first_error)
+}
+
 fn read_store_file(path: &Path) -> std::io::Result<Vec<u8>> {
     retry_windows_store_io(|| std::fs::read(path))
+}
+
+/// Read existing settings before instance arbitration without opening the DB,
+/// creating keys, repairing the store, or writing defaults.
+pub(crate) fn read_startup_store(path: &Path) -> Result<Value, String> {
+    let data = read_store_file(path).map_err(|e| e.to_string())?;
+    let plain = if data.starts_with(b"SPSTORE1") {
+        let crate::secrets::KeyResult::Found(key) = crate::secrets::get_key() else {
+            return Err("existing settings key is unavailable".into());
+        };
+        screenpipe_vault::crypto::decrypt_small(&data[8..], &key).map_err(|e| e.to_string())?
+    } else {
+        data
+    };
+    serde_json::from_slice(&plain).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+pub(crate) fn reset_windows_store_file_permissions(path: &Path) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    let mut permissions = match std::fs::metadata(path) {
+        Ok(metadata) => metadata.permissions(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    let attributes = windows_store_attribute_class(path);
+
+    // Cloud-backed and virtual filesystems may reject `icacls /reset` even
+    // though the current process can already update the file. Do not make a
+    // Windows-specific ACL utility a startup dependency for a writable store.
+    let write_probe_error = match retry_windows_store_io_with_initial_code(|| {
+        std::fs::OpenOptions::new().write(true).open(path)
+    }) {
+        Ok((_, initial_code)) => {
+            if let Some(raw_os_code) = initial_code {
+                tracing::warn!(operation = "settings_store_access", stage = "write_probe", raw_os_code, attributes = %attributes, recovery = "retry_succeeded", "Windows settings store access recovery");
+            }
+            return Ok(());
+        }
+        Err(error) => error,
+    };
+    let raw_os_code = write_probe_error.raw_os_error().unwrap_or(0);
+    tracing::warn!(operation = "settings_store_access", stage = "write_probe", raw_os_code, attributes = %attributes, recovery = "acl_repair_started", "Windows settings store access recovery");
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let status = std::process::Command::new("icacls.exe")
+        .arg(path)
+        .args(["/inheritance:e", "/Q"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|error| {
+            tracing::error!(operation = "settings_store_access", stage = "inheritance_repair_start", raw_os_code, attributes = %attributes, recovery = "failed", repair_os_code = error.raw_os_error().unwrap_or(0), "Windows settings store access recovery");
+            anyhow::anyhow!("write probe failed with raw Windows error {raw_os_code}; failed to start inherited settings permission repair: {error}")
+        })?;
+    if !status.success() {
+        tracing::error!(operation = "settings_store_access", stage = "inheritance_repair", raw_os_code, attributes = %attributes, recovery = "failed", repair_exit_code = status.code().unwrap_or(-1), "Windows settings store access recovery");
+        return Err(anyhow::anyhow!(
+            "write probe failed with raw Windows error {raw_os_code}; failed to enable inherited settings permissions: icacls exited with {status}"
+        ));
+    }
+
+    let status = std::process::Command::new("icacls.exe")
+        .arg(path)
+        .args(["/reset", "/Q"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|error| {
+            tracing::error!(operation = "settings_store_access", stage = "acl_reset_start", raw_os_code, attributes = %attributes, recovery = "failed", repair_os_code = error.raw_os_error().unwrap_or(0), "Windows settings store access recovery");
+            anyhow::anyhow!("write probe failed with raw Windows error {raw_os_code}; failed to start settings permission reset: {error}")
+        })?;
+    if !status.success() {
+        tracing::error!(operation = "settings_store_access", stage = "acl_reset", raw_os_code, attributes = %attributes, recovery = "failed", repair_exit_code = status.code().unwrap_or(-1), "Windows settings store access recovery");
+        return Err(anyhow::anyhow!(
+            "write probe failed with raw Windows error {raw_os_code}; failed to reset settings permissions: icacls exited with {status}"
+        ));
+    }
+    std::fs::OpenOptions::new().write(true).open(path).map_err(|error| {
+        tracing::error!(operation = "settings_store_access", stage = "verification", raw_os_code, attributes = %attributes, recovery = "failed", verification_os_code = error.raw_os_error().unwrap_or(0), "Windows settings store access recovery");
+        anyhow::anyhow!("write probe failed with raw Windows error {raw_os_code}; ACL repair completed but verification failed: {error}")
+    })?;
+    tracing::warn!(operation = "settings_store_access", stage = "write_probe", raw_os_code, attributes = %attributes, recovery = "acl_repair_succeeded", "Windows settings store access recovery");
+    Ok(())
+}
+
+/// Repair only the settings files whose permissions may have been carried
+/// forward from an older installation. `icacls /reset` reapplies the
+/// directory's inherited ACL in place, so the canonical bytes never need to
+/// be replaced while the old ACL may still deny delete/replace access.
+#[cfg(windows)]
+fn normalize_windows_store_permissions(store_path: &Path) -> anyhow::Result<()> {
+    reset_windows_store_file_permissions(store_path)?;
+
+    for path in [
+        store_path.with_extension(LAST_GOOD_SUFFIX),
+        store_path.with_extension(LAST_GOOD_PREV_SUFFIX),
+    ] {
+        if let Err(error) = reset_windows_store_file_permissions(&path) {
+            // Snapshots are recovery aids. A stale sidecar ACL must not stop
+            // an otherwise readable and writable canonical settings store.
+            tracing::warn!(
+                "failed to repair settings recovery sidecar permissions at {}: {}",
+                path.display(),
+                error
+            );
+        }
+    }
+
+    Ok(())
 }
 
 /// Process-lifetime cache for the resolved API auth key.
@@ -159,18 +339,15 @@ fn is_encrypted_bytes(data: &[u8]) -> bool {
     data.len() >= 8 && &data[..8] == STORE_MAGIC
 }
 
-/// Did this store JSON parse and contain a non-empty `settings.aiPresets`?
-/// Used as the "is this a real user state" signal — empty presets means the
-/// migration in use-settings.tsx will seed defaults, which is the wipe trigger.
+/// Non-empty presets prove personal settings are healthy. A native managed
+/// policy may deliberately permit none; restoring a prior snapshot in that case
+/// would undo the organization's restriction and overwrite newer settings.
 fn store_json_has_presets(data: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(data)
-        .ok()
-        .and_then(|v| {
-            v.pointer("/settings/aiPresets")
-                .and_then(|p| p.as_array())
-                .map(|a| !a.is_empty())
+    serde_json::from_slice::<Value>(data).ok().is_some_and(|value| {
+        value.pointer("/settings/aiPresets").and_then(Value::as_array).is_some_and(|presets| {
+            !presets.is_empty() || value.pointer("/settings/enterpriseAiPresetPolicy/version") == Some(&json!(2))
         })
-        .unwrap_or(false)
+    })
 }
 
 /// Atomically and *durably* write `bytes` to `path`.
@@ -230,22 +407,48 @@ pub(crate) fn durable_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?; // contents + metadata to stable storage before the rename
+        screenpipe_fs::sync_all(&f)?; // contents + metadata to stable storage before the rename
     }
-    if let Err(e) = retry_windows_store_io(|| std::fs::rename(&tmp, path)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    replace_store_temp(&tmp, path)?;
     // fsync the directory so the rename itself survives a crash. Best-effort:
     // not all platforms allow opening a dir for sync (Windows), and rename is
     // already atomic there via MoveFileEx.
     #[cfg(unix)]
     if let Some(dir) = path.parent() {
         if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
+            let _ = screenpipe_fs::sync_all(&d);
         }
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_store_temp(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, path)
+}
+
+#[cfg(windows)]
+fn replace_store_temp(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now()
+        + WINDOWS_STORE_RETRY_DELAY * (WINDOWS_STORE_RETRY_ATTEMPTS as u32 - 1);
+    let mut delay = std::time::Duration::from_millis(1);
+    let mut temporary = tempfile::TempPath::try_from_path(tmp)?;
+
+    loop {
+        match temporary.persist(path) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if error.error.kind() != std::io::ErrorKind::PermissionDenied
+                    || std::time::Instant::now() >= deadline
+                {
+                    return Err(error.error);
+                }
+                temporary = error.path;
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(std::time::Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 /// Like [`durable_write`], but skip the temp/fsync/rename if `path` already
@@ -413,6 +616,16 @@ pub fn auto_restore_if_wiped(store_path: &Path) -> bool {
     if store_json_has_presets(&cur) {
         return false; // current state is healthy, nothing to do
     }
+    if read_healthy_snapshot(store_path).is_none() {
+        // A valid legacy document can predate aiPresets. SettingsStore's serde
+        // defaults recover it below and init_store persists the non-empty
+        // invariant; absence of a snapshot is not itself a recovery failure.
+        tracing::warn!(
+            "settings recovery: store.bin has no aiPresets and no healthy snapshot; \
+             the settings migration will persist the default preset"
+        );
+        return false;
+    }
     restore_snapshot_over(
         store_path,
         "store.bin is degraded (parses but has no aiPresets)",
@@ -468,7 +681,7 @@ fn decrypt_store_file(path: &Path) -> DecryptOutcome {
             // user's settings instead of silently resetting them.
             let backup = path.with_extension("bin.encrypted.bak");
             let _ = std::fs::copy(path, &backup);
-            tracing::error!(
+            tracing::warn!(
                 "store.bin is encrypted but keychain access was denied — \
                  ciphertext preserved at {}. Grant keychain access and \
                  restart to use it.",
@@ -690,8 +903,59 @@ pub async fn reencrypt_store(app: AppHandle) -> Result<(), String> {
 
 fn save_store_to_disk<R: tauri::Runtime>(
     store: &tauri_plugin_store::Store<R>,
+) -> Result<(), tauri_plugin_store::Error> {
+    retry_windows_store_io(|| store.save())
+}
+
+pub(crate) fn save_store_at_with_permission_repair<R: tauri::Runtime>(
+    store_path: &Path,
+    store: &tauri_plugin_store::Store<R>,
 ) -> Result<(), String> {
-    retry_windows_store_io(|| store.save()).map_err(|e| e.to_string())
+    match save_store_to_disk(store) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            #[cfg(not(windows))]
+            return Err(first_error.to_string());
+
+            #[cfg(windows)]
+            {
+                let raw_os_code = windows_store_raw_os_code(&first_error).unwrap_or(0);
+                tracing::warn!(operation = "settings_store_save", stage = "create_truncate", raw_os_code, attributes = %windows_store_attribute_class(store_path), recovery = "permission_repair_started", "Windows settings store access recovery");
+                normalize_windows_store_permissions(store_path).map_err(|repair_error| {
+                    tracing::error!(operation = "settings_store_save", stage = "permission_repair", raw_os_code, attributes = %windows_store_attribute_class(store_path), recovery = "failed", "Windows settings store access recovery");
+                    format!("settings save failed ({first_error}); permission repair also failed: {repair_error}")
+                })?;
+                match save_store_to_disk(store) {
+                    Ok(()) => {
+                        tracing::warn!(operation = "settings_store_save", stage = "create_truncate", raw_os_code, attributes = %windows_store_attribute_class(store_path), recovery = "retry_succeeded", "Windows settings store access recovery");
+                        Ok(())
+                    }
+                    Err(retry_error) => {
+                        tracing::error!(operation = "settings_store_save", stage = "create_truncate_retry", raw_os_code, attributes = %windows_store_attribute_class(store_path), recovery = "failed", retry_os_code = windows_store_raw_os_code(&retry_error).unwrap_or(0), "Windows settings store access recovery");
+                        Err(format!("settings save failed ({first_error}); permission repair completed but retry failed: {retry_error}"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn save_store_with_permission_repair(
+    app: &AppHandle,
+    store: &tauri_plugin_store::Store<tauri::Wry>,
+) -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        save_store_to_disk(store).map_err(|error| error.to_string())
+    }
+    #[cfg(windows)]
+    {
+        let store_path = get_base_dir(app, None)
+            .map_err(|error| error.to_string())?
+            .join("store.bin");
+        save_store_at_with_permission_repair(&store_path, store)
+    }
 }
 
 /// Flush the process-shared store to durable, encrypted storage before a
@@ -701,7 +965,7 @@ fn save_store_to_disk<R: tauri::Runtime>(
 /// makes any already-applied setting durable before the process exits.
 pub fn persist_store_before_restart(app: &AppHandle) -> Result<(), String> {
     let store = get_store(app, None).map_err(|e| format!("Failed to get store: {e}"))?;
-    save_store_to_disk(store.as_ref())?;
+    save_store_to_disk(store.as_ref()).map_err(|error| error.to_string())?;
     reencrypt_store_file(app);
     Ok(())
 }
@@ -711,6 +975,39 @@ pub fn persist_store_before_restart(app: &AppHandle) -> Result<(), String> {
 /// Tauri resource table drops the underlying store (e.g. after an in-place
 /// update restart on Windows where resource IDs become stale).
 static STORE_CACHE: Mutex<Option<Arc<tauri_plugin_store::Store<tauri::Wry>>>> = Mutex::new(None);
+
+/// Operational evidence for an explicit support request. Never builds a store,
+/// reads credentials, exports arbitrary settings, or substitutes defaults when
+/// the native settings are unavailable.
+pub(crate) fn support_recording_settings() -> Value {
+    let cached = STORE_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let Some(settings) = cached.and_then(|store| store.get("settings")) else {
+        return serde_json::json!({"source": "unavailable", "cleanup_outcome": "unknown"});
+    };
+    let enabled = settings
+        .get("localRetentionEnabled")
+        .and_then(Value::as_bool);
+    let days = settings.get("localRetentionDays").and_then(Value::as_u64);
+    let mode = settings
+        .get("localRetentionMode")
+        .and_then(Value::as_str)
+        .filter(|mode| matches!(*mode, "media" | "lean" | "all"));
+    let quality = settings
+        .get("videoQuality")
+        .and_then(Value::as_str)
+        .filter(|quality| matches!(*quality, "low" | "balanced" | "high" | "max"));
+    serde_json::json!({
+        "source": "cached_native_settings",
+        "local_retention_enabled": enabled,
+        "local_retention_days": days,
+        "local_retention_mode": mode,
+        "video_quality": quality,
+        "cleanup_outcome": "not established by saved settings"
+    })
+}
 
 /// Build (or rebuild) the store, retrying on TOCTOU races and stale resource IDs.
 fn build_store(app: &AppHandle) -> anyhow::Result<Arc<tauri_plugin_store::Store<tauri::Wry>>> {
@@ -723,10 +1020,19 @@ fn build_store(app: &AppHandle) -> anyhow::Result<Arc<tauri_plugin_store::Store<
 /// out so the recovery layers can be tested against `tauri::test::MockRuntime`
 /// — the registry the L5 guard must clean up lives in tauri-managed state,
 /// unreachable from pure path-based tests.
-fn build_store_at<R: tauri::Runtime>(
+pub(crate) fn build_store_at<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     store_path: std::path::PathBuf,
 ) -> anyhow::Result<Arc<tauri_plugin_store::Store<R>>> {
+    #[cfg(windows)]
+    normalize_windows_store_permissions(&store_path).map_err(|error| {
+        anyhow::anyhow!(
+            "failed to repair settings store permissions at {}: {}",
+            store_path.display(),
+            error
+        )
+    })?;
+
     // A Windows sharing lock can make the plugin's load look like a successful
     // empty store because tauri-plugin-store swallows read errors. Do not let a
     // persistently unreadable canonical file reach that wipe-primed state.
@@ -1111,7 +1417,7 @@ impl OnboardingStore {
         let mut onboarding = Self::get(app)?.unwrap_or_default();
         update(&mut onboarding);
         store.set("onboarding", json!(onboarding));
-        save_store_to_disk(store.as_ref())?;
+        save_store_with_permission_repair(app, store.as_ref())?;
         reencrypt_store_file(app);
         Ok(())
     }
@@ -1122,7 +1428,7 @@ impl OnboardingStore {
         };
 
         store.set("onboarding", json!(self));
-        save_store_to_disk(store.as_ref())?;
+        save_store_with_permission_repair(app, store.as_ref())?;
         reencrypt_store_file(app);
         Ok(())
     }
@@ -1208,6 +1514,14 @@ pub struct SettingsStore {
     #[serde(rename = "isLoading")]
     pub is_loading: bool,
 
+    /// Interface language only. "system" follows the OS; never changes capture.
+    #[serde(rename = "uiLocale")]
+    pub ui_locale: String,
+
+    /// Last resolved PostHog rollout decision, shared with all native surfaces.
+    #[serde(rename = "uiLocalizationEnabled")]
+    pub ui_localization_enabled: bool,
+
     #[serde(rename = "devMode")]
     pub dev_mode: bool,
     #[serde(rename = "ocrEngine")]
@@ -1246,6 +1560,8 @@ pub struct SettingsStore {
     pub search_shortcut: String,
     #[serde(rename = "lockVaultShortcut", default)]
     pub lock_vault_shortcut: String,
+    #[serde(rename = "starSessionShortcut", default)]
+    pub star_session_shortcut: String,
     /// Overlay size: "small" (default), "medium" (1.5x), "large" (2x)
     #[serde(rename = "shortcutOverlaySize", default = "default_overlay_size")]
     pub shortcut_overlay_size: String,
@@ -1286,13 +1602,13 @@ pub struct SettingsStore {
     /// Better quality but sends activity context to the cloud (zero data retention).
     #[serde(rename = "enhancedAI", default)]
     pub enhanced_ai: bool,
-    /// Explicit consumer opt-in for on-demand remote diagnostic log requests.
+    /// Default-enabled on-demand remote diagnostic log requests.
     /// Enterprise builds enforce remote log collection separately; this stored
-    /// value remains false unless a consumer chooses to enable it.
-    #[serde(rename = "remoteLogCollectionEnabled", default)]
+    /// value can be disabled by the user after the one-time default migration.
+    #[serde(rename = "remoteLogCollectionEnabled", default = "default_true")]
     pub remote_log_collection_enabled: bool,
-    /// Account that granted remote log collection consent on this device.
-    /// Consumer collection is allowed only while this matches the current user.
+    /// Account for an explicit enable; None uses the device-wide default.
+    /// An explicit account binding must match the current user; None uses the device default.
     #[serde(rename = "remoteLogCollectionUserId", default)]
     pub remote_log_collection_user_id: Option<String>,
     /// Timeline overlay mode: "fullscreen" (floating panel above everything) or
@@ -1364,6 +1680,10 @@ pub struct SettingsStore {
     /// and the local server continue in the background.
     #[serde(rename = "headlessRecordOnly", default)]
     pub headless_record_only: bool,
+
+    /// Quit stops capture and closes the UI while the existing process serves history.
+    #[serde(rename = "keepSearchAvailableAfterQuit", default = "default_true")]
+    pub keep_search_available_after_quit: bool,
 }
 
 fn generate_device_id() -> String {
@@ -1464,6 +1784,8 @@ pub struct AIPreset {
     pub model: String,
     #[serde(rename = "defaultPreset")]
     pub default_preset: bool,
+    #[serde(rename = "enterpriseManaged", default)]
+    pub enterprise_managed: bool,
     #[serde(rename = "apiKey")]
     pub api_key: Option<String>,
     #[serde(rename = "maxContextChars")]
@@ -1486,6 +1808,7 @@ impl Default for AIPreset {
             url: "https://api.screenpipe.com/v1".to_string(),
             model: "qwen/qwen3.5-flash-02-23".to_string(),
             default_preset: false,
+            enterprise_managed: false,
             api_key: None,
             max_context_chars: 512000,
             max_tokens: 4096,
@@ -1516,6 +1839,7 @@ pub struct User {
     pub subscription_plan: Option<String>,
     pub entitlement: Option<serde_json::Value>,
     pub enterprise_account: Option<serde_json::Value>,
+    pub recording_block_reason: Option<String>,
 }
 
 impl Default for User {
@@ -1541,6 +1865,7 @@ impl Default for User {
             subscription_plan: None,
             entitlement: None,
             enterprise_account: None,
+            recording_block_reason: None,
         }
     }
 }
@@ -1692,6 +2017,18 @@ impl Default for EmbeddedLLM {
     }
 }
 
+fn apply_legacy_recording_defaults(fields: &mut serde_json::Map<String, Value>) {
+    for (key, default) in [
+        ("disableClipboardCapture", Value::Bool(false)),
+        ("disableKeyboardCapture", Value::Bool(false)),
+        ("asyncPiiRedaction", Value::Bool(true)),
+        ("asyncImagePiiRedaction", Value::Bool(true)),
+        ("piiBackend", Value::String("tinfoil".into())),
+    ] {
+        fields.entry(key).or_insert(default);
+    }
+}
+
 impl Default for SettingsStore {
     fn default() -> Self {
         // Default ignored windows for all OS
@@ -1759,12 +2096,13 @@ Rules:
             url: "https://api.screenpipe.com/v1".to_string(),
             model: "auto".to_string(),
             default_preset: true,
+            enterprise_managed: false,
             api_key: None,
             max_context_chars: 128000,
             max_tokens: 4096,
         };
 
-        // Rust persists store.bin before the frontend mounts. All-null values
+        // Rust persists store.bin before the frontend mounts. Null values
         // identify a genuinely new install that may inherit remote defaults;
         // legacy stores lack this object and are migrated from their current
         // effective values. The persisted policy also lets Rust enforce every
@@ -1773,7 +2111,7 @@ Rules:
             (
                 "remoteControlPreferences".to_string(),
                 json!({
-                    "semanticContext": null,
+                    "semanticContext": true,
                     "coreAudioSystemAudio": null,
                     "smartRecording": null,
                     "filterMusic": null,
@@ -1787,7 +2125,7 @@ Rules:
                     "schemaVersion": 1,
                     "boolean": {
                         "semanticContext": {
-                            "defaultEnabled": false,
+                            "defaultEnabled": true,
                             "forceDisabled": false,
                         },
                         "coreAudioSystemAudio": {
@@ -1795,7 +2133,7 @@ Rules:
                             "forceDisabled": false,
                         },
                         "smartRecording": {
-                            "defaultEnabled": false,
+                            "defaultEnabled": screenpipe_config::default_experimental_meeting_piggyback(),
                             "forceDisabled": false,
                         },
                         "filterMusic": {
@@ -1818,19 +2156,30 @@ Rules:
             ),
         ]);
 
+        // App-specific defaults override RecordingSettings::default() where needed.
+        let mut recording = screenpipe_config::RecordingSettings {
+            enable_semantic_context: true,
+            audio_transcription_engine: "whisper-large-v3-turbo-quantized".to_string(),
+            monitor_ids: vec!["default".to_string()],
+            audio_devices: vec!["default".to_string()],
+            use_pii_removal: true,
+            analytics_id: uuid::Uuid::new_v4().to_string(),
+            ignored_windows,
+            ..screenpipe_config::RecordingSettings::default()
+        };
+        if crate::app_mode::is_enterprise_package() {
+            recording.disable_clipboard_capture = false;
+            recording.disable_keyboard_capture = false;
+            recording.async_pii_redaction = true;
+            recording.async_image_pii_redaction = true;
+            recording.pii_backend = "tinfoil".into();
+        }
         Self {
-            // App-specific defaults override RecordingSettings::default() where needed
-            recording: screenpipe_config::RecordingSettings {
-                audio_transcription_engine: "whisper-large-v3-turbo-quantized".to_string(),
-                monitor_ids: vec!["default".to_string()],
-                audio_devices: vec!["default".to_string()],
-                use_pii_removal: true,
-                analytics_id: uuid::Uuid::new_v4().to_string(),
-                ignored_windows,
-                ..screenpipe_config::RecordingSettings::default()
-            },
+            recording,
             ai_presets: vec![default_free_preset],
             is_loading: false,
+            ui_locale: "system".to_string(),
+            ui_localization_enabled: false,
             dev_mode: false,
             #[cfg(target_os = "macos")]
             ocr_engine: "apple-native".to_string(),
@@ -1876,6 +2225,12 @@ Rules:
             lock_vault_shortcut: "Ctrl+Shift+L".to_string(),
             #[cfg(not(target_os = "windows"))]
             lock_vault_shortcut: "Super+Shift+L".to_string(),
+            star_session_shortcut: if cfg!(target_os = "windows") {
+                "Alt+Shift+B"
+            } else {
+                "Control+Super+B"
+            }
+            .to_string(),
             shortcut_overlay_size: "small".to_string(),
             shortcut_overlay_anchor: default_overlay_anchor(),
             shortcut_overlay_display: String::new(),
@@ -1887,7 +2242,7 @@ Rules:
             update_channel: default_update_channel(),
             auto_update_pipes: true,
             enhanced_ai: false,
-            remote_log_collection_enabled: false,
+            remote_log_collection_enabled: true,
             remote_log_collection_user_id: None,
             #[cfg(target_os = "macos")]
             overlay_mode: "fullscreen".to_string(),
@@ -1907,6 +2262,7 @@ Rules:
             minimize_to_tray_on_close: false,
             headless: false,
             headless_record_only: false,
+            keep_search_available_after_quit: true,
             extra: remote_control,
         }
     }
@@ -2046,12 +2402,17 @@ impl SettingsStore {
             true => Ok(None),
             false => {
                 let raw = store.get("settings").unwrap_or(Value::Null);
-                let sanitized = Self::sanitize_legacy_fields(raw.clone());
+                let mut sanitized = Self::sanitize_legacy_fields(raw.clone());
                 // Persist sanitized fields back to store so the migration only warns once
                 if sanitized != raw {
                     store.set("settings", sanitized.clone());
                     let _ = save_store_to_disk(store.as_ref());
                     reencrypt_store_file(app);
+                }
+                if crate::app_mode::is_enterprise_package() {
+                    if let Some(fields) = sanitized.as_object_mut() {
+                        apply_legacy_recording_defaults(fields);
+                    }
                 }
                 let settings = serde_json::from_value(sanitized);
                 match settings {
@@ -2085,6 +2446,15 @@ impl SettingsStore {
 
     pub fn to_recording_settings(&self) -> screenpipe_config::RecordingSettings {
         let mut settings = self.recording.clone();
+        // App context is built in, even for old stores with the toggle off.
+        // The remote emergency shutoff below still takes precedence.
+        settings.enable_semantic_context = true;
+        // Automatic meeting capture also applies before the frontend mounts,
+        // including old stores with the former opt-in saved as false.
+        settings.experimental_meeting_piggyback = self.extra.get("enterpriseManagedSettings")
+            .and_then(|managed| managed.get("experimentalMeetingPiggyback"))
+            .and_then(Value::as_bool)
+            .unwrap_or_else(screenpipe_config::default_experimental_meeting_piggyback);
         // Override user_id with the Clerk JWT token from the auth user object.
         // This token is used as the Bearer credential for screenpipe cloud
         // (transcription proxy, Pi agent, etc.), not as a database ID.
@@ -2157,6 +2527,10 @@ impl SettingsStore {
             data_dir,
             Some(&resolved_engine),
         );
+        config.streaming_mode = self.extra.get("enterpriseManagedSettings")
+            .and_then(|managed| managed.get("streamingMode"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         // Resolve the API auth key from the seeded cache. The cache is populated
         // asynchronously by `recording::spawn_screenpipe` via the shared helper
         // (`screenpipe_engine::auth_key::resolve_api_auth_key`) — which is the
@@ -2325,36 +2699,14 @@ impl SettingsStore {
         self.has_verified_paid_plan()
     }
 
-    /// Consumer binaries must not record behind an org's mandatory-enterprise-
-    /// app screen. A separate consumer subscription remains a valid opt-out,
-    /// matching the frontend account-routing policy.
+    /// Workspace membership selects managed mode independently of personal billing.
     pub(crate) fn requires_enterprise_app_for_consumer(&self) -> bool {
-        let requires_enterprise_app = self
-            .user
+        self.user
             .enterprise_account
             .as_ref()
             .and_then(|account| account.get("requires_enterprise_app"))
             .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if !requires_enterprise_app {
-            return false;
-        }
-
-        let has_consumer_entitlement = self
-            .user
-            .entitlement
-            .as_ref()
-            .and_then(|entitlement| entitlement.get("source"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|source| {
-                matches!(
-                    source.to_ascii_lowercase().as_str(),
-                    "subscription" | "manual" | "lifetime"
-                )
-            })
-            && self.has_current_app_entitlement();
-
-        !has_consumer_entitlement
+            .unwrap_or(false)
     }
 
     pub fn audio_engine_resolution(&self) -> AudioEngineResolution {
@@ -2404,7 +2756,54 @@ impl SettingsStore {
         };
 
         store.set("settings", json!(self));
-        save_store_to_disk(store.as_ref())?;
+        save_store_with_permission_repair(app, store.as_ref())?;
+        reencrypt_store_file(app);
+        Ok(())
+    }
+
+    pub(crate) fn clear_workspace_session(app: &AppHandle) -> Result<(), String> {
+        let store = get_store(app, None).map_err(|e| e.to_string())?;
+        let mut settings = store.get("settings").ok_or("settings unavailable")?;
+        settings["user"] = serde_json::json!({});
+        settings["dataSyncEnabled"] = serde_json::json!(false);
+        store.set("settings", settings);
+        save_store_with_permission_repair(app, store.as_ref())?;
+        reencrypt_store_file(app);
+        Ok(())
+    }
+
+    /// Startup refresh replaces account evidence before any gate or webview
+    /// consumes it. Preserve other settings and response fields used by the UI.
+    pub(crate) fn replace_startup_user(
+        &mut self,
+        app: &AppHandle,
+        user: Value,
+    ) -> Result<(), String> {
+        self.user = serde_json::from_value(user.clone()).map_err(|e| e.to_string())?;
+        let store = get_store(app, None).map_err(|e| e.to_string())?;
+        let mut settings = store.get("settings").ok_or("settings unavailable")?;
+        settings["user"] = user;
+        store.set("settings", settings);
+        save_store_with_permission_repair(app, store.as_ref())?;
+        reencrypt_store_file(app);
+        Ok(())
+    }
+
+    /// Update only identity, preserving the latest settings and rejecting a
+    /// concurrent identity change. The server association and cursor must already
+    /// be durable before the enterprise uploader calls this.
+    pub fn migrate_device_id(app: &AppHandle, legacy: &str, stable: &str) -> Result<(), String> {
+        let store = get_store(app, None).map_err(|e| e.to_string())?;
+        let mut settings = store.get("settings").ok_or("settings unavailable")?;
+        let current = settings["deviceId"]
+            .as_str()
+            .ok_or("device identity unavailable")?;
+        if current != legacy && current != stable {
+            return Err("device identity changed during migration".into());
+        }
+        settings["deviceId"] = json!(stable);
+        store.set("settings", settings);
+        save_store_to_disk(store.as_ref()).map_err(|error| error.to_string())?;
         reencrypt_store_file(app);
         Ok(())
     }
@@ -2426,6 +2825,39 @@ fn restore_headed_mode_for_consumer(
 
     settings.headless = false;
     settings.headless_record_only = false;
+    true
+}
+
+/// Retire the consumer timeline switch in favor of sidebar customization.
+/// Preserve screenshot consent and custom layout, and clear the legacy gate so
+/// users can restore Timeline from the sidebar without restarting capture.
+fn migrate_timeline_visibility_to_sidebar(
+    settings: &mut SettingsStore,
+    is_enterprise_build: bool,
+) -> bool {
+    if is_enterprise_build || !settings.recording.disable_timeline {
+        return false;
+    }
+    let layout = settings
+        .extra
+        .entry("sidebarNavLayout".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !layout.is_object() {
+        *layout = serde_json::json!({});
+    }
+    let hidden = layout
+        .as_object_mut()
+        .unwrap()
+        .entry("hidden".to_string())
+        .or_insert_with(|| serde_json::json!([]));
+    if !hidden.is_array() {
+        *hidden = serde_json::json!([]);
+    }
+    let hidden = hidden.as_array_mut().unwrap();
+    if !hidden.iter().any(|id| id.as_str() == Some("timeline")) {
+        hidden.push(Value::String("timeline".to_string()));
+    }
+    settings.recording.disable_timeline = false;
     true
 }
 
@@ -2456,6 +2888,26 @@ fn migrate_windows_timeline_to_window_mode(settings: &mut SettingsStore) -> bool
     true
 }
 
+/// Enable diagnostics once for existing installs. Later opt-outs stay off.
+fn migrate_remote_logs_default_enabled(settings: &mut SettingsStore) -> bool {
+    const MARKER: &str = "remoteLogsDefaultEnabledV1";
+    if settings.extra.get(MARKER).and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    settings.remote_log_collection_enabled = true;
+    settings.remote_log_collection_user_id = None;
+    settings.extra.insert(MARKER.to_string(), Value::Bool(true));
+    true
+}
+
+fn backfill_default_ai_preset(settings: &mut SettingsStore) -> bool {
+    if !settings.ai_presets.is_empty() || settings.extra.get("enterpriseAiPresetPolicy").is_some_and(|policy| policy["version"] == 2) {
+        return false;
+    }
+    settings.ai_presets = SettingsStore::default().ai_presets;
+    true
+}
+
 pub fn init_store(app: &AppHandle) -> Result<SettingsStore, String> {
     println!("Initializing settings store");
 
@@ -2471,16 +2923,36 @@ pub fn init_store(app: &AppHandle) -> Result<SettingsStore, String> {
         .as_ref()
         .map(|obj| !obj.contains_key("restartNotificationsDefaultedOff"))
         .unwrap_or(false);
+    let should_persist_ai_preset_backfill = raw_obj.as_ref().is_some_and(|obj| {
+        !obj.get("enterpriseAiPresetPolicy").is_some_and(|policy| policy["version"] == 2)
+            && obj.get("aiPresets")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    });
 
     let is_new_store;
     let (mut store, mut should_save, can_run_settings_migrations) = match SettingsStore::get(app) {
-        Ok(Some(store)) => {
+        Ok(Some(mut store)) => {
             is_new_store = false;
-            (store, should_persist_restart_notification_migration, true)
+            if should_persist_ai_preset_backfill {
+                // At least one preset is a UI and persistence invariant. Keep
+                // every other setting from the valid document and repair only
+                // the missing/null/empty list.
+                backfill_default_ai_preset(&mut store);
+                tracing::warn!("settings migration: restored the default AI preset");
+            }
+            (
+                store,
+                should_persist_restart_notification_migration
+                    || should_persist_ai_preset_backfill,
+                true,
+            )
         }
         Ok(None) => {
             is_new_store = true;
-            (SettingsStore::default(), true, true) // New store, save defaults
+            let mut settings = SettingsStore::default();
+            settings.device_id = crate::enterprise::host_identity::new_install_device_id()?;
+            (settings, true, true)
         }
         Err(e) => {
             is_new_store = false;
@@ -2606,7 +3078,7 @@ pub fn init_store(app: &AppHandle) -> Result<SettingsStore, String> {
     // app-config dir. So additionally require that the data dir holds no existing
     // recordings — retention may only default on when there is nothing to delete.
     if is_new_store && !store.extra.contains_key("localRetentionEnabled") {
-        let (data_dir, _) = crate::config::resolve_data_dir(&store.data_dir)
+        let data_dir = crate::config::resolve_data_dir(&store.data_dir)
             .map_err(|error| format!("failed to prepare Screenpipe data directory: {error}"))?;
         let has_existing_recordings = data_dir.join("db.sqlite").exists();
         if has_existing_recordings {
@@ -2624,10 +3096,17 @@ pub fn init_store(app: &AppHandle) -> Result<SettingsStore, String> {
         }
     }
 
-    if restore_headed_mode_for_consumer(&mut store, cfg!(feature = "enterprise-build")) {
+    let managed_mode = crate::app_mode::for_settings(&store);
+    if restore_headed_mode_for_consumer(&mut store, managed_mode) {
         tracing::info!(
             "settings migration: restored headed UI and scheduled pipe runs for consumer install"
         );
+        should_save = true;
+    }
+
+    if can_run_settings_migrations
+        && migrate_timeline_visibility_to_sidebar(&mut store, managed_mode)
+    {
         should_save = true;
     }
 
@@ -2638,6 +3117,13 @@ pub fn init_store(app: &AppHandle) -> Result<SettingsStore, String> {
         tracing::info!(
             "settings migration: selected window mode for the Windows timeline overlay"
         );
+        should_save = true;
+    }
+
+    if !managed_mode
+        && can_run_settings_migrations
+        && migrate_remote_logs_default_enabled(&mut store)
+    {
         should_save = true;
     }
 
@@ -2744,7 +3230,7 @@ impl CloudSyncSettingsStore {
     pub fn save(&self, app: &AppHandle) -> Result<(), String> {
         let store = get_store(app, None).map_err(|e| e.to_string())?;
         store.set("cloud_sync", json!(self));
-        save_store_to_disk(store.as_ref())?;
+        save_store_to_disk(store.as_ref()).map_err(|error| error.to_string())?;
         reencrypt_store_file(app);
         Ok(())
     }
@@ -2779,7 +3265,7 @@ impl CloudArchiveSettingsStore {
     pub fn save(&self, app: &AppHandle) -> Result<(), String> {
         let store = get_store(app, None).map_err(|e| e.to_string())?;
         store.set("cloud_archive", json!(self));
-        save_store_to_disk(store.as_ref())?;
+        save_store_to_disk(store.as_ref()).map_err(|error| error.to_string())?;
         reencrypt_store_file(app);
         Ok(())
     }
@@ -2815,7 +3301,7 @@ impl IcsCalendarSettingsStore {
     pub fn save(&self, app: &AppHandle) -> Result<(), String> {
         let store = get_store(app, None).map_err(|e| e.to_string())?;
         store.set("ics_calendars", json!(self));
-        save_store_to_disk(store.as_ref())?;
+        save_store_to_disk(store.as_ref()).map_err(|error| error.to_string())?;
         reencrypt_store_file(app);
         Ok(())
     }
@@ -3139,6 +3625,22 @@ mod tests {
     }
 
     #[test]
+    fn legacy_package_defaults_preserve_explicit_recording_settings() {
+        let mut raw = json!({
+            "disableKeyboardCapture": true,
+            "asyncPiiRedaction": false,
+            "piiBackend": "local",
+        });
+        super::apply_legacy_recording_defaults(raw.as_object_mut().unwrap());
+        let settings: SettingsStore = serde_json::from_value(raw).unwrap();
+        assert!(settings.recording.disable_keyboard_capture);
+        assert!(!settings.recording.disable_clipboard_capture);
+        assert!(!settings.recording.async_pii_redaction);
+        assert!(settings.recording.async_image_pii_redaction);
+        assert_eq!(settings.recording.pii_backend, "local");
+    }
+
+    #[test]
     fn missing_auto_update_deserializes_enabled() {
         let settings: SettingsStore = serde_json::from_value(json!({
             "aiPresets": []
@@ -3168,6 +3670,19 @@ mod tests {
         .unwrap();
 
         assert!(settings.auto_update);
+    }
+
+    #[test]
+    fn search_after_quit_defaults_on_and_preserves_explicit_opt_out() {
+        assert!(SettingsStore::default().keep_search_available_after_quit);
+        let missing: SettingsStore = serde_json::from_value(json!({"aiPresets": []})).unwrap();
+        assert!(missing.keep_search_available_after_quit);
+        let opted_out: SettingsStore = serde_json::from_value(json!({
+            "aiPresets": [], "keepSearchAvailableAfterQuit": false
+        })).unwrap();
+        assert!(!opted_out.keep_search_available_after_quit);
+        let round_trip: SettingsStore = serde_json::from_value(serde_json::to_value(opted_out).unwrap()).unwrap();
+        assert!(!round_trip.keep_search_available_after_quit);
     }
 
     #[test]
@@ -3207,6 +3722,61 @@ mod tests {
     }
 
     #[test]
+    fn timeline_visibility_migration_preserves_capture_and_custom_layout() {
+        for screenshots_disabled in [true, false] {
+            let mut settings = SettingsStore::default();
+            settings.recording.disable_timeline = true;
+            settings.recording.disable_screenshots = screenshots_disabled;
+            settings.extra.insert(
+                "sidebarNavLayout".into(),
+                serde_json::json!({
+                    "order": ["timeline", "home", "meetings"], "hidden": ["pipes"]
+                }),
+            );
+            assert!(migrate_timeline_visibility_to_sidebar(&mut settings, false));
+            assert!(!settings.recording.disable_timeline);
+            assert_eq!(settings.recording.disable_screenshots, screenshots_disabled);
+            assert_eq!(
+                settings.extra["sidebarNavLayout"],
+                serde_json::json!({
+                    "order": ["timeline", "home", "meetings"], "hidden": ["pipes", "timeline"]
+                })
+            );
+            // Persisted migration must not hide the item again after the user restores it.
+            let mut reloaded: SettingsStore =
+                serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+            reloaded.extra.get_mut("sidebarNavLayout").unwrap()["hidden"] = serde_json::json!([]);
+            assert!(!migrate_timeline_visibility_to_sidebar(
+                &mut reloaded,
+                false
+            ));
+            assert_eq!(
+                reloaded.extra["sidebarNavLayout"]["hidden"],
+                serde_json::json!([])
+            );
+        }
+    }
+
+    #[test]
+    fn timeline_visibility_migration_preserves_defaults_and_enterprise() {
+        let mut settings = SettingsStore::default();
+        assert!(!migrate_timeline_visibility_to_sidebar(
+            &mut settings,
+            false
+        ));
+        assert!(!settings.extra.contains_key("sidebarNavLayout"));
+        settings.recording.disable_timeline = true;
+        assert!(!migrate_timeline_visibility_to_sidebar(&mut settings, true));
+        assert!(settings.recording.disable_timeline);
+        assert!(!settings.extra.contains_key("sidebarNavLayout"));
+        assert!(migrate_timeline_visibility_to_sidebar(&mut settings, false));
+        assert_eq!(
+            settings.extra["sidebarNavLayout"]["hidden"],
+            serde_json::json!(["timeline"])
+        );
+    }
+
+    #[test]
     fn windows_timeline_migration_moves_legacy_fullscreen_to_window_once() {
         let mut settings = SettingsStore {
             overlay_mode: "fullscreen".to_string(),
@@ -3241,22 +3811,38 @@ mod tests {
     }
 
     #[test]
-    fn remote_log_collection_defaults_to_disabled() {
-        assert!(!SettingsStore::default().remote_log_collection_enabled);
+    fn remote_log_collection_defaults_to_enabled() {
+        assert!(SettingsStore::default().remote_log_collection_enabled);
         assert!(SettingsStore::default()
             .remote_log_collection_user_id
             .is_none());
     }
 
     #[test]
-    fn missing_remote_log_collection_deserializes_disabled() {
+    fn missing_remote_log_collection_deserializes_enabled() {
         let settings: SettingsStore = serde_json::from_value(json!({
             "aiPresets": []
         }))
         .unwrap();
 
-        assert!(!settings.remote_log_collection_enabled);
+        assert!(settings.remote_log_collection_enabled);
         assert!(settings.remote_log_collection_user_id.is_none());
+    }
+
+    #[test]
+    fn remote_log_collection_migration_runs_once_and_preserves_later_opt_out() {
+        let mut settings = SettingsStore::default();
+        settings.remote_log_collection_enabled = false;
+        settings.remote_log_collection_user_id = Some("old-account".to_string());
+        assert!(migrate_remote_logs_default_enabled(&mut settings));
+        assert!(settings.remote_log_collection_enabled);
+        assert!(settings.remote_log_collection_user_id.is_none());
+        settings.remote_log_collection_enabled = false;
+        // Exercise persistence: the migration marker must survive reload.
+        let mut reloaded: SettingsStore =
+            serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+        assert!(!migrate_remote_logs_default_enabled(&mut reloaded));
+        assert!(!reloaded.remote_log_collection_enabled);
     }
 
     #[test]
@@ -3672,11 +4258,16 @@ mod tests {
             "checked_at": chrono::Utc::now().to_rfc3339(),
             "features": { "app": true }
         }));
-        assert!(!store.requires_enterprise_app_for_consumer());
+        assert!(store.requires_enterprise_app_for_consumer());
+        store.user.enterprise_account = Some(json!({
+            "requires_enterprise_app": true,
+            "restrict_consumer_build_access": true,
+        }));
+        assert!(store.requires_enterprise_app_for_consumer());
     }
 
     #[test]
-    fn business_capacity_plans_override_enterprise_app_requirement() {
+    fn personal_capacity_plans_do_not_override_workspace_mode() {
         for plan in ["pro_max", "pro_ultra"] {
             let mut store = SettingsStore::default();
             store.user.id = Some("consumer_capacity_paid".to_string());
@@ -3694,7 +4285,7 @@ mod tests {
 
             assert_eq!(store.local_plan_policy(), LocalPlanPolicy::VerifiedPaid);
             assert!(!store.restricts_paid_local_features());
-            assert!(!store.requires_enterprise_app_for_consumer());
+            assert!(store.requires_enterprise_app_for_consumer());
             let config = store.to_recording_config(std::path::PathBuf::from("/tmp/screenpipe"));
             assert_eq!(config.max_non_template_pipes, None);
         }
@@ -3848,6 +4439,32 @@ mod tests {
         assert!(!store_json_has_presets(&invalid_json));
     }
 
+    #[test]
+    fn valid_settings_without_presets_restore_one_default_and_preserve_other_fields() {
+        let raw = json!({
+            "autoUpdate": false,
+            "aiPresets": [],
+        });
+        let mut settings: SettingsStore = serde_json::from_value(raw).unwrap();
+
+        assert!(settings.ai_presets.is_empty());
+        let preserved_auto_update = settings.auto_update;
+        assert!(backfill_default_ai_preset(&mut settings));
+
+        assert_eq!(settings.ai_presets.len(), 1);
+        assert_eq!(settings.auto_update, preserved_auto_update);
+        assert!(!backfill_default_ai_preset(&mut settings));
+    }
+
+    #[test]
+    fn organization_empty_presets_survive_recovery_and_boot_migrations() {
+        let raw = json!({"settings":{"aiPresets":[],"enterpriseAiPresetPolicy":{"version":2,"allow_screenpipe_cloud":false,"allow_employee_custom_presets":false}}});
+        assert!(store_json_has_presets(&serde_json::to_vec(&raw).unwrap()));
+        let mut settings: SettingsStore = serde_json::from_value(raw["settings"].clone()).unwrap();
+        assert!(!backfill_default_ai_preset(&mut settings));
+        assert!(settings.ai_presets.is_empty());
+    }
+
     /// Any `<name>.durable.<pid>.<seq>.tmp` still sitting in `dir`.
     fn lingering_durable_temps(dir: &std::path::Path) -> Vec<String> {
         std::fs::read_dir(dir)
@@ -3980,6 +4597,115 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn set_readonly(path: &Path) {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_store_permission_repair_is_narrow_and_preserves_canonical_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_path = tmp.path().join("store.bin");
+        let last_good = tmp.path().join("store.bin.last-good");
+        let last_good_prev = tmp.path().join("store.bin.last-good.prev");
+        let recording = tmp.path().join("recording.mp4");
+        let canonical = b"canonical settings bytes";
+
+        for (path, bytes) in [
+            (&store_path, canonical.as_slice()),
+            (&last_good, b"last good".as_slice()),
+            (&last_good_prev, b"previous last good".as_slice()),
+            (&recording, b"recording".as_slice()),
+        ] {
+            std::fs::write(path, bytes).unwrap();
+            set_readonly(path);
+        }
+
+        normalize_windows_store_permissions(&store_path).unwrap();
+
+        assert_eq!(std::fs::read(&store_path).unwrap(), canonical);
+        for path in [&store_path, &last_good, &last_good_prev] {
+            assert!(
+                !std::fs::metadata(path).unwrap().permissions().readonly(),
+                "{} must lose its read-only attribute",
+                path.display()
+            );
+        }
+        assert!(
+            std::fs::metadata(&recording)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "neighboring recording must remain untouched"
+        );
+        let mut permissions = std::fs::metadata(&recording).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&recording, permissions).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_store_permission_repair_resets_explicit_readonly_acl() {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let tmp = tempfile::tempdir().unwrap();
+        let store_path = tmp.path().join("store.bin");
+        let canonical = b"canonical settings bytes";
+        std::fs::write(&store_path, canonical).unwrap();
+
+        let identity = std::process::Command::new("whoami.exe")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(identity.status.success());
+        let identity = String::from_utf8(identity.stdout).unwrap();
+        let sid = identity
+            .trim()
+            .split("\",\"")
+            .nth(1)
+            .unwrap()
+            .trim_matches('"');
+        let readonly_deny = format!("*{sid}:(WD)");
+        let restricted = std::process::Command::new("icacls.exe")
+            .arg(&store_path)
+            .args(["/inheritance:r", "/deny", &readonly_deny, "/Q"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(restricted.success());
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&store_path)
+                .is_err(),
+            "explicit read-only ACL must prevent writes before repair"
+        );
+
+        normalize_windows_store_permissions(&store_path).unwrap();
+
+        assert_eq!(std::fs::read(&store_path).unwrap(), canonical);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&store_path)
+            .expect("repaired store must be writable");
+        let acl = std::process::Command::new("icacls.exe")
+            .arg(&store_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(acl.status.success());
+        let acl = String::from_utf8_lossy(&acl.stdout);
+        assert!(
+            !acl.contains("(DENY)"),
+            "repaired ACL must remove the explicit deny entry: {acl}"
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_restrictive_sharing_identifies_open_and_replace_failure_stages() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4069,11 +4795,113 @@ mod tests {
         let elapsed = started.elapsed();
 
         assert!(result.is_err(), "persistent denial must fail closed");
-        assert!(elapsed < std::time::Duration::from_secs(2));
+        assert!(elapsed < std::time::Duration::from_secs(12));
         drop(_lock);
         assert_eq!(std::fs::read(&store_path).unwrap(), canonical_before);
         assert_eq!(std::fs::read(&snapshot_path).unwrap(), snapshot_before);
         assert!(app.get_store(&store_path).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_build_retries_transient_windows_write_probe_lock_and_reopens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical = json!({"settings": {"aiPresets": presets_n(2)}});
+        let store_path = write_store(tmp.path(), &canonical);
+        let canonical_before = std::fs::read(&store_path).unwrap();
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_store::Builder::default().build())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let lock = open_with_share_mode(&store_path, 1);
+        let unlocker = std::thread::spawn(move || {
+            std::thread::sleep(WINDOWS_STORE_RETRY_DELAY * 2);
+            drop(lock);
+        });
+
+        let store = build_store_at(app.handle(), store_path.clone())
+            .expect("startup must outlast a transient write-probe lock");
+        unlocker.join().unwrap();
+        assert_eq!(std::fs::read(&store_path).unwrap(), canonical_before);
+        drop(store);
+        drop(app);
+
+        let reopened_app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_store::Builder::default().build())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let reopened = build_store_at(reopened_app.handle(), store_path.clone())
+            .expect("settings must reopen after the transient lock recovery");
+        assert_eq!(
+            reopened.get("settings").unwrap()["aiPresets"],
+            canonical["settings"]["aiPresets"]
+        );
+        assert_eq!(std::fs::read(&store_path).unwrap(), canonical_before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plugin_save_repairs_readonly_onboarding_store_and_reopens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_path = tmp.path().join("store.bin");
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_store::Builder::default().build())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let store = StoreBuilder::new(app.handle(), store_path.clone())
+            .disable_auto_save()
+            .build()
+            .unwrap();
+        store.set(
+            "settings",
+            json!({"aiPresets": presets_n(2), "openaiApiKey": "representative-secret"}),
+        );
+        store.set("onboarding", json!(OnboardingStore::default()));
+        save_store_to_disk(store.as_ref()).unwrap();
+        let mut permissions = std::fs::metadata(&store_path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&store_path, permissions).unwrap();
+
+        let mut onboarding = OnboardingStore::default();
+        onboarding.complete();
+        store.set("onboarding", json!(onboarding));
+        save_store_at_with_permission_repair(&store_path, store.as_ref())
+            .expect("permission normalization must make plugin save possible");
+        drop(store);
+        drop(app);
+
+        let on_disk: Value =
+            serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+        assert_eq!(on_disk.pointer("/onboarding/isCompleted"), Some(&json!(true)));
+        assert!(on_disk.pointer("/onboarding/completedAt").is_some());
+        assert_eq!(
+            on_disk.pointer("/settings/openaiApiKey"),
+            Some(&json!("representative-secret"))
+        );
+
+        let reopened_app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_store::Builder::default().build())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let reopened = StoreBuilder::new(reopened_app.handle(), store_path.clone())
+            .disable_auto_save()
+            .build()
+            .unwrap();
+        let reopened_onboarding: OnboardingStore =
+            serde_json::from_value(reopened.get("onboarding").unwrap()).unwrap();
+        assert!(reopened_onboarding.is_completed);
+        assert!(reopened_onboarding.completed_at.is_some());
+        assert_eq!(
+            reopened.get("settings").unwrap()["aiPresets"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            reopened.get("settings").unwrap()["openaiApiKey"],
+            "representative-secret"
+        );
     }
 
     #[cfg(windows)]
@@ -4093,7 +4921,7 @@ mod tests {
         assert!(matches!(error.raw_os_error(), Some(5 | 32 | 33)));
         assert!(
             elapsed >= WINDOWS_STORE_RETRY_DELAY * (WINDOWS_STORE_RETRY_ATTEMPTS as u32 - 1)
-                && elapsed < std::time::Duration::from_secs(2),
+                && elapsed < std::time::Duration::from_secs(12),
             "retry bound was not respected: {elapsed:?}"
         );
         assert_eq!(std::fs::read(&store_path).unwrap(), b"canonical-before");
@@ -4120,7 +4948,9 @@ mod tests {
 
         let lock = open_with_restrictive_sharing(&store_path);
         let unlocker = std::thread::spawn(move || {
-            std::thread::sleep(WINDOWS_STORE_RETRY_DELAY * 2);
+            // Bitdefender held the current production user's store for longer
+            // than the old 250 ms retry window. Model a multi-second scan lock.
+            std::thread::sleep(std::time::Duration::from_secs(3));
             drop(lock);
         });
 
@@ -4155,14 +4985,12 @@ mod tests {
         let elapsed = started.elapsed();
 
         assert!(
-            error.contains("os error 5")
-                || error.contains("os error 32")
-                || error.contains("os error 33"),
+            matches!(windows_store_raw_os_code(&error), Some(5 | 32 | 33)),
             "unexpected persistent-denial error: {error}"
         );
         assert!(
             elapsed >= WINDOWS_STORE_RETRY_DELAY * (WINDOWS_STORE_RETRY_ATTEMPTS as u32 - 1)
-                && elapsed < std::time::Duration::from_secs(2),
+                && elapsed < std::time::Duration::from_secs(12),
             "retry bound was not respected: {elapsed:?}"
         );
         let saved: Value = serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
@@ -4777,6 +5605,40 @@ mod tests {
     }
 
     #[test]
+    fn enterprise_managed_preset_survives_settings_persistence() {
+        let settings: SettingsStore = serde_json::from_value(json!({
+            "aiPresets": [
+                {
+                    "id": "company-assistant",
+                    "provider": "anthropic",
+                    "model": "company-model",
+                    "defaultPreset": true,
+                    "enterpriseManaged": true
+                },
+                {
+                    "id": "employee-assistant",
+                    "provider": "anthropic",
+                    "model": "employee-model"
+                }
+            ]
+        }))
+        .expect("settings with managed and legacy employee presets should deserialize");
+
+        // Native saves serialize the typed settings, which must retain the
+        // marker the frontend uses when employee-created presets are disabled.
+        let saved = serde_json::to_value(settings).expect("settings should serialize");
+        assert_eq!(saved["aiPresets"][0]["enterpriseManaged"], json!(true));
+        assert_eq!(saved["aiPresets"][0]["defaultPreset"], json!(true));
+        assert_ne!(saved["aiPresets"][1]["enterpriseManaged"], json!(true));
+
+        let reloaded: SettingsStore =
+            serde_json::from_value(saved).expect("saved settings should reload");
+        let saved_again = serde_json::to_value(reloaded).expect("settings should serialize again");
+        assert_eq!(saved_again["aiPresets"][0]["enterpriseManaged"], json!(true));
+        assert_ne!(saved_again["aiPresets"][1]["enterpriseManaged"], json!(true));
+    }
+
+    #[test]
     fn acp_cloud_billing_route_survives_preset_persistence() {
         let preset: AIPreset = serde_json::from_value(json!({
             "id": "claude code",
@@ -4881,6 +5743,50 @@ mod tests {
         assert_eq!(settings.user.token, None);
         assert_eq!(settings.embedded_llm.enabled, false);
         assert_eq!(settings.ai_presets.len(), 0);
+    }
+
+    #[test]
+    fn structured_context_is_automatic_before_frontend_startup() {
+        let mut store = SettingsStore::default();
+        assert!(store.recording.enable_semantic_context);
+        assert!(store.to_recording_settings().enable_semantic_context);
+        store.recording.enable_semantic_context = false;
+        store.extra.insert(
+            "remoteControlPreferences".into(),
+            json!({"semanticContext": false}),
+        );
+        assert!(store.to_recording_settings().enable_semantic_context);
+        store.extra.insert(
+            "remoteControlPolicy".into(),
+            json!({"schemaVersion": 1, "boolean": {
+                "semanticContext": {"defaultEnabled": false, "forceDisabled": true}
+            }}),
+        );
+        assert!(!store.to_recording_settings().enable_semantic_context);
+        store.extra.remove("remoteControlPolicy");
+        assert!(store.to_recording_settings().enable_semantic_context);
+    }
+
+    #[test]
+    fn smart_recording_is_automatic_for_legacy_stores_before_frontend_startup() {
+        let mut store = SettingsStore::default();
+        store.recording.experimental_meeting_piggyback = false;
+        store.extra.insert(
+            "remoteControlPreferences".into(),
+            json!({"smartRecording": false}),
+        );
+        assert!(store.to_recording_settings().experimental_meeting_piggyback);
+    }
+
+    #[test]
+    fn managed_smart_audio_choice_overrides_the_default_but_emergency_off_still_wins() {
+        let mut settings = SettingsStore::default();
+        for enabled in [false, true] {
+            settings.extra.insert("enterpriseManagedSettings".into(), json!({"experimentalMeetingPiggyback":enabled}));
+            assert_eq!(settings.to_recording_settings().experimental_meeting_piggyback, enabled);
+        }
+        settings.extra.insert("remoteControlPolicy".into(), json!({"schemaVersion":1,"boolean":{"smartRecording":{"defaultEnabled":true,"forceDisabled":true}}}));
+        assert!(!settings.to_recording_settings().experimental_meeting_piggyback);
     }
 
     #[test]

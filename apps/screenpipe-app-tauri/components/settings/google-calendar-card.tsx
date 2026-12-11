@@ -18,8 +18,12 @@ import { commands } from "@/lib/utils/tauri";
 import { notifyConnectionsUpdated } from "@/lib/connections-events";
 import { toast } from "@/components/ui/use-toast";
 import posthog from "posthog-js";
+import { dismissCalendarNudge } from "@/lib/calendar-nudge";
 import { localFetch } from "@/lib/api";
 import { GoogleOAuthUnverifiedAppHint } from "./google-oauth-unverified-app-hint";
+import { useGT } from "gt-react";
+import { useUiLocale } from "@/lib/i18n/provider";
+
 
 interface CalendarEventItem {
   id: string;
@@ -40,6 +44,8 @@ interface CalendarAccount {
 }
 
 export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnected?: () => void; onDisconnected?: () => void } = {}) {
+  const uiLocale = useUiLocale();
+  const ui = useGT();
   const [accounts, setAccounts] = useState<CalendarAccount[]>([]);
   const [needsAttention, setNeedsAttention] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
@@ -109,14 +115,14 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
               ? accountLabel
               : e.calendarName,
             startDisplay: e.start
-              ? new Date(e.start).toLocaleTimeString("en-US", {
+              ? new Date(e.start).toLocaleTimeString(uiLocale, {
                   hour: "numeric",
                   minute: "2-digit",
                   hour12: true,
                 })
               : "",
             endDisplay: e.end
-              ? new Date(e.end).toLocaleTimeString("en-US", {
+              ? new Date(e.end).toLocaleTimeString(uiLocale, {
                   hour: "numeric",
                   minute: "2-digit",
                   hour12: true,
@@ -163,15 +169,15 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
       } else if (res.status === "error") {
         const msg = String(res.error ?? "");
         toast({
-          title: "google calendar connect failed",
-          description: msg || "Unknown error",
+          title: ui("Google calendar connect failed"),
+          description: msg || ui("Unknown error"),
           variant: "destructive",
         });
       }
     } catch (e) {
       console.error("google calendar oauth failed:", e);
       toast({
-        title: "google calendar connect failed",
+        title: ui("Google calendar connect failed"),
         description: String(e),
         variant: "destructive",
       });
@@ -185,7 +191,11 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
     setDisconnecting(key);
     const remainingAccounts = accounts.filter(account => (account.instance ?? "__default__") !== key);
     try {
-      await commands.oauthDisconnect("google-calendar", instance ?? null);
+      // Saving reminder preferences must not block removal of the account.
+      void dismissCalendarNudge().catch((error) => console.error("calendar nudge: disconnect suppression could not be saved", error));
+      const result = await commands.oauthDisconnect("google-calendar", instance ?? null);
+      if (result.status === "error") throw new Error(result.error);
+      if (!result.data) throw new Error(ui("Disconnect was not completed. Please try again."));
       setAccounts(remainingAccounts);
       await fetchStatus();
       posthog.capture("google_calendar_disconnected");
@@ -197,6 +207,11 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
       }
     } catch (e) {
       console.error("failed to disconnect google calendar:", e);
+      toast({
+        title: ui("Google calendar disconnect failed"),
+        description: e instanceof Error ? e.message : String(e),
+        variant: "destructive",
+      });
     }
     setDisconnecting(null);
   };
@@ -214,7 +229,7 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
       <CardContent className="p-0">
         <div className="flex items-start p-4 gap-4">
           <div className="flex-shrink-0">
-            <img src="/google-calendar-icon.svg" alt="Google Calendar" className="w-10 h-10 rounded-lg" />
+            <img src="/google-calendar-icon.svg" alt={ui("Google Calendar")} className="w-10 h-10 rounded-lg" />
           </div>
 
           <div className="flex-1 min-w-0">
@@ -224,7 +239,7 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
               </h3>
               {connected && (
                 <span className="px-2 py-0.5 text-xs font-medium bg-foreground text-background rounded-full">
-                  connected
+                  Connected
                 </span>
               )}
             </div>
@@ -258,8 +273,8 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
                     <img src="/google-calendar-icon.svg" alt="" className="h-3 w-3 mr-1.5" />
                   )}
                   {isConnecting
-                    ? "Waiting for Google..."
-                    : "Connect Google Calendar"}
+                    ? ui("Waiting for Google...")
+                    : ui("Connect Google Calendar")}
                 </Button>
                 <GoogleOAuthUnverifiedAppHint />
               </div>
@@ -273,13 +288,14 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
                       return (
                         <div key={key} className="flex items-center justify-between gap-2 text-xs">
                           <span className="text-muted-foreground truncate">
-                            {account.displayName || account.instance || "default account"}
+                            {account.displayName || account.instance || ui("Default account")}
                           </span>
                           <Button
                             variant="ghost"
                             size="sm"
                             onClick={() => handleDisconnect(account.instance)}
                             disabled={isDisconnecting}
+                            aria-label={ui("Disconnect {account}", { account: account.displayName || account.instance || "Google account" })}
                             className="text-xs text-muted-foreground hover:text-destructive h-6 px-2 shrink-0"
                           >
                             {isDisconnecting ? (
@@ -306,7 +322,7 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
                   ) : (
                     <Plus className="h-3 w-3 mr-1.5" />
                   )}
-                  {isConnecting ? "Waiting for Google..." : "Add another account"}
+                  {isConnecting ? ui("Waiting for Google...") : ui("Add another account")}
                 </Button>
               </div>
             )}
@@ -318,7 +334,7 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
           <div className="px-4 pb-3 pt-1 border-t border-border">
             <div className="flex items-center justify-between mt-2 mb-2">
               <span className="text-xs font-medium text-muted-foreground">
-                upcoming events (next 8h)
+                Upcoming events (next 8h)
               </span>
               <Button
                 variant="ghost"
@@ -336,10 +352,10 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
             </div>
 
             {isLoadingEvents && upcomingEvents.length === 0 ? (
-              <p className="text-xs text-muted-foreground">loading...</p>
+              <p className="text-xs text-muted-foreground">Loading...</p>
             ) : upcomingEvents.length === 0 ? (
               <p className="text-xs text-muted-foreground">
-                no upcoming events in the next 8 hours
+                No upcoming events in the next 8 hours
               </p>
             ) : (
               <div className="space-y-1.5">
@@ -404,14 +420,14 @@ export function GoogleCalendarCard({ onConnected, onDisconnected }: { onConnecte
             <span>
               {connected
                 ? accounts.length > 1
-                  ? `${accounts.length} accounts synced`
+                  ? ui("{value1} accounts synced", { value1: accounts.length })
                   : accountLabel
-                  ? `synced as ${accountLabel}`
-                  : "calendar synced"
-                : "Enriches meeting detection with Google Calendar context"}
+                  ? ui("Synced as {value1}", { value1: accountLabel })
+                  : ui("Calendar synced")
+                : ui("Enriches meeting detection with Google Calendar context")}
             </span>
             <span className="ml-auto">
-              {connected ? "● connected" : "○ not connected"}
+              {connected ? ui("● connected") : ui("○ not connected")}
             </span>
           </div>
         </div>

@@ -18,11 +18,14 @@ pub mod mcp_access;
 pub mod permissions;
 pub mod preset_fallback;
 pub mod sync;
-pub(crate) mod trajectory;
 
 use crate::agents::{
+    chat_destination::{
+        ChatDestinationDispatch, ChatDestinationExecutor, CHAT_DESTINATION_EXECUTOR,
+    },
     cloud::CloudAgentConfig,
     pi::{pi_event_protocol_error, pi_package_enabled, PiExecutor},
+    workflow_mastra::{self, WorkflowMastraExecutor},
     AgentExecutor, ExecutionHandle, SharedPid, STOP_REQUESTED_PID,
 };
 use crate::pipes::builtin_migrations::migrate_builtin_pipe_text;
@@ -47,7 +50,7 @@ const PIPE_LOG_ACTIVE_KEEP_PER_PIPE: usize = 200;
 const PIPE_LOG_ARCHIVE_AFTER_DAYS: i64 = 14;
 const PIPE_LOG_ARCHIVE_DIR: &str = "archive";
 const PIPE_EXECUTION_KEEP_PER_PIPE: i32 = 500;
-/// Stable prefix returned when an install would exceed the configured pipe cap.
+/// Stable prefix returned when a write or runtime selection exceeds the pipe cap.
 pub const PIPE_LIMIT_ERROR_CODE: &str = "free_pipe_limit_reached";
 
 fn validate_pipe_identifier(name: &str) -> Result<()> {
@@ -84,6 +87,26 @@ const AUTOMATE_MY_WORK_LEGACY_PROMPT_HASHES: &[&str] = &[
     "c2c3b9e35495fd5b",
 ];
 const BUNDLED_BUILTIN_PIPES: &[(&str, &str)] = &[
+    (
+        "workflow-discover",
+        include_str!("../../assets/pipes/workflow-discover/pipe.md"),
+    ),
+    (
+        "workflow-deepen",
+        include_str!("../../assets/pipes/workflow-deepen/pipe.md"),
+    ),
+    (
+        "workflow-review",
+        include_str!("../../assets/pipes/workflow-review/pipe.md"),
+    ),
+    (
+        "workflow-maintain",
+        include_str!("../../assets/pipes/workflow-maintain/pipe.md"),
+    ),
+    (
+        "skill-learning",
+        include_str!("../../assets/pipes/skill-learning/pipe.md"),
+    ),
     (
         "automate-my-work",
         include_str!("../../assets/pipes/automate-my-work/pipe.md"),
@@ -232,8 +255,34 @@ fn is_empty_str_map(m: &std::collections::HashMap<String, String>) -> bool {
 ///       path: /Users/me/vault/meetings
 /// ```
 ///
-/// The watcher writes the new items to `<pipe-dir>/.trigger-context.json` before
-/// firing, so the pipe prompt can read exactly what changed (cwd is the pipe dir).
+/// Spoken phrases use the same source contract without an external connection:
+/// ```yaml
+/// schedule: manual
+/// trigger:
+///   sources:
+///     - app: audio
+///       kind: phrase
+///       filter:
+///         phrases: |-
+///           start job
+///           stop job
+///         device: input
+/// ```
+/// Voice matching checks newly saved transcript segments every 30 seconds,
+/// ignoring case and punctuation and requiring whole consecutive words. It
+/// does not stitch phrases across segments or identify a particular speaker.
+/// `device: input` (default) watches microphones; `all` includes system audio.
+/// No model runs until a phrase matches. Transcription must already be enabled.
+/// Voice items use the transcription row id for `id` and the cursor `ts`, the
+/// capture timestamp for `title`, and up to 16,384 transcript characters for `preview`.
+/// Matching is limited to this prefix of each segment, without partial words.
+/// Batches carry at most 64 KiB of transcript text; excess rows wait for the next poll.
+/// At most 32 phrases of 256 characters each are accepted per source.
+/// Keep related phrases in one source so one run receives all matching items.
+///
+/// The watcher carries matching items in the existing ConnectionTriggerEvent.
+/// The scheduler writes `<pipe-dir>/.trigger-context.json` only when the pipe
+/// is idle and selected to run, then echoes the delivery id on completion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceTrigger {
     /// Connected app id, e.g. "obsidian". Apps the watcher can't poll yet are
@@ -385,6 +434,12 @@ pub struct PipeConfig {
     #[serde(default, skip_serializing_if = "is_false")]
     pub history: bool,
 
+    /// Route every run into one exact existing screenpipe chat. When omitted,
+    /// `history` keeps its legacy meaning: false creates one chat per run and
+    /// true continues the Pipe's own stable chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_in: Option<PipeRunIn>,
+
     /// When true, the pipe's agent has `SCREENPIPE_FILTER_PII=1` in its
     /// env so the BASH_ENV shim rewrites every `curl .../search` call to
     /// append `filter_pii=1` — PII is redacted server-side before the
@@ -421,6 +476,41 @@ pub struct PipeConfig {
     /// Catches any extra fields from front-matter (backwards compat).
     #[serde(default, flatten, skip_serializing_if = "HashMap::is_empty")]
     pub config: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipeRunIn {
+    /// V1 intentionally supports only local screenpipe chats. The explicit
+    /// discriminator leaves the frontmatter forward-compatible with other
+    /// destination types without guessing from an id.
+    pub mode: PipeRunInMode,
+    pub chat_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PipeRunInMode {
+    ExistingChat,
+}
+
+impl PipeConfig {
+    pub fn existing_chat_id(&self) -> Result<Option<&str>> {
+        let Some(run_in) = self.run_in.as_ref() else {
+            return Ok(None);
+        };
+        let chat_id = run_in.chat_id.trim();
+        if chat_id.is_empty() || chat_id.len() > 200 {
+            return Err(anyhow!("existing chat destination has an invalid chat id"));
+        }
+        Ok(Some(chat_id))
+    }
+}
+
+fn existing_chat_executor_config(config: &PipeConfig) -> Option<serde_json::Value> {
+    config
+        .run_in
+        .as_ref()
+        .map(|destination| serde_json::json!({ "chat_id": destination.chat_id }))
 }
 
 struct CloudAgentRunSettings {
@@ -736,6 +826,7 @@ const KNOWN_CONFIG_UPDATE_KEYS: &[&str] = &[
     "connections",
     "timeout",
     "history",
+    "run_in",
     "trigger",
     "schedule_config",
 ];
@@ -828,7 +919,8 @@ pub struct TombstoneEntry {
     /// When the pipe was deleted (UTC ISO 8601).
     pub deleted_at: String,
     /// FNV-1a hash of the pipe.md content at the time of deletion.
-    /// Used by `install_builtin_pipes` to detect updated builtins.
+    /// Retained for compatibility with existing deletion registries. A bundle
+    /// update must not override the user's deletion, regardless of this hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
 }
@@ -888,6 +980,7 @@ fn remove_tombstone(pipes_dir: &Path, name: &str) -> Result<()> {
 
 /// File name for the local overrides registry inside the pipes directory.
 const LOCAL_OVERRIDES_FILE: &str = ".local-overrides.json";
+const LOCAL_RUN_DESTINATIONS_FILE: &str = ".local-run-destinations.json";
 
 /// Read local enabled overrides from the pipes directory.
 /// Returns an empty map on any error (missing file, corrupt JSON).
@@ -927,6 +1020,41 @@ fn remove_local_override(pipes_dir: &Path, pipe_name: &str) -> Result<()> {
     let mut overrides = load_local_overrides(pipes_dir);
     if overrides.remove(pipe_name).is_some() {
         save_local_overrides(pipes_dir, &overrides)?;
+    }
+    Ok(())
+}
+
+/// Per-device chat destinations. Values are optional on purpose: an explicit
+/// null locally overrides a `run_in` block authored in synced pipe.md content.
+fn load_local_run_destinations(pipes_dir: &Path) -> HashMap<String, Option<PipeRunIn>> {
+    let path = pipes_dir.join(LOCAL_RUN_DESTINATIONS_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(content) => serde_json::from_str(&content).unwrap_or_else(|error| {
+            warn!("local run destinations file corrupt, ignoring: {}", error);
+            HashMap::new()
+        }),
+        Err(_) => HashMap::new(),
+    }
+}
+
+fn set_local_run_destination(
+    pipes_dir: &Path,
+    pipe_name: &str,
+    destination: Option<PipeRunIn>,
+) -> Result<()> {
+    let mut destinations = load_local_run_destinations(pipes_dir);
+    destinations.insert(pipe_name.to_string(), destination);
+    let path = pipes_dir.join(LOCAL_RUN_DESTINATIONS_FILE);
+    let json = serde_json::to_string_pretty(&destinations)?;
+    atomic_write(&path, &json)
+}
+
+fn remove_local_run_destination(pipes_dir: &Path, pipe_name: &str) -> Result<()> {
+    let mut destinations = load_local_run_destinations(pipes_dir);
+    if destinations.remove(pipe_name).is_some() {
+        let path = pipes_dir.join(LOCAL_RUN_DESTINATIONS_FILE);
+        let json = serde_json::to_string_pretty(&destinations)?;
+        atomic_write(&path, &json)?;
     }
     Ok(())
 }
@@ -1852,10 +1980,21 @@ fn read_store_bin(path: &Path) -> Option<serde_json::Value> {
 /// Falls back to the default preset if `preset_id` is `"default"`.
 /// Creates store.bin with a default preset if it doesn't exist (CLI mode).
 fn resolve_preset(pipes_dir: &Path, preset_id: &str) -> Option<ResolvedPreset> {
+    resolve_preset_inner(pipes_dir, preset_id, false)
+}
+
+pub(crate) fn resolve_exact_preset(pipes_dir: &Path, preset_id: &str) -> Option<ResolvedPreset> {
+    resolve_preset_inner(pipes_dir, preset_id, true)
+}
+
+fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Option<ResolvedPreset> {
     // store.bin lives at ~/.screenpipe/store.bin (sibling of pipes/)
     let store_path = pipes_dir.parent()?.join("store.bin");
 
     if !store_path.exists() {
+        if exact {
+            return None;
+        }
         // Bootstrap for CLI users who don't have the app.
         // Default to screenpipe cloud — user needs SCREENPIPE_API_KEY env var.
         // Mirrors the app's first-install seed (use-settings.tsx makeDefaultPresets):
@@ -1898,6 +2037,7 @@ fn resolve_preset(pipes_dir: &Path, preset_id: &str) -> Option<ResolvedPreset> {
 
     // Normalize legacy preset IDs to current names
     let normalized_id = match preset_id {
+        id if exact => id,
         "pi-agent" => "screenpipe-cloud",
         "auto" => "default",
         other => other,
@@ -1907,7 +2047,7 @@ fn resolve_preset(pipes_dir: &Path, preset_id: &str) -> Option<ResolvedPreset> {
         preset.get("provider").and_then(|value| value.as_str()) != Some("acp")
     };
 
-    let preset = if normalized_id == "default" {
+    let preset = if !exact && normalized_id == "default" {
         // Preserve existing scheduled behavior when the user's chat default is
         // ACP: only an explicit pipe selection opts into the ACP executor.
         // Otherwise prefer the dedicated `pipes` preset, then another raw one.
@@ -2149,6 +2289,57 @@ struct ClassifiedPipeProcessResult {
     error_message: Option<String>,
 }
 
+/// Keep failed file reads diagnosable without copying private paths or tool
+/// contents into the support logs. A recovered tool error is not a failed run.
+fn read_tool_failure_summary(stdout: &str) -> String {
+    let mut failures = std::collections::BTreeMap::new();
+    for line in stdout.lines() {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if event["type"] != "tool_execution_end"
+            || event["toolName"] != "read"
+            || event["isError"] != true
+        {
+            continue;
+        }
+        let text = event["result"]["content"]
+            .as_array()
+            .and_then(|parts| parts.iter().find_map(|part| part["text"].as_str()))
+            .unwrap_or("");
+        let cause = ["ENOENT", "EACCES", "EPERM", "EISDIR", "ENOTDIR"]
+            .into_iter()
+            .find(|code| text.starts_with(&format!("{code}:")))
+            .unwrap_or("unknown");
+        let target = if text.contains("access '/workflows/") {
+            "workflow_api_endpoint"
+        } else {
+            "local_file"
+        };
+        *failures.entry((cause, target)).or_insert(0usize) += 1;
+    }
+    failures
+        .into_iter()
+        .map(|((cause, target), count)| {
+            format!("read cause={cause} target={target} failures={count}")
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Emit the bounded diagnostic used by both manual and scheduled Pipe runs.
+pub fn log_read_tool_failures(pipe: &str, execution_id: Option<i64>, status: &str, stdout: &str) {
+    let failures = read_tool_failure_summary(stdout);
+    if !failures.is_empty() {
+        warn!(
+            pipe,
+            execution_id,
+            run_status = status,
+            "pipe file read failed: {failures}"
+        );
+    }
+}
+
 fn classify_pipe_process_result(
     process_success: bool,
     was_cancelled: bool,
@@ -2181,6 +2372,37 @@ fn classify_pipe_process_result(
     }
 
     if process_success {
+        if !stdout_has_verified_pipe_result(filtered_stdout) {
+            let compaction_failed = filtered_stdout.lines().any(|line| {
+                serde_json::from_str::<serde_json::Value>(line).is_ok_and(|event| {
+                    event["type"] == "compaction_end"
+                        && event["errorMessage"]
+                            .as_str()
+                            .is_some_and(|error| !error.trim().is_empty())
+                })
+            });
+            let missing_output = if compaction_failed {
+                "context compaction failed before the agent produced a final result"
+            } else {
+                "pipe process exited successfully without a verified result"
+            };
+            let classified_stderr = if stderr.trim().is_empty() {
+                missing_output.to_string()
+            } else {
+                format!("{}\n{}", stderr.trim_end(), missing_output)
+            };
+            return ClassifiedPipeProcessResult {
+                status: "failed",
+                success: false,
+                stderr: classified_stderr,
+                error_type: Some(if compaction_failed { "context_compaction" } else { "missing_output" }.to_string()),
+                error_message: Some(if compaction_failed {
+                    "Could not prepare the next step. Any saved progress is still available. Try again."
+                } else {
+                    "automation finished without producing a verifiable result"
+                }.to_string()),
+            };
+        }
         return ClassifiedPipeProcessResult {
             status: "completed",
             success: true,
@@ -2226,6 +2448,46 @@ fn is_post_completion_continue_error(stderr: &str, stdout: &str) -> bool {
     }
 
     stdout_has_successful_agent_end_before_retry(stdout)
+}
+
+fn stdout_has_verified_pipe_result(stdout: &str) -> bool {
+    let mut saw_agent_protocol_event = false;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+            continue;
+        }
+
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let event_type = value.get("type").and_then(|v| v.as_str());
+        if matches!(
+            event_type,
+            Some(
+                "agent_start"
+                    | "agent_end"
+                    | "message_start"
+                    | "message_end"
+                    | "tool_execution_start"
+                    | "tool_execution_end"
+                    | "compaction_start"
+                    | "compaction_end"
+            )
+        ) {
+            saw_agent_protocol_event = true;
+        }
+
+        if event_type == Some("agent_end") && agent_end_has_successful_assistant_text(&value) {
+            return true;
+        }
+    }
+
+    // Legacy command pipes may emit ordinary text instead of agent NDJSON.
+    // Preserve that contract while requiring an explicit successful agent end
+    // whenever the output is from Pi/ACP.
+    !saw_agent_protocol_event && !stdout.trim().is_empty()
 }
 
 fn stdout_has_successful_agent_end_before_retry(stdout: &str) -> bool {
@@ -2276,7 +2538,11 @@ fn agent_end_has_successful_assistant_text(value: &serde_json::Value) -> bool {
         return false;
     };
 
-    if message.get("stopReason").and_then(|v| v.as_str()) == Some("error") {
+    if message
+        .get("stopReason")
+        .and_then(|v| v.as_str())
+        .is_some_and(|reason| reason != "stop")
+    {
         return false;
     }
 
@@ -2322,6 +2588,17 @@ pub(crate) fn has_quota_exhausted_token(text: &str) -> bool {
 /// Parse structured error types from a single output string.
 fn parse_error_type(stderr: &str) -> (Option<String>, Option<String>) {
     let lower = stderr.to_lowercase();
+    for (code, message) in [
+        ("model_retired", "This confidential AI model is no longer available. Choose another AI model to resume this task."),
+        ("workflow_rollout_disabled", "Workflows is not available for this account yet."),
+        ("workflow_business_required", "Automatic workflow discovery requires Business."),
+        ("workflow_allowance_paused", "Workflow updates paused to preserve AI allowance. Manage usage to check capacity and reset times."),
+        ("workflow_usage_unavailable", "Could not check AI allowance. Reconnect and try again."),
+        ("workflow_sign_in_required", "Sign in again to resume workflow updates."),
+        ("workflow_dependency_paused", "Enable the workflow task dependencies in Scheduled tasks to continue."),
+    ] {
+        if lower.contains(code) { return (Some(code.to_string()), Some(message.to_string())); }
+    }
     if let Some(parsed) = parse_structured_llm_error(stderr) {
         return parsed;
     }
@@ -2459,6 +2736,15 @@ fn classify_llm_error_value(value: &serde_json::Value) -> Option<(Option<String>
     .join(" ")
     .to_lowercase();
 
+    if code.as_deref() == Some("missing_output") {
+        return Some((
+            Some("missing_output".to_string()),
+            Some(
+                message
+                    .unwrap_or_else(|| "automation did not save its required output".to_string()),
+            ),
+        ));
+    }
     if has_safety_refusal_token(&combined) {
         return Some((
             Some("safety_refusal".to_string()),
@@ -2517,10 +2803,20 @@ fn has_safety_refusal_token(text: &str) -> bool {
         || text.contains("flagged for possible cybersecurity risk")
 }
 
-/// A configured fallback should advance after any failed provider attempt.
-/// Safety refusals remain terminal across every provider.
+/// Retirement and safety refusals require a user decision. Neither may send the
+/// same task to a different provider through the configured fallback chain.
 fn should_try_fallback_preset(error_type: Option<&str>) -> bool {
-    error_type != Some("safety_refusal")
+    !matches!(error_type, Some("safety_refusal" | "model_retired"))
+}
+
+fn executor_error_type(message: &str, cancelled: bool) -> &'static str {
+    if cancelled {
+        "cancelled"
+    } else if message.starts_with("model_retired:") {
+        "model_retired"
+    } else {
+        "crash"
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2601,7 +2897,16 @@ async fn setup_pipe_permissions(
     config: &PipeConfig,
     token_registry: Option<&Arc<dyn permissions::PipeTokenRegistry>>,
     read_only: bool,
+    api_port: u16,
 ) -> Option<String> {
+    if config.name == "skill-learning" {
+        if let Err(error) = atomic_write(
+            &pipe_dir.join(".screenpipe-learning-config.json"),
+            &serde_json::json!({"port": api_port}).to_string(),
+        ) {
+            warn!("could not configure skill learning: {error}");
+        }
+    }
     if let Err(e) = PiExecutor::ensure_permissions_extension(pipe_dir, config) {
         warn!("failed to install permissions extension: {}", e);
     }
@@ -2616,6 +2921,9 @@ async fn setup_pipe_permissions(
     }
     if let Err(e) = PiExecutor::ensure_register_artifact_extension(pipe_dir) {
         warn!("failed to install register-artifact extension: {}", e);
+    }
+    if let Err(e) = PiExecutor::ensure_workflow_workspace_extension(pipe_dir) {
+        warn!("failed to install workflow workspace extension: {}", e);
     }
     if let Err(e) = PiExecutor::ensure_structured_output_extension(pipe_dir) {
         warn!("failed to install structured-output extension: {}", e);
@@ -2648,7 +2956,10 @@ async fn setup_pipe_permissions(
 
         // Write permissions JSON for the extension to read
         let perms_path = pipe_dir.join(".screenpipe-permissions.json");
-        match serde_json::to_string(&perms) {
+        match serde_json::to_value(&perms).and_then(|mut value| {
+            value["api_base"] = serde_json::json!(format!("http://127.0.0.1:{api_port}"));
+            serde_json::to_string(&value)
+        }) {
             Ok(json) => {
                 if let Err(e) = std::fs::write(&perms_path, &json) {
                     warn!("failed to write permissions file: {}", e);
@@ -2663,6 +2974,23 @@ async fn setup_pipe_permissions(
         let _ = std::fs::remove_file(pipe_dir.join(".screenpipe-permissions.json"));
         None
     }
+}
+
+fn mastra_workflow_preset(
+    config: &PipeConfig,
+    executors: &HashMap<String, Arc<dyn AgentExecutor>>,
+) -> Option<ResolvedPreset> {
+    if config.agent != "pi"
+        || config.run_in.is_some()
+        || is_enterprise_managed(config)
+        || !crate::workflows::workspace::is_task(&config.name)
+        || !executors.contains_key(workflow_mastra::AGENT)
+    {
+        return None;
+    }
+    // Pi handles other preset transports and reports any invalid saved choice.
+    let preset = crate::workflows::model_choice::selected_provider().ok()?;
+    matches!(preset.provider.as_deref(), Some("screenpipe" | "ollama")).then_some(preset)
 }
 
 fn event_runs_are_read_only(config: &PipeConfig) -> bool {
@@ -2716,6 +3044,8 @@ pub struct PipeManager {
     logs: Arc<Mutex<HashMap<String, VecDeque<PipeRunLog>>>>,
     /// Currently running pipe PIDs.
     running: Arc<Mutex<HashMap<String, ExecutionHandle>>>,
+    /// Serializes enable/disable with manual and scheduled run admission.
+    lifecycle: Arc<Mutex<()>>,
     /// Currently running execution IDs (for stop API).
     running_execution_ids: Arc<Mutex<HashMap<String, i64>>>,
     /// Shutdown signal for the scheduler.
@@ -2767,12 +3097,29 @@ pub struct PipeManager {
 }
 
 impl PipeManager {
+    /// Desktop builds ship a self-contained runner. Keep the environment
+    /// override used by the standalone engine and development fixtures.
+    pub fn set_bundled_workflow_runner(&mut self, runner: PathBuf) {
+        if let Some(pi) = self.executors.get("pi").cloned() {
+            self.executors
+                .entry(workflow_mastra::AGENT.to_string())
+                .or_insert_with(|| Arc::new(WorkflowMastraExecutor::new(runner, pi)));
+        }
+    }
+
     pub fn new(
         pipes_dir: PathBuf,
-        executors: HashMap<String, Arc<dyn AgentExecutor>>,
+        mut executors: HashMap<String, Arc<dyn AgentExecutor>>,
         store: Option<Arc<dyn PipeStore>>,
         api_port: u16,
     ) -> Self {
+        if let Some(executor) = executors
+            .get("pi")
+            .cloned()
+            .and_then(WorkflowMastraExecutor::from_env)
+        {
+            executors.insert(workflow_mastra::AGENT.to_string(), Arc::new(executor));
+        }
         // Initialize fallback registry from the screenpipe data dir
         let screenpipe_dir = pipes_dir.parent().unwrap_or(&pipes_dir);
         let registry = Arc::new(preset_fallback::PresetFallbackRegistry::new(screenpipe_dir));
@@ -2784,6 +3131,7 @@ impl PipeManager {
             pipes: Arc::new(Mutex::new(HashMap::new())),
             logs: Arc::new(Mutex::new(HashMap::new())),
             running: Arc::new(Mutex::new(HashMap::new())),
+            lifecycle: Arc::new(Mutex::new(())),
             running_execution_ids: Arc::new(Mutex::new(HashMap::new())),
             shutdown_tx: None,
             scheduler_handle: None,
@@ -2820,6 +3168,7 @@ impl PipeManager {
             pipes: self.pipes.clone(),
             logs: self.logs.clone(),
             running: self.running.clone(),
+            lifecycle: self.lifecycle.clone(),
             running_execution_ids: self.running_execution_ids.clone(),
             shutdown_tx: None,
             scheduler_handle: None,
@@ -2952,6 +3301,16 @@ impl PipeManager {
         self.on_output_line = Some(cb);
     }
 
+    /// Register the desktop-owned dispatcher for Pipes that run in an exact
+    /// existing chat. CLI/server builds omit this adapter and return a clear
+    /// "agent not available" error instead of falling back to another chat.
+    pub fn set_chat_destination_dispatch(&mut self, dispatch: ChatDestinationDispatch) {
+        self.executors.insert(
+            CHAT_DESTINATION_EXECUTOR.to_string(),
+            Arc::new(ChatDestinationExecutor::new(dispatch)),
+        );
+    }
+
     /// Add an output consumer without replacing an existing desktop or stream
     /// listener. Both callbacks receive every line in registration order.
     pub fn add_on_output_line(&mut self, cb: OnPipeOutputLine) {
@@ -3034,6 +3393,7 @@ impl PipeManager {
         paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
 
         let local_overrides = load_local_overrides(&self.pipes_dir);
+        let local_run_destinations = load_local_run_destinations(&self.pipes_dir);
         let mut selected = HashMap::new();
         let mut all_names = HashSet::new();
         let mut suppressed = Vec::new();
@@ -3077,6 +3437,9 @@ impl PipeManager {
             config.name = dir_name.clone();
             if let Some(&enabled) = local_overrides.get(&dir_name) {
                 config.enabled = enabled;
+            }
+            if let Some(destination) = local_run_destinations.get(&dir_name) {
+                config.run_in = destination.clone();
             }
             selected.insert(dir_name, (config, body, content));
         }
@@ -3608,9 +3971,28 @@ impl PipeManager {
             .collect()
     }
 
+    /// Explain a valid task omitted by the same product-cap selection used by
+    /// load/reload. Missing, invalid, and unreadable files are not quota failures.
+    pub fn pipe_suppression_error(&self, name: &str) -> Option<anyhow::Error> {
+        validate_pipe_identifier(name).ok()?;
+        let limit = self.max_non_template_pipes?;
+        self.scan_pipes_from_disk()
+            .ok()?
+            .suppressed
+            .iter()
+            .any(|suppressed| suppressed == name)
+            .then(|| Self::pipe_limit_error(limit))
+    }
+
     /// Build a diagnostic error when a pipe name isn't in the in-memory map.
     /// Checks the filesystem to explain *why* it wasn't loaded.
     fn pipe_not_found_error(&self, name: &str) -> anyhow::Error {
+        if let Err(error) = validate_pipe_identifier(name) {
+            return error;
+        }
+        if let Some(error) = self.pipe_suppression_error(name) {
+            return error;
+        }
         let pipe_dir = self.pipes_dir.join(name);
         if !pipe_dir.exists() {
             return anyhow!(
@@ -3736,6 +4118,7 @@ impl PipeManager {
         run_context: Option<&str>,
         event_context: Option<BackgroundEventContext>,
     ) -> Result<Option<i64>> {
+        let lifecycle = self.lifecycle.lock().await;
         validate_pipe_identifier(name)?;
         let (config, body, _raw) = {
             let pipes = self.pipes.lock().await;
@@ -3756,6 +4139,9 @@ impl PipeManager {
         // Mark as running
         {
             let mut running = self.running.lock().await;
+            if crate::background_work::is_suspended() {
+                return Err(anyhow!("Screenpipe is serving saved history after Quit"));
+            }
             if running.contains_key(name) {
                 return Err(anyhow!(
                     "pipe '{}' is already running — you may already be executing inside this pipe. \
@@ -3765,6 +4151,7 @@ impl PipeManager {
             }
             running.insert(name.to_string(), handle);
         }
+        drop(lifecycle);
 
         // Defense-in-depth: check PID file (cross-process lock)
         if let Some(existing_pid) = read_pid_file(&self.pipes_dir, name) {
@@ -3800,7 +4187,27 @@ impl PipeManager {
             preset_prompt,
             run_agent,
             run_executor_config,
-        ) = if config.agent == "cloud-agent" {
+        ) = if let Some(preset) = mastra_workflow_preset(&config, &self.executors) {
+            (
+                preset.model,
+                preset.provider,
+                preset.url,
+                None,
+                preset.prompt,
+                workflow_mastra::AGENT.to_string(),
+                None,
+            )
+        } else if let Some(chat_config) = existing_chat_executor_config(&config) {
+            (
+                "existing chat".to_string(),
+                None,
+                None,
+                None,
+                None,
+                CHAT_DESTINATION_EXECUTOR.to_string(),
+                Some(chat_config),
+            )
+        } else if config.agent == "cloud-agent" {
             let cloud = cloud_agent_run_settings(&config, &body)
                 .map_err(|error| anyhow!("pipe '{}': {error}", name))?;
             (
@@ -3923,7 +4330,11 @@ impl PipeManager {
             };
             match created {
                 Ok(id) => {
-                    if history_enabled {
+                    if let Some(conversation_id) = config.existing_chat_id().ok().flatten() {
+                        let _ = store
+                            .set_execution_conversation_id(id, conversation_id)
+                            .await;
+                    } else if history_enabled {
                         let conversation_id = pipe_conversation_id(name, id, true);
                         let _ = store
                             .set_execution_conversation_id(id, &conversation_id)
@@ -3963,6 +4374,9 @@ impl PipeManager {
             self.api_port,
             preset_prompt.as_deref(),
             combined_context.as_deref(),
+            event_context
+                .as_ref()
+                .map(|event| (event.name.as_str(), &event.data)),
         );
         let pipe_name = name.to_string();
 
@@ -3971,7 +4385,11 @@ impl PipeManager {
             let _ = store.set_execution_running(id, None).await;
         }
         emit_pipe_start(
-            self.on_output_line.as_ref(),
+            if config.run_in.is_none() {
+                self.on_output_line.as_ref()
+            } else {
+                None
+            },
             &pipe_name,
             exec_id.unwrap_or(0),
             history_enabled,
@@ -4005,12 +4423,13 @@ impl PipeManager {
                 warn!("failed to pre-configure pi provider: {}", e);
             }
         }
-        if matches!(run_agent.as_str(), "pi" | "acp") {
+        if matches!(run_agent.as_str(), "pi" | "acp" | workflow_mastra::AGENT) {
             pipe_token = setup_pipe_permissions(
                 &pipe_dir,
                 &config,
                 self.token_registry.as_ref(),
                 trigger == "event" && event_runs_are_read_only(&config),
+                self.api_port,
             )
             .await;
         }
@@ -4023,7 +4442,11 @@ impl PipeManager {
         let store_ref = self.store.clone();
         let on_complete = self.on_run_complete.clone();
         let trigger_for_cb = trigger.to_string();
-        let on_output = self.on_output_line.clone();
+        let on_output = if config.run_in.is_none() {
+            self.on_output_line.clone()
+        } else {
+            None
+        };
         let pipes_dir_for_log = self.pipes_dir.clone();
         let pipe_timeout = config.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS);
         let mcp_session_access = self.mcp_session_access.clone();
@@ -4039,26 +4462,11 @@ impl PipeManager {
             let drain_pipe_name = pipe_name.clone();
             let drain_exec_id = exec_id.unwrap_or(0);
             let drain_on_output = on_output.clone();
-            // Tee the full agent event stream to a per-run trajectory file
-            // (model-training/eval export). Best-effort: None on IO failure.
-            let mut drain_trajectory = trajectory::TrajectoryWriter::create(
-                &pipes_dir_for_log,
-                &drain_pipe_name,
-                drain_exec_id,
-                &run_model,
-                &prompt,
-            );
             tokio::spawn(async move {
                 while let Some(line) = line_rx.recv().await {
-                    if let Some(ref mut tw) = drain_trajectory {
-                        tw.append_line(&line);
-                    }
                     if let Some(ref cb) = drain_on_output {
                         cb(&drain_pipe_name, drain_exec_id, history_enabled, &line);
                     }
-                }
-                if let Some(tw) = drain_trajectory.take() {
-                    tw.finish();
                 }
                 // Channel closed — pipe process exited. Emit a done sentinel.
                 if let Some(ref cb) = drain_on_output {
@@ -4099,9 +4507,7 @@ impl PipeManager {
                     Some(&pipe_system_prompt),
                     mcp_allowlist_arg(&mcp_server_allowlist),
                     // Owner tag: must match the frontend's pipeSessionId()
-                    // format (`pipe:<name>:<execId>`) so the owned-browser
-                    // sidebar shows navigations when the user is watching this
-                    // pipe.
+                    // format (`pipe:<name>:<execId>`) for source links.
                     Some(session_owner.as_str()),
                     run_executor_config.as_ref(),
                 ),
@@ -4135,6 +4541,12 @@ impl PipeManager {
                         output.success,
                         was_cancelled,
                         &output.stderr,
+                        &filtered_stdout,
+                    );
+                    log_read_tool_failures(
+                        &pipe_name,
+                        exec_id,
+                        classified.status,
                         &filtered_stdout,
                     );
                     let session_path =
@@ -4182,7 +4594,7 @@ impl PipeManager {
                 }
                 Ok(Err(e)) => {
                     let status = if was_cancelled { "cancelled" } else { "failed" };
-                    let error_type = if was_cancelled { "cancelled" } else { "crash" };
+                    let error_type = executor_error_type(&e.to_string(), was_cancelled);
                     let error_message = if was_cancelled {
                         None
                     } else {
@@ -4214,7 +4626,7 @@ impl PipeManager {
                             stdout: String::new(),
                             stderr: e.to_string(),
                         },
-                        Some("crash".to_string()),
+                        Some(error_type.to_string()),
                     )
                 }
                 Err(_elapsed) => {
@@ -4300,6 +4712,10 @@ impl PipeManager {
             push_run_log_status(entry, log);
             drop(l);
 
+            // Manual/API runs notify the same scheduler after saving output
+            // and clearing the running state, so dependents can safely start.
+            emit_pipe_completed(&name_for_cb, success, duration_secs);
+
             if let Some(ref cb) = on_complete {
                 cb(
                     &name_for_cb,
@@ -4322,10 +4738,17 @@ impl PipeManager {
 
     /// Run a pipe once with an explicit trigger type.
     async fn run_pipe_with_trigger(&self, name: &str, trigger: &str) -> Result<PipeRunLog> {
-        Ok(self
+        let outcome = self
             .run_pipe_with_trigger_inner(name, trigger, 0, None, None)
-            .await?
-            .log)
+            .await?;
+        // The inner runner retries presets and is also called by the scheduler.
+        // Emit only the final outcome here, never intermediate attempts.
+        emit_pipe_completed(
+            name,
+            outcome.log.success,
+            (outcome.log.finished_at - outcome.log.started_at).num_milliseconds() as f64 / 1000.0,
+        );
+        Ok(outcome.log)
     }
 
     /// Inner implementation with retry depth tracking for preset fallback.
@@ -4339,6 +4762,7 @@ impl PipeManager {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PipeRunOutcome>> + Send + 'a>>
     {
         Box::pin(async move {
+            let lifecycle = self.lifecycle.lock().await;
             validate_pipe_identifier(name)?;
             let (config, body, _raw) = {
                 let pipes = self.pipes.lock().await;
@@ -4357,6 +4781,9 @@ impl PipeManager {
             // Mark as running
             {
                 let mut running = self.running.lock().await;
+                if crate::background_work::is_suspended() {
+                    return Err(anyhow!("Screenpipe is serving saved history after Quit"));
+                }
                 if running.contains_key(name) {
                     return Err(anyhow!(
                         "pipe '{}' is already running — you may already be executing inside this pipe. \
@@ -4366,6 +4793,7 @@ impl PipeManager {
                 }
                 running.insert(name.to_string(), handle);
             }
+            drop(lifecycle);
 
             // Defense-in-depth: check PID file (cross-process lock)
             if let Some(existing_pid) = read_pid_file(&self.pipes_dir, name) {
@@ -4405,7 +4833,31 @@ impl PipeManager {
                 active_preset_idx,
                 run_agent,
                 run_executor_config,
-            ) = if config.agent == "cloud-agent" {
+            ) = if let Some(preset) = mastra_workflow_preset(&config, &self.executors) {
+                (
+                    preset.model,
+                    preset.provider,
+                    preset.url,
+                    None,
+                    preset.prompt,
+                    None,
+                    None,
+                    workflow_mastra::AGENT.to_string(),
+                    None,
+                )
+            } else if let Some(chat_config) = existing_chat_executor_config(&config) {
+                (
+                    "existing chat".to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    CHAT_DESTINATION_EXECUTOR.to_string(),
+                    Some(chat_config),
+                )
+            } else if config.agent == "cloud-agent" {
                 let cloud = match cloud_agent_run_settings(&config, &body) {
                     Ok(cloud) => cloud,
                     Err(error) => {
@@ -4580,7 +5032,11 @@ impl PipeManager {
                 };
                 match created {
                     Ok(id) => {
-                        if history_enabled {
+                        if let Some(conversation_id) = config.existing_chat_id().ok().flatten() {
+                            let _ = store
+                                .set_execution_conversation_id(id, conversation_id)
+                                .await;
+                        } else if history_enabled {
                             let conversation_id = pipe_conversation_id(name, id, true);
                             let _ = store
                                 .set_execution_conversation_id(id, &conversation_id)
@@ -4621,6 +5077,7 @@ impl PipeManager {
                 self.api_port,
                 preset_prompt.as_deref(),
                 combined_context.as_deref(),
+                event_context.map(|event| (event.name.as_str(), &event.data)),
             );
             let shared_pid_for_kill = shared_pid.clone();
 
@@ -4629,7 +5086,11 @@ impl PipeManager {
                 let _ = store.set_execution_running(id, None).await;
             }
             emit_pipe_start(
-                self.on_output_line.as_ref(),
+                if config.run_in.is_none() {
+                    self.on_output_line.as_ref()
+                } else {
+                    None
+                },
                 name,
                 exec_id.unwrap_or(0),
                 history_enabled,
@@ -4661,12 +5122,13 @@ impl PipeManager {
                     warn!("failed to pre-configure pi provider: {}", e);
                 }
             }
-            if matches!(run_agent.as_str(), "pi" | "acp") {
+            if matches!(run_agent.as_str(), "pi" | "acp" | workflow_mastra::AGENT) {
                 pipe_token = setup_pipe_permissions(
                     &self.pipes_dir.join(name),
                     &config,
                     self.token_registry.as_ref(),
                     trigger == "event" && event_runs_are_read_only(&config),
+                    self.api_port,
                 )
                 .await;
             }
@@ -4679,27 +5141,16 @@ impl PipeManager {
             let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
             let drain_pipe_name = name.to_string();
             let drain_exec_id = exec_id.unwrap_or(0);
-            let drain_on_output = self.on_output_line.clone();
-            // Tee the full agent event stream to a per-run trajectory file
-            // (model-training/eval export). Best-effort: None on IO failure.
-            let mut drain_trajectory = trajectory::TrajectoryWriter::create(
-                &self.pipes_dir,
-                &drain_pipe_name,
-                drain_exec_id,
-                &run_model,
-                &prompt,
-            );
+            let drain_on_output = if config.run_in.is_none() {
+                self.on_output_line.clone()
+            } else {
+                None
+            };
             tokio::spawn(async move {
                 while let Some(line) = line_rx.recv().await {
-                    if let Some(ref mut tw) = drain_trajectory {
-                        tw.append_line(&line);
-                    }
                     if let Some(ref cb) = drain_on_output {
                         cb(&drain_pipe_name, drain_exec_id, history_enabled, &line);
                     }
-                }
-                if let Some(tw) = drain_trajectory.take() {
-                    tw.finish();
                 }
                 // Channel closed — pipe process exited. Emit a done sentinel.
                 if let Some(ref cb) = drain_on_output {
@@ -4739,9 +5190,7 @@ impl PipeManager {
                     Some(&pipe_system_prompt),
                     mcp_allowlist_arg(&mcp_server_allowlist),
                     // Owner tag: must match the frontend's pipeSessionId()
-                    // format (`pipe:<name>:<execId>`) so the owned-browser
-                    // sidebar shows navigations when the user is watching this
-                    // pipe.
+                    // format (`pipe:<name>:<execId>`) for source links.
                     Some(session_owner.as_str()),
                     run_executor_config.as_ref(),
                 ),
@@ -4779,6 +5228,7 @@ impl PipeManager {
                         &output.stderr,
                         &filtered_stdout,
                     );
+                    log_read_tool_failures(name, exec_id, classified.status, &filtered_stdout);
                     let session_path =
                         find_latest_pi_session(&pipe_dir).map(|p| p.to_string_lossy().to_string());
                     if let (Some(ref store), Some(id)) = (&self.store, exec_id) {
@@ -4827,7 +5277,7 @@ impl PipeManager {
                     // Executor error (not timeout)
                     let cancelled = was_cancelled();
                     let status = if cancelled { "cancelled" } else { "failed" };
-                    let error_type = if cancelled { "cancelled" } else { "crash" };
+                    let error_type = executor_error_type(&e.to_string(), cancelled);
                     let error_message = if cancelled { None } else { Some(e.to_string()) };
                     if let (Some(ref store), Some(id)) = (&self.store, exec_id) {
                         let _ = store
@@ -4995,8 +5445,10 @@ impl PipeManager {
         }) // end Box::pin(async move { ... })
     }
 
-    /// Enable or disable a pipe (writes back to pipe.md front-matter).
+    /// Enable or disable a pipe. Pausing an untouched bundled task only changes
+    /// its device-local override, preserving its bundled identity and quota slot.
     pub async fn enable_pipe(&self, name: &str, enabled: bool) -> Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
         validate_pipe_identifier(name)?;
         let pipe_md = self.pipes_dir.join(name).join("pipe.md");
         if !pipe_md.exists() {
@@ -5018,22 +5470,41 @@ impl PipeManager {
             validate_one_off_freshness(&config.schedule)?;
         }
         config.enabled = enabled;
-        let new_content = serialize_pipe(&config, &body)?;
-        atomic_write(&pipe_md, &new_content)?;
+        let new_content = if !enabled && Self::is_bundled_builtin_pipe(name, &content) {
+            // A pause must work even when all user task slots are occupied.
+            // Do not rewrite the template: that would admit another counted
+            // task and could displace a previously completed setup task.
+            set_local_override(&self.pipes_dir, name, false)?;
+            content
+        } else {
+            let new_content = serialize_pipe(&config, &body)?;
+            self.ensure_pipe_write_allowed(name, Some(&new_content))?;
+            atomic_write(&pipe_md, &new_content)?;
 
-        // Persist to local overrides so reload_pipes() doesn't revert this
-        if let Err(e) = set_local_override(&self.pipes_dir, name, enabled) {
-            warn!(
-                "failed to save local enabled override for '{}': {}",
-                name, e
-            );
-        }
+            // Persist to local overrides so reload_pipes() doesn't revert this.
+            if let Err(e) = set_local_override(&self.pipes_dir, name, enabled) {
+                warn!(
+                    "failed to save local enabled override for '{}': {}",
+                    name, e
+                );
+            }
+            new_content
+        };
 
         // Update in-memory
-        let mut pipes = self.pipes.lock().await;
-        if let Some(entry) = pipes.get_mut(name) {
-            entry.0.enabled = enabled;
-            entry.2 = new_content;
+        {
+            let mut pipes = self.pipes.lock().await;
+            if let Some(entry) = pipes.get_mut(name) {
+                entry.0.enabled = enabled;
+                entry.2 = new_content;
+            }
+        }
+
+        // Disabling is a lifecycle operation, not only a persisted setting.
+        // Request the stop after publishing the disabled state so a scheduler
+        // snapshot that was already due cannot admit another run.
+        if !enabled {
+            self.stop_pipe(name).await?;
         }
 
         info!(
@@ -5078,12 +5549,23 @@ impl PipeManager {
             ));
         }
 
+        // Use the same durable pause path as the dedicated enable endpoint.
+        // Other edits still require admission before changing bundled content.
+        if updates.len() == 1 && updates.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+            return self.enable_pipe(name, false).await;
+        }
+
         // If raw_content is provided, write the full file directly and re-parse
         if let Some(raw) = updates.get("raw_content").and_then(|v| v.as_str()) {
             // Validate it parses correctly
             let (mut config, body) = parse_frontmatter(raw)?;
             config.name = name.to_string(); // preserve directory name
+            self.ensure_pipe_write_allowed(name, Some(raw))?;
             atomic_write(&pipe_md, raw)?;
+
+            if let Some(destination) = load_local_run_destinations(&self.pipes_dir).get(name) {
+                config.run_in = destination.clone();
+            }
 
             // Update in-memory
             let mut pipes = self.pipes.lock().await;
@@ -5097,6 +5579,9 @@ impl PipeManager {
 
         let (mut config, body) = parse_frontmatter(&content)?;
         config.name = name.to_string(); // preserve directory name
+        let frontmatter_run_in = config.run_in.clone();
+        let mut local_run_destination_update: Option<Option<PipeRunIn>> = None;
+        let mut local_enabled_update = None;
 
         let mut new_body = body.clone();
         for (k, v) in &updates {
@@ -5114,14 +5599,7 @@ impl PipeManager {
                 "enabled" => {
                     if let Some(b) = v.as_bool() {
                         config.enabled = b;
-                        // Persist enabled state to local overrides so it
-                        // survives cross-device sync (never synced).
-                        if let Err(e) = set_local_override(&self.pipes_dir, name, b) {
-                            warn!(
-                                "failed to save local enabled override for '{}': {}",
-                                name, e
-                            );
-                        }
+                        local_enabled_update = Some(b);
                     }
                 }
                 "agent" => {
@@ -5177,6 +5655,32 @@ impl PipeManager {
                         config.history = value;
                     }
                 }
+                "run_in" => {
+                    let destination =
+                        if v.is_null() {
+                            None
+                        } else {
+                            Some(serde_json::from_value::<PipeRunIn>(v.clone()).map_err(
+                                |error| anyhow!("invalid run_in config for '{}': {}", name, error),
+                            )?)
+                        };
+                    if let Some(ref destination) = destination {
+                        let chat_id = destination.chat_id.trim();
+                        if chat_id.is_empty() || chat_id.len() > 200 {
+                            return Err(anyhow!(
+                                "invalid run_in config for '{}': invalid chat id",
+                                name
+                            ));
+                        }
+                    }
+                    local_run_destination_update = Some(destination.clone());
+                    config.run_in = destination;
+                    // An existing chat is already a continuing context. Do not
+                    // also materialize the legacy Pipe-owned chat.
+                    if config.run_in.is_some() {
+                        config.history = false;
+                    }
+                }
                 "trigger" => {
                     if v.is_null() {
                         config.trigger = None;
@@ -5211,8 +5715,29 @@ impl PipeManager {
             }
         }
 
+        // Chat ids belong to this device. Persist the source file exactly as it
+        // was authored and keep UI-selected destinations in the local registry.
+        config.run_in = frontmatter_run_in;
         let new_content = serialize_pipe(&config, &new_body)?;
+        self.ensure_pipe_write_allowed(name, Some(&new_content))?;
         atomic_write(&pipe_md, &new_content)?;
+
+        // Admission and the source write must succeed before any device-local
+        // state changes. A rejected adoption must leave the bundled task intact.
+        if let Some(enabled) = local_enabled_update {
+            if let Err(e) = set_local_override(&self.pipes_dir, name, enabled) {
+                warn!(
+                    "failed to save local enabled override for '{}': {}",
+                    name, e
+                );
+            }
+        }
+        if let Some(destination) = local_run_destination_update {
+            set_local_run_destination(&self.pipes_dir, name, destination)?;
+        }
+        if let Some(destination) = load_local_run_destinations(&self.pipes_dir).get(name) {
+            config.run_in = destination.clone();
+        }
 
         // Update in-memory
         let mut pipes = self.pipes.lock().await;
@@ -5246,11 +5771,15 @@ impl PipeManager {
             .count()
     }
 
-    fn ensure_pipe_install_allowed(
-        &self,
-        name: &str,
-        candidate_content: Option<&str>,
-    ) -> Result<()> {
+    fn pipe_limit_error(limit: usize) -> anyhow::Error {
+        anyhow!(
+            "{}: free plan includes up to {} installed pipes; delete one or upgrade",
+            PIPE_LIMIT_ERROR_CODE,
+            limit
+        )
+    }
+
+    fn ensure_pipe_write_allowed(&self, name: &str, candidate_content: Option<&str>) -> Result<()> {
         let Some(limit) = self.max_non_template_pipes else {
             return Ok(());
         };
@@ -5261,18 +5790,22 @@ impl PipeManager {
             return Ok(());
         }
 
-        // Updating or reinstalling an existing pipe is always safe, including
-        // for accounts that already had more pipes before the cap applied.
-        if self.pipes_dir.join(name).join("pipe.md").exists() {
-            return Ok(());
+        // Replacing an already counted task does not consume a new slot, even
+        // after a downgrade. Adopting an untouched bundled task does.
+        match std::fs::read_to_string(self.pipes_dir.join(name).join("pipe.md")) {
+            Ok(content) => {
+                if parse_frontmatter(&content).is_ok()
+                    && !Self::is_bundled_builtin_pipe(name, &content)
+                {
+                    return Ok(());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
 
         if self.installed_user_pipe_count() >= limit {
-            return Err(anyhow!(
-                "{}: free plan includes up to {} installed pipes; delete one or upgrade",
-                PIPE_LIMIT_ERROR_CODE,
-                limit
-            ));
+            return Err(Self::pipe_limit_error(limit));
         }
 
         Ok(())
@@ -5315,7 +5848,7 @@ impl PipeManager {
                     .canonicalize()
                     .unwrap_or_else(|_| dest_file.clone());
                 let candidate_content = std::fs::read_to_string(source_path).ok();
-                self.ensure_pipe_install_allowed(&name, candidate_content.as_deref())?;
+                self.ensure_pipe_write_allowed(&name, candidate_content.as_deref())?;
 
                 // Skip copy if source and destination are the same file — copying
                 // a file onto itself can truncate it to 0 bytes on some platforms.
@@ -5339,7 +5872,7 @@ impl PipeManager {
                 let dest_dir = self.pipes_dir.join(&name);
                 let dest_canonical = dest_dir.canonicalize().unwrap_or_else(|_| dest_dir.clone());
                 let candidate_content = std::fs::read_to_string(source_path.join("pipe.md")).ok();
-                self.ensure_pipe_install_allowed(&name, candidate_content.as_deref())?;
+                self.ensure_pipe_write_allowed(&name, candidate_content.as_deref())?;
 
                 // Skip copy if source and destination are the same directory —
                 // copying a directory onto itself can clobber file contents.
@@ -5370,7 +5903,7 @@ impl PipeManager {
                 ));
             }
             let content = response.text().await?;
-            self.ensure_pipe_install_allowed(&name, Some(&content))?;
+            self.ensure_pipe_write_allowed(&name, Some(&content))?;
 
             let dest_dir = self.pipes_dir.join(&name);
             std::fs::create_dir_all(&dest_dir)?;
@@ -5409,7 +5942,7 @@ impl PipeManager {
         let name = slug.to_string();
         // Re-serialize with tracking fields included
         let content = serialize_pipe(&config, &body)?;
-        self.ensure_pipe_install_allowed(&name, Some(&content))?;
+        self.ensure_pipe_write_allowed(&name, Some(&content))?;
         let dest_dir = self.pipes_dir.join(&name);
         std::fs::create_dir_all(&dest_dir)?;
         atomic_write(&dest_dir.join("pipe.md"), &content)?;
@@ -5438,14 +5971,9 @@ impl PipeManager {
 
         // Preserve user's enabled state, schedule, preset, effort, and connections from current config
         let current_path = dest_dir.join("pipe.md");
-        if let Ok(current_content) = std::fs::read_to_string(&current_path) {
-            // Backup existing pipe.md before overwriting
-            let backup_path = dest_dir.join("pipe.md.bak");
-            if let Err(e) = std::fs::copy(&current_path, &backup_path) {
-                warn!("failed to backup pipe.md for '{}': {}", name, e);
-            }
-
-            if let Ok((current_config, _)) = parse_frontmatter(&current_content) {
+        let current_content = std::fs::read_to_string(&current_path).ok();
+        if let Some(current_content) = current_content.as_ref() {
+            if let Ok((current_config, _)) = parse_frontmatter(current_content) {
                 config.enabled = current_config.enabled;
                 config.preset = current_config.preset.clone();
                 config.effort = current_config.effort;
@@ -5461,6 +5989,14 @@ impl PipeManager {
         config.source_hash = Some(simple_hash(&body));
 
         let content = serialize_pipe(&config, &body)?;
+        self.ensure_pipe_write_allowed(name, Some(&content))?;
+        // Rejected adoption must not create or overwrite a backup either.
+        if current_content.is_some() {
+            let backup_path = dest_dir.join("pipe.md.bak");
+            if let Err(e) = std::fs::copy(&current_path, &backup_path) {
+                warn!("failed to backup pipe.md for '{}': {}", name, e);
+            }
+        }
         atomic_write(&current_path, &content)?;
 
         self.load_pipes().await?;
@@ -5520,6 +6056,12 @@ impl PipeManager {
         // Clean up device-local enabled override
         if let Err(e) = remove_local_override(&self.pipes_dir, name) {
             warn!("failed to remove local override for '{}': {}", name, e);
+        }
+        if let Err(e) = remove_local_run_destination(&self.pipes_dir, name) {
+            warn!(
+                "failed to remove local run destination for '{}': {}",
+                name, e
+            );
         }
 
         let mut pipes = self.pipes.lock().await;
@@ -5643,6 +6185,7 @@ impl PipeManager {
         let pipes = self.pipes.clone();
         let logs = self.logs.clone();
         let running = self.running.clone();
+        let lifecycle = self.lifecycle.clone();
         let running_execution_ids = self.running_execution_ids.clone();
         let executors = self.executors.clone();
         let pipes_dir = self.pipes_dir.clone();
@@ -5836,33 +6379,17 @@ impl PipeManager {
                         }
                     }
 
-                    // connection_trigger events are addressed to a specific pipe
-                    // (the watcher already matched the source and wrote
-                    // .trigger-context.json), so fire that pipe directly — no
-                    // trigger.events string matching needed.
+                    // Source deliveries use the same matching/defer path as
+                    // meeting events. Context travels with the event instead of
+                    // being written by a producer while a prior run is active.
                     while let Some(e) = connection_trigger_rx.next().now_or_never().flatten() {
-                        if let Some(target) = e.data.get("pipe").and_then(|v| v.as_str()) {
-                            for (name, config, _body) in &pipe_snapshot {
-                                if name == target && config.enabled {
-                                    info!("scheduler: connection trigger fired pipe '{}'", name);
-                                    last_run.remove(name);
-                                    // No key: connection triggers already have their
-                                    // own committed-cursor dedupe in
-                                    // connection_triggers.rs, so they must not be
-                                    // suppressed a second time here.
-                                    event_triggered.insert(
-                                        name.clone(),
-                                        EventTrigger {
-                                            name: e.name.clone(),
-                                            key: None,
-                                            dedupe_key: None,
-                                            target_pipe: None,
-                                            data: e.data.clone(),
-                                        },
-                                    );
-                                    connection_triggered.insert(name.clone());
-                                }
-                            }
+                        if let Some(target) = e
+                            .data
+                            .get("pipe")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned)
+                        {
+                            pending_events.push(PendingEvent::targeted(e.name, e.data, &target));
                         }
                     }
 
@@ -5880,7 +6407,7 @@ impl PipeManager {
                                 continue;
                             }
                             if let Some(ref trigger) = config.trigger {
-                                if !trigger.events.iter().any(|e| e == event_name) {
+                                if !pending_matches_trigger(pending, name, trigger) {
                                     continue;
                                 }
 
@@ -5908,8 +6435,21 @@ impl PipeManager {
 
                                 let incoming_trigger = EventTrigger {
                                     name: event_name.clone(),
-                                    key: event_identity_key(data),
-                                    dedupe_key: event_dedupe_key(event_name, data),
+                                    key: if event_name == "connection_trigger" {
+                                        data.get("delivery_id")
+                                            .and_then(|v| v.as_str())
+                                            .map(str::to_owned)
+                                    } else {
+                                        event_identity_key(data)
+                                    },
+                                    // Source cursors own their acknowledgment/retry
+                                    // protocol; a scheduler DB claim would prevent
+                                    // redelivery after a lost completion event.
+                                    dedupe_key: if event_name == "connection_trigger" {
+                                        None
+                                    } else {
+                                        event_dedupe_key(event_name, data)
+                                    },
                                     target_pipe: pending.target_pipe.clone(),
                                     data: data.clone(),
                                 };
@@ -5971,6 +6511,13 @@ impl PipeManager {
                     }
                 }
 
+                connection_triggered.extend(
+                    event_triggered
+                        .iter()
+                        .filter(|(_, event)| event.name == "connection_trigger")
+                        .map(|(name, _)| name.clone()),
+                );
+
                 for (name, config, body) in &pipe_snapshot {
                     if !config.enabled {
                         continue;
@@ -6028,21 +6575,15 @@ impl PipeManager {
                     // Check not already queued or running
                     {
                         let qr = queued_or_running.lock().await;
-                        if qr.contains(name) {
+                        if qr.contains(name) || running.lock().await.contains_key(name) {
                             // Hold an event trigger back rather than dropping it —
                             // the run in flight may be for a different event.
-                            // Connection triggers are excluded: they are addressed
-                            // to a pipe by name, so replaying them through event
-                            // matching wouldn't fire anything, and their watcher
-                            // already retries uncommitted fires.
-                            if !connection_triggered.contains(name) {
-                                if let Some(t) = event_triggered.get(name) {
-                                    deferred.push(PendingEvent {
-                                        name: t.name.clone(),
-                                        data: t.data.clone(),
-                                        target_pipe: t.target_pipe.clone(),
-                                    });
-                                }
+                            if let Some(t) = event_triggered.get(name) {
+                                deferred.push(PendingEvent {
+                                    name: t.name.clone(),
+                                    data: t.data.clone(),
+                                    target_pipe: t.target_pipe.clone(),
+                                });
                             }
                             continue;
                         }
@@ -6141,7 +6682,31 @@ impl PipeManager {
                         executor_config,
                         active_preset_id,
                         active_preset_idx,
-                    ) = if config.agent == "cloud-agent" {
+                    ) = if let Some(preset) = mastra_workflow_preset(config, &executors) {
+                        (
+                            preset.model,
+                            preset.provider,
+                            preset.url,
+                            None,
+                            preset.prompt,
+                            workflow_mastra::AGENT.to_string(),
+                            None,
+                            None,
+                            None,
+                        )
+                    } else if let Some(chat_config) = existing_chat_executor_config(config) {
+                        (
+                            "existing chat".to_string(),
+                            None,
+                            None,
+                            None,
+                            None,
+                            CHAT_DESTINATION_EXECUTOR.to_string(),
+                            Some(chat_config),
+                            None,
+                            None,
+                        )
+                    } else if config.agent == "cloud-agent" {
                         let cloud = match cloud_agent_run_settings(config, body) {
                             Ok(cloud) => cloud,
                             Err(error) => {
@@ -6345,6 +6910,49 @@ impl PipeManager {
                         }
                     };
 
+                    // Manual starts and scheduler starts must reserve the same
+                    // slot before touching per-run files or waiting for a
+                    // semaphore. A PID of zero means startup, not an idle pipe.
+                    // Recheck atomically: a manual start may have won since the
+                    // earlier queue/PID guards.
+                    let shared_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+                    let handle = ExecutionHandle::new(shared_pid.clone());
+                    let lifecycle_guard = lifecycle.lock().await;
+                    let still_enabled = pipes
+                        .lock()
+                        .await
+                        .get(name)
+                        .is_some_and(|(current, _, _)| current.enabled);
+                    let claimed = {
+                        let mut active = running.lock().await;
+                        if !still_enabled
+                            || crate::background_work::is_suspended()
+                            || active.contains_key(name)
+                        {
+                            false
+                        } else {
+                            active.insert(name.clone(), handle.clone());
+                            true
+                        }
+                    };
+                    drop(lifecycle_guard);
+                    if !claimed {
+                        queued_or_running.lock().await.remove(name);
+                        if let (Some((event, key)), Some(store)) = (&event_claim, store.as_ref()) {
+                            let _ = store.release_event_run(name, event, key).await;
+                        }
+                        if let Some(t) = event_triggered.get(name) {
+                            deferred.push(PendingEvent {
+                                name: t.name.clone(),
+                                data: t.data.clone(),
+                                target_pipe: t.target_pipe.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                    let run_handle = handle.clone();
+                    let stop_requested = handle.stop_requested.clone();
+
                     // Pre-configure pi with the pipe's provider
                     let mut pipe_token: Option<String> = None;
                     if run_agent == "pi" {
@@ -6361,12 +6969,13 @@ impl PipeManager {
                             warn!("scheduler: failed to pre-configure pi provider: {}", e);
                         }
                     }
-                    if matches!(run_agent.as_str(), "pi" | "acp") {
+                    if matches!(run_agent.as_str(), "pi" | "acp" | workflow_mastra::AGENT) {
                         pipe_token = setup_pipe_permissions(
                             &pipes_dir.join(name),
                             config,
                             token_registry.as_ref(),
                             triggered_by_event && event_runs_are_read_only(config),
+                            api_port,
                         )
                         .await;
                     }
@@ -6403,8 +7012,14 @@ impl PipeManager {
                         api_port,
                         preset_prompt.as_deref(),
                         combined_context.as_deref(),
+                        event_triggered
+                            .get(name)
+                            .map(|event| (event.name.as_str(), &event.data)),
                     );
                     let pipe_name = name.clone();
+                    let has_chat_destination = config.run_in.is_some();
+                    let existing_chat_id =
+                        config.existing_chat_id().ok().flatten().map(str::to_string);
                     let is_event_triggered = triggered_by_event;
                     let trigger = trigger.to_string();
                     let logs_ref = logs.clone();
@@ -6412,7 +7027,11 @@ impl PipeManager {
                     let running_exec_ids_ref = running_execution_ids.clone();
                     let pipes_dir_for_log = pipes_dir.clone();
                     let on_complete = on_run_complete.clone();
-                    let on_output = on_output_line.clone();
+                    let on_output = if has_chat_destination {
+                        None
+                    } else {
+                        on_output_line.clone()
+                    };
                     let store_ref = store.clone();
                     let token_registry_ref = token_registry.clone();
                     let mcp_session_access_ref = mcp_session_access.clone();
@@ -6426,17 +7045,41 @@ impl PipeManager {
                     let queued_ref = queued_or_running.clone();
                     let mcp_server_allowlist = selected_mcp_server_ids(config);
 
-                    // Tell the pipe which event fired it, so it acts on that
-                    // meeting instead of guessing at the most recent one.
-                    //
-                    // Skipped for connection triggers: their watcher already wrote
-                    // the same file with the items it detected, and overwriting it
-                    // would take that payload away from the pipe.
-                    if !connection_triggered.contains(name) {
-                        if let Some(t) = event_triggered.get(name) {
-                            write_event_trigger_context(&pipe_dir, t);
+                    // This pipe has passed the busy/queue guards. Only its
+                    // selected delivery can now replace the context file.
+                    if let Some(t) = event_triggered.get(name) {
+                        if !write_event_trigger_context(&pipe_dir, t)
+                            && t.name == "connection_trigger"
+                        {
+                            warn!(
+                                "scheduler: cannot persist source context for '{}'; deferring",
+                                name
+                            );
+                            queued_or_running.lock().await.remove(name);
+                            handle.mark_finished();
+                            running.lock().await.remove(name);
+                            if let Some(ref token) = pipe_token {
+                                cleanup_pipe_token(token, token_registry.as_ref());
+                            }
+                            if let (Some((event, key)), Some(store)) =
+                                (&event_claim, store.as_ref())
+                            {
+                                let _ = store.release_event_run(name, event, key).await;
+                            }
+                            deferred.push(PendingEvent {
+                                name: t.name.clone(),
+                                data: t.data.clone(),
+                                target_pipe: t.target_pipe.clone(),
+                            });
+                            continue;
                         }
                     }
+                    let source_delivery_id = event_triggered
+                        .get(name)
+                        .filter(|t| t.name == "connection_trigger")
+                        .and_then(|t| t.data.get("delivery_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
 
                     let claim_for_release = event_claim.clone();
                     // Execution metadata and the pipe-facing context keep the
@@ -6447,7 +7090,9 @@ impl PipeManager {
                     let fallback_event_context = event_triggered.get(name).cloned();
                     let fallback_runner = fallback_runner.clone();
                     let fallback_registry = fallback_registry.clone();
-                    let max_fallback_attempts = if is_enterprise_managed(config) {
+                    let max_fallback_attempts = if run_agent == CHAT_DESTINATION_EXECUTOR
+                        || is_enterprise_managed(config)
+                    {
                         1
                     } else {
                         preset_ids.len().min(preset_fallback::MAX_FALLBACK_DEPTH)
@@ -6459,14 +7104,56 @@ impl PipeManager {
                         // for low latency but still take a permit from a separate,
                         // higher-capacity semaphore so a burst can't spawn
                         // unbounded concurrent agent subprocesses.
-                        let _permit = if !is_event_triggered {
-                            semaphore
-                                .acquire()
-                                .await
-                                .expect("execution semaphore closed")
+                        let capacity = if !is_event_triggered {
+                            &semaphore
                         } else {
-                            event_sem.acquire().await.expect("event semaphore closed")
+                            &event_sem
                         };
+                        let permit = tokio::select! {
+                            biased;
+                            _ = run_handle.wait_for_stop() => None,
+                            permit = capacity.acquire() => Some(permit.expect("execution semaphore closed")),
+                        };
+                        // A queued Stop must not wait for preceding runs, model
+                        // setup, or the rate-limit spacing between scheduled runs.
+                        // No subprocess or execution row exists yet on this path.
+                        if permit.is_none()
+                            || stop_requested.load(std::sync::atomic::Ordering::SeqCst)
+                            || crate::background_work::is_suspended()
+                        {
+                            if let Some(ref token) = pipe_token {
+                                cleanup_pipe_token(token, token_registry_ref.as_ref());
+                            }
+                            if let (Some((event, key)), Some(ref store)) =
+                                (&claim_for_release, &store_ref)
+                            {
+                                if let Err(error) =
+                                    store.release_event_run(&pipe_name, event, key).await
+                                {
+                                    warn!("scheduler: could not release cancelled event claim for '{}': {}", pipe_name, error);
+                                }
+                            }
+                            queued_ref.lock().await.remove(&pipe_name);
+                            run_handle.mark_finished();
+                            running_ref.lock().await.remove(&pipe_name);
+                            // Source watchers need a failed completion to retry
+                            // an unprocessed delivery after recording resumes.
+                            emit_pipe_completed_with_delivery(
+                                &pipe_name,
+                                false,
+                                0.0,
+                                source_delivery_id,
+                            );
+                            if let Some(ref cb) = on_complete {
+                                cb(&pipe_name, None, &trigger, false, 0.0, Some("cancelled"));
+                            }
+                            info!(
+                                "scheduler: cancelled queued pipe '{}' before execution",
+                                pipe_name
+                            );
+                            return;
+                        };
+                        let _permit = permit;
 
                         // Count concurrent event-triggered runs (drops on every
                         // exit path); the peak feeds the pipe_scheduled_run
@@ -6477,17 +7164,8 @@ impl PipeManager {
                             None
                         };
 
-                        let shared_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-                        let handle = ExecutionHandle::new(shared_pid.clone());
-                        let run_handle = handle.clone();
-                        let stop_requested = handle.stop_requested.clone();
-
-                        // Mark running + write PID file only after acquiring the permit,
-                        // so the UI shows accurate state (not "running" while queued).
-                        {
-                            let mut r = running_ref.lock().await;
-                            r.insert(pipe_name.clone(), handle);
-                        }
+                        // The shared slot was reserved before preparation. Keep
+                        // that same handle, including a Stop requested in queue.
                         // Sentinel 0 — see start_pipe_background.
                         write_pid_file(&pipes_dir_for_mark, &pipe_name, 0);
 
@@ -6507,7 +7185,11 @@ impl PipeManager {
                                 .await
                             {
                                 Ok(id) => {
-                                    if history_enabled {
+                                    if let Some(conversation_id) = existing_chat_id.as_deref() {
+                                        let _ = store
+                                            .set_execution_conversation_id(id, conversation_id)
+                                            .await;
+                                    } else if history_enabled {
                                         let conversation_id =
                                             pipe_conversation_id(&pipe_name, id, true);
                                         let _ = store
@@ -6560,26 +7242,11 @@ impl PipeManager {
                         let sched_pipe_name = pipe_name.clone();
                         let sched_exec_id = exec_id.unwrap_or(0);
                         let sched_on_output = on_output.clone();
-                        // Tee the full agent event stream to a per-run
-                        // trajectory file (model-training/eval export).
-                        let mut sched_trajectory = trajectory::TrajectoryWriter::create(
-                            &pipes_dir_for_log,
-                            &sched_pipe_name,
-                            sched_exec_id,
-                            &model,
-                            &prompt,
-                        );
                         tokio::spawn(async move {
                             while let Some(line) = line_rx.recv().await {
-                                if let Some(ref mut tw) = sched_trajectory {
-                                    tw.append_line(&line);
-                                }
                                 if let Some(ref cb) = sched_on_output {
                                     cb(&sched_pipe_name, sched_exec_id, history_enabled, &line);
                                 }
-                            }
-                            if let Some(tw) = sched_trajectory.take() {
-                                tw.finish();
                             }
                             // Channel closed — pipe process exited. Emit a done sentinel.
                             if let Some(ref cb) = sched_on_output {
@@ -6662,6 +7329,12 @@ impl PipeManager {
                                     &output.stderr,
                                     &filtered_stdout,
                                 );
+                                log_read_tool_failures(
+                                    &pipe_name,
+                                    exec_id,
+                                    classified.status,
+                                    &filtered_stdout,
+                                );
                                 let session_path = find_latest_pi_session(&pipe_dir)
                                     .map(|p| p.to_string_lossy().to_string());
                                 if let (Some(ref store), Some(id)) = (&store_ref, exec_id) {
@@ -6715,7 +7388,7 @@ impl PipeManager {
                                 error!("pipe '{}' error: {}", pipe_name, e);
                                 let cancelled = was_cancelled();
                                 let status = if cancelled { "cancelled" } else { "failed" };
-                                let error_type = if cancelled { "cancelled" } else { "crash" };
+                                let error_type = executor_error_type(&e.to_string(), cancelled);
                                 let error_message =
                                     if cancelled { None } else { Some(e.to_string()) };
                                 if let (Some(ref store), Some(id)) = (&store_ref, exec_id) {
@@ -6744,7 +7417,7 @@ impl PipeManager {
                                         stdout: String::new(),
                                         stderr: e.to_string(),
                                     },
-                                    Some("crash".to_string()),
+                                    Some(error_type.to_string()),
                                 )
                             }
                             Err(_elapsed) => {
@@ -6918,15 +7591,11 @@ impl PipeManager {
                         }
 
                         // Emit pipe_completed event so other pipes can chain
-                        let event_name = format!("pipe_completed:{}", name_for_cb);
-                        let _ = screenpipe_events::send_event(
-                            &event_name,
-                            screenpipe_events::PipeCompletedEvent {
-                                pipe_name: name_for_cb.clone(),
-                                success,
-                                duration_secs,
-                                timestamp: chrono::Utc::now(),
-                            },
+                        emit_pipe_completed_with_delivery(
+                            &name_for_cb,
+                            success,
+                            duration_secs,
+                            source_delivery_id,
                         );
 
                         // Fire run-complete callback (analytics, etc.)
@@ -7049,7 +7718,7 @@ impl PipeManager {
             // can't stall the poll loop. API-poll sources (Slack/Notion) hit the
             // local proxy on api_base; the file source (Obsidian) ignores it.
             let http = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
+                .timeout(connection_triggers::LOCAL_REQUEST_TIMEOUT)
                 .build()
                 .unwrap_or_default();
             // Learn when fired pipe runs finish so we can commit (or retry) the
@@ -7084,7 +7753,7 @@ impl PipeManager {
                         .collect()
                 };
                 // Drain pipe_completed:* events since the last tick.
-                let mut completions: Vec<(String, bool)> = Vec::new();
+                let mut completions: Vec<(String, bool, Option<String>)> = Vec::new();
                 while let Some(e) = completed_rx.next().now_or_never().flatten() {
                     if e.name.starts_with("pipe_completed:") {
                         let pipe = e
@@ -7098,7 +7767,14 @@ impl PipeManager {
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
                         if let Some(pipe) = pipe {
-                            completions.push((pipe, success));
+                            completions.push((
+                                pipe,
+                                success,
+                                e.data
+                                    .get("source_delivery_id")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_owned),
+                            ));
                         }
                     }
                 }
@@ -7159,6 +7835,11 @@ impl PipeManager {
 
     /// Copy built-in pipe templates into pipes_dir if they don't exist.
     pub fn install_builtin_pipes(&self) -> Result<()> {
+        if let Some(data_dir) = self.pipes_dir.parent() {
+            if let Err(error) = crate::starter_skills::install_store(&data_dir.join("skills")) {
+                warn!("could not install starter skills: {error}");
+            }
+        }
         // Manual pipes are bundled as templates. Scheduled pipes (idea-tracker,
         // obsidian-sync) are available from the pipe store instead.
         let tombstones = read_tombstones(&self.pipes_dir);
@@ -7168,25 +7849,12 @@ impl PipeManager {
             let pipe_md = dir.join("pipe.md");
             if !pipe_md.exists() {
                 // Check tombstone — user may have intentionally deleted this pipe
-                if let Some(entry) = tombstones.get(name) {
-                    let new_hash = simple_hash(content);
-                    if entry.content_hash.as_deref() == Some(&new_hash) {
-                        // Same content as when deleted — respect user's deletion
-                        debug!(
-                            "skipping tombstoned builtin pipe '{}' (content unchanged)",
-                            name
-                        );
-                        continue;
-                    }
-                    // Content changed (new app version) — install updated version
-                    // and clear the tombstone so user gets the improvement
-                    info!(
-                        "builtin pipe '{}' updated since deletion, re-installing",
-                        name
-                    );
-                    if let Err(e) = remove_tombstone(&self.pipes_dir, name) {
-                        warn!("failed to remove tombstone for '{}': {}", name, e);
-                    }
+                if tombstones.contains_key(name) {
+                    // Only an explicit install may undo a deletion. Updated
+                    // prompts and legacy tombstones without hashes must not
+                    // silently restore an event-triggered or scheduled task.
+                    debug!("skipping deleted builtin pipe '{}'", name);
+                    continue;
                 }
                 std::fs::create_dir_all(&dir)?;
                 atomic_write(&pipe_md, content)?;
@@ -7201,6 +7869,24 @@ impl PipeManager {
                         "migrated built-in pipe '{}' (fixed stale instructions)",
                         name
                     );
+                }
+            }
+        }
+
+        const RETIRED_WORKFLOW_PIPES: &[&str] = &[
+            "workflow-activity",
+            "workflow-patterns",
+            "workflow-procedures",
+            "workflow-timing",
+            "workflow-discovery",
+        ];
+        for name in RETIRED_WORKFLOW_PIPES {
+            let pipe_md = self.pipes_dir.join(name).join("pipe.md");
+            if let Ok(local) = std::fs::read_to_string(&pipe_md) {
+                if local.contains("\nenabled: true\n") {
+                    let disabled = local.replacen("\nenabled: true\n", "\nenabled: false\n", 1);
+                    atomic_write(&pipe_md, &disabled)?;
+                    info!("disabled retired legacy workflow pipe '{}'", name);
                 }
             }
         }
@@ -7258,6 +7944,7 @@ pub fn parse_frontmatter(content: &str) -> Result<(PipeConfig, String)> {
     let body = rest[end + 4..].trim().to_string();
 
     let config: PipeConfig = serde_yaml::from_str(yaml_str)?;
+    config.existing_chat_id()?;
 
     Ok((config, body))
 }
@@ -7301,6 +7988,8 @@ pub fn serialize_pipe(config: &PipeConfig, body: &str) -> Result<String> {
         "connections",
         "permissions",
         "timeout",
+        "history",
+        "run_in",
         "trigger",
         "source_slug",
         "installed_version",
@@ -7398,39 +8087,75 @@ fn render_prompt_with_port(
     _api_port: u16,
     _system_prompt: Option<&str>,
     extra_context: Option<&str>,
+    event: Option<(&str, &serde_json::Value)>,
 ) -> String {
     let now = Local::now();
     let date = now.format("%Y-%m-%d").to_string();
     let timezone = now.format("%Z").to_string();
     let tz_offset = now.format("%:z").to_string();
 
-    // Compute lookback from schedule interval (capped at 8h)
-    let lookback_duration = parse_duration_str(&config.schedule)
-        .unwrap_or(std::time::Duration::from_secs(3600))
-        .min(std::time::Duration::from_secs(8 * 3600));
-    let start_time = (now
-        - chrono::Duration::from_std(lookback_duration).unwrap_or(chrono::Duration::hours(1)))
-    .to_utc()
-    .format("%Y-%m-%dT%H:%M:%SZ")
-    .to_string();
-    let end_time = now.to_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-
-    let mut prompt = String::new();
-
-    let header = format!(
-        r#"Default run lookback: {start_time} to {end_time}
+    // Workflow batches resume their durable coverage cursor. A schedule-derived
+    // lookback can skip unread history, so only their pipeline supplies a range.
+    let mut prompt = if crate::workflows::workspace::is_task(&config.name) {
+        "Workflow run: use workflow_workspace context; its cycle is the requested window. Investigate with the normal screenpipe-api skill. Save drafts and decisions with workflow_workspace.\n".to_string()
+    } else if crate::workflows::pipeline::stage(&config.name).is_some() {
+        "Workflow run: follow the task instructions and read /workflows/pipeline; pipeline.window is the authoritative window.\n".to_string()
+    } else {
+        let lookback_duration = parse_duration_str(&config.schedule)
+            .unwrap_or(std::time::Duration::from_secs(3600))
+            .min(std::time::Duration::from_secs(8 * 3600));
+        let start_time = (now
+            - chrono::Duration::from_std(lookback_duration).unwrap_or(chrono::Duration::hours(1)))
+        .to_utc()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+        let end_time = now.to_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        format!(
+            r#"Default run lookback: {start_time} to {end_time}
 Structured output targets may declare an authoritative time range that overrides this default for that target.
-Run date: {date}
+"#
+        )
+    };
+
+    prompt.push_str(&format!(
+        r#"Run date: {date}
+Run context time: {}
+Execution budget: {} seconds. Check the clock and reserve time for required writes and verification.
 Timezone: {timezone} (UTC{tz_offset})
 Pipe name: {}
 "#,
+        now.to_rfc3339(),
+        config.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS),
         config.name
-    );
-
-    prompt.push_str(&header);
+    ));
 
     if let Some(ctx) = extra_context {
         prompt.push_str(ctx);
+    }
+
+    let triggered_by_imap = event.is_some_and(|(name, data)| {
+        name == "connection_trigger" && data["context"]["app"].as_str() == Some("imap")
+    });
+    if triggered_by_imap {
+        prompt.push_str(
+            "\nThis run was triggered by IMAP. Read instance, filter.mailbox, and uid_validity from `./.trigger-context.json`. Use that account and mailbox. When uid_validity is present, pass it as a query parameter when fetching messages by UID. A null instance means the default inbox. If the API reports that UIDVALIDITY changed, these UIDs are stale and must not be fetched in the new generation.\n",
+        );
+    } else {
+        let imap_accounts: Vec<_> = config
+            .connections
+            .iter()
+            .filter_map(|connection| match connection.split_once(':') {
+                Some(("imap", instance)) => Some(Some(instance)),
+                None if connection == "imap" => Some(None),
+                _ => None,
+            })
+            .collect();
+        if !imap_accounts.is_empty() {
+            prompt.push_str(&format!(
+                "\nUse the task's selected IMAP instances for email reads (null means the default inbox): {}\n",
+                serde_json::json!(imap_accounts)
+            ));
+        }
     }
 
     prompt.push_str("\nDo the work described above now. Do NOT re-run this pipe via CLI.");
@@ -7497,19 +8222,27 @@ const EVENT_TRIGGER_CONTEXT_FILE: &str = ".trigger-context.json";
 ///
 /// Without this a `meeting_ended` pipe has to guess which meeting it was woken
 /// for, which goes wrong exactly when two meetings end close together.
-fn write_event_trigger_context(pipe_dir: &Path, trigger: &EventTrigger) {
+fn write_event_trigger_context(pipe_dir: &Path, trigger: &EventTrigger) -> bool {
     if !pipe_dir.is_dir() {
-        return;
+        return false;
     }
-    let ctx = serde_json::json!({
-        "event": trigger.name,
-        "key": trigger.key,
-        "data": trigger.data,
-        "triggered_at": Utc::now().to_rfc3339(),
-    });
-    if let Ok(s) = serde_json::to_string_pretty(&ctx) {
-        let _ = atomic_write(&pipe_dir.join(EVENT_TRIGGER_CONTEXT_FILE), &s);
-    }
+    let ctx = if trigger.name == "connection_trigger" {
+        // Preserve the existing source context shape for installed Pipe prompts.
+        match trigger.data.get("context") {
+            Some(context) if context.is_object() => context.clone(),
+            _ => return trigger.data.get("delivery_id").is_none(), // legacy producers wrote their own context
+        }
+    } else {
+        serde_json::json!({
+            "event": trigger.name,
+            "key": trigger.key,
+            "data": trigger.data,
+            "triggered_at": Utc::now().to_rfc3339(),
+        })
+    };
+    serde_json::to_string_pretty(&ctx)
+        .ok()
+        .is_some_and(|s| atomic_write(&pipe_dir.join(EVENT_TRIGGER_CONTEXT_FILE), &s).is_ok())
 }
 
 /// One event delivery that matched a pipe's `trigger.events`.
@@ -7581,6 +8314,9 @@ fn resolve_same_tick_event(
         return SameTickEventResolution::DeferIncoming;
     }
 
+    if existing.name == "connection_trigger" && existing.key == incoming.key {
+        return SameTickEventResolution::KeepExisting;
+    }
     if existing.dedupe_key.is_some() && existing.dedupe_key == incoming.dedupe_key {
         return SameTickEventResolution::KeepExisting;
     }
@@ -7626,6 +8362,28 @@ impl PendingEvent {
         self.target_pipe
             .as_deref()
             .is_none_or(|target| target == pipe_name)
+    }
+}
+
+/// Addressed source deliveries share the scheduler's ordinary event queue,
+/// but their subscription must still exist when the delayed event is consumed.
+fn pending_matches_trigger(pending: &PendingEvent, pipe: &str, trigger: &TriggerConfig) -> bool {
+    if pending.name != "connection_trigger" {
+        return trigger.events.iter().any(|event| event == &pending.name);
+    }
+    if pending.target_pipe.as_deref() != Some(pipe) {
+        return false;
+    }
+    match pending
+        .data
+        .get("subscription_key")
+        .and_then(|v| v.as_str())
+    {
+        Some(key) => trigger
+            .sources
+            .iter()
+            .any(|source| connection_triggers::subscription_key(pipe, source) == key),
+        None => !trigger.sources.is_empty(), // legacy source producer
     }
 }
 
@@ -7676,6 +8434,13 @@ fn event_identity_key(data: &serde_json::Value) -> Option<String> {
 /// new transcript generation that needs its own summary. Legacy emitters that
 /// do not include `meeting_end` retain the old meeting-id-only behavior.
 fn event_dedupe_key(event_name: &str, data: &serde_json::Value) -> Option<String> {
+    if event_name == "connection_trigger" {
+        return data
+            .get("delivery_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+    }
     let identity = event_identity_key(data)?;
     if event_name != "meeting_ended" {
         return Some(identity);
@@ -7691,6 +8456,28 @@ fn event_dedupe_key(event_name: &str, data: &serde_json::Value) -> Option<String
         Some(value) => format!("{}@{}", identity, value),
         None => identity,
     })
+}
+
+fn emit_pipe_completed(pipe_name: &str, success: bool, duration_secs: f64) {
+    emit_pipe_completed_with_delivery(pipe_name, success, duration_secs, None);
+}
+
+fn emit_pipe_completed_with_delivery(
+    pipe_name: &str,
+    success: bool,
+    duration_secs: f64,
+    source_delivery_id: Option<String>,
+) {
+    let _ = screenpipe_events::send_event(
+        format!("{PIPE_COMPLETED_EVENT_PREFIX}{pipe_name}"),
+        screenpipe_events::PipeCompletedEvent {
+            pipe_name: pipe_name.to_string(),
+            success,
+            duration_secs,
+            timestamp: Utc::now(),
+            source_delivery_id,
+        },
+    );
 }
 
 fn pipe_completed_source(event_name: &str) -> Option<&str> {
@@ -8650,8 +9437,89 @@ mod tests {
     use super::*;
     use crate::agents::{AgentOutput, ExecutionHandle, SharedPid};
     use chrono::{TimeZone, Timelike};
+    use futures::{FutureExt, StreamExt};
     use std::path::Path;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn file_read_failure_diagnostics_exclude_private_tool_content() {
+        let event = |text: &str, is_error: bool| {
+            serde_json::json!({
+                "type": "tool_execution_end", "toolName": "read", "isError": is_error,
+                "result": {"content": [{"type": "text", "text": text}]}
+            })
+            .to_string()
+        };
+        let stdout = [
+            event(
+                "ENOENT: no such file or directory, access '/workflows/context'",
+                true,
+            ),
+            event(
+                "EACCES: permission denied, access '/private/customer.txt'",
+                true,
+            ),
+            event("ENOENT: this is successful file content", false),
+            event("private unknown failure", true),
+        ]
+        .join("\n");
+        let summary = super::read_tool_failure_summary(&stdout);
+        assert!(summary.contains("read cause=ENOENT target=workflow_api_endpoint failures=1"));
+        assert!(summary.contains("read cause=EACCES target=local_file failures=1"));
+        assert!(summary.contains("read cause=unknown target=local_file failures=1"));
+        assert!(!summary.contains("private"));
+        assert!(!summary.contains("customer"));
+        assert!(
+            super::read_tool_failure_summary(&event("private successful file", false)).is_empty()
+        );
+    }
+
+    #[test]
+    fn oversized_agent_history_preserves_terminal_success_and_error() {
+        for reason in ["stop", "error"] {
+            let mut output = crate::agents::pi::BoundedOutput::default();
+            output.push_line(r#"{"type":"agent_start"}"#);
+            let event = serde_json::json!({"type":"agent_end","messages":[
+                {"role":"toolResult","content":[{"type":"text","text":"x".repeat(300_000)}]},
+                {"role":"assistant","stopReason":reason,"content":[{"type":"text","text":"Saved the update."}]}
+            ]});
+            output.push_line(&event.to_string());
+            output.push_line(r#"{"type":"agent_settled"}"#);
+            let stored = filter_ndjson_stdout(&output.into_string());
+            assert!(stored.len() < 10_000);
+            assert_eq!(stdout_has_verified_pipe_result(&stored), reason == "stop");
+        }
+    }
+
+    #[test]
+    fn missing_save_receipt_fails_despite_normal_assistant_text() {
+        let stdout = r#"{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"No changes saved."}]}]}"#;
+        let stderr = r#"{"error":{"code":"missing_output","message":"The agent could not save a supported update."}}"#;
+        let result = classify_pipe_process_result(false, false, stderr, stdout);
+        assert_eq!(result.status, "failed");
+        assert_eq!(result.error_type.as_deref(), Some("missing_output"));
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("The agent could not save a supported update.")
+        );
+        assert_eq!(
+            classify_pipe_process_result(false, true, stderr, stdout).status,
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn skill_learning_is_opt_in_and_bounded() {
+        let (config, _) =
+            parse_frontmatter(include_str!("../../assets/pipes/skill-learning/pipe.md")).unwrap();
+        assert!(!config.enabled);
+        assert_eq!(config.agent, "pi");
+        assert_eq!(config.schedule, "every 6h");
+        assert_eq!(config.timeout, Some(180));
+        assert!(!config.subagent);
+        assert!(!config.history);
+        assert_eq!(config.artifacts[0].path, "output/latest-change.md");
+    }
 
     #[test]
     fn rotating_chatgpt_token_errors_require_reauthentication() {
@@ -8710,6 +9578,562 @@ mod tests {
         fn name(&self) -> &str {
             "sequenced-test"
         }
+    }
+
+    struct SourceContextExecutor {
+        contexts: std::sync::Mutex<Vec<serde_json::Value>>,
+        release: tokio::sync::Semaphore,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentExecutor for SourceContextExecutor {
+        async fn run(
+            &self,
+            _prompt: &str,
+            _model: &str,
+            working_dir: &Path,
+            _provider: Option<&str>,
+            _provider_url: Option<&str>,
+            _provider_api_key: Option<&str>,
+            _shared_pid: Option<SharedPid>,
+            _continue_session: bool,
+        ) -> Result<AgentOutput> {
+            let path = working_dir.join(EVENT_TRIGGER_CONTEXT_FILE);
+            let before = std::fs::read_to_string(&path)?;
+            self.contexts
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(&before)?);
+            self.release.acquire().await?.forget();
+            assert_eq!(
+                std::fs::read_to_string(&path)?,
+                before,
+                "queued source overwrote active context"
+            );
+            Ok(AgentOutput {
+                stdout: "saved".into(),
+                stderr: String::new(),
+                success: true,
+                pid: None,
+            })
+        }
+        fn kill(&self, _handle: &ExecutionHandle) -> Result<()> {
+            Ok(())
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn ensure_installed(&self) -> Result<()> {
+            Ok(())
+        }
+        fn name(&self) -> &str {
+            "source-context-test"
+        }
+    }
+
+    #[cfg(windows)]
+    struct WindowsLifecycleExecutor {
+        helper_pid_path: PathBuf,
+        parent_pid: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    #[cfg(windows)]
+    struct WindowsTestProcessGuard(Arc<std::sync::atomic::AtomicU32>);
+
+    #[cfg(windows)]
+    impl Drop for WindowsTestProcessGuard {
+        fn drop(&mut self) {
+            let pid = self.0.load(Ordering::SeqCst);
+            if pid != 0 {
+                let _ = crate::agents::pi::kill_process_group(pid);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[async_trait::async_trait]
+    impl AgentExecutor for WindowsLifecycleExecutor {
+        async fn run(
+            &self,
+            _prompt: &str,
+            _model: &str,
+            _working_dir: &Path,
+            _provider: Option<&str>,
+            _provider_url: Option<&str>,
+            _provider_api_key: Option<&str>,
+            shared_pid: Option<SharedPid>,
+            _continue_session: bool,
+        ) -> Result<AgentOutput> {
+            let pid_path = self.helper_pid_path.to_string_lossy().replace('\'', "''");
+            let script = format!(
+                "$helper = Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -PassThru; Set-Content -LiteralPath '{pid_path}' -Value $helper.Id; Start-Sleep -Seconds 60"
+            );
+            let mut child = tokio::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .creation_flags(0x08000000 | 0x00004000)
+                .spawn()?;
+            let pid = child.id().expect("synthetic parent pid");
+            self.parent_pid.store(pid, Ordering::SeqCst);
+            if let Some(shared_pid) = shared_pid.as_ref() {
+                if crate::agents::install_spawned_pid(shared_pid, pid) {
+                    crate::agents::pi::kill_process_group(pid)?;
+                }
+            }
+            let status = child.wait().await?;
+            Ok(AgentOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+                success: status.success(),
+                pid: Some(pid),
+            })
+        }
+
+        fn kill(&self, handle: &ExecutionHandle) -> Result<()> {
+            crate::agents::pi::kill_process_group(handle.current_pid())
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn ensure_installed(&self) -> Result<()> {
+            Ok(())
+        }
+        fn name(&self) -> &str {
+            "windows-lifecycle-test"
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_events_serialize_context_and_acknowledge_their_own_delivery() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        let name = "source-context-serialization";
+        let dir = pipes_dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pipe.md"), "---\nschedule: manual\nagent: mock\nmodel: test\ntrigger:\n  sources:\n    - app: audio\n      kind: phrase\n      filter:\n        phrases: start job\n---\nSave the matched transcript.\n").unwrap();
+        let src: SourceTrigger = serde_json::from_value(serde_json::json!({"app": "audio", "kind": "phrase", "filter": {"phrases": "start job"}})).unwrap();
+        let key = connection_triggers::subscription_key(name, &src);
+        let executor = Arc::new(SourceContextExecutor {
+            contexts: std::sync::Mutex::new(Vec::new()),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let mut executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::new();
+        executors.insert("mock".into(), executor.clone());
+        let mut manager = PipeManager::new(pipes_dir, executors, None, 0);
+        manager.load_pipes().await.unwrap();
+        let mut completed = screenpipe_events::subscribe_to_event::<serde_json::Value>(&format!(
+            "pipe_completed:{name}"
+        ));
+        manager.start_scheduler().await.unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let send = |id: &str| {
+            screenpipe_events::send_event(
+                "connection_trigger",
+                screenpipe_events::ConnectionTriggerEvent {
+                    pipe: name.into(),
+                    app: "audio".into(),
+                    kind: "phrase".into(),
+                    path: None,
+                    count: 1,
+                    timestamp: Utc::now(),
+                    delivery_id: Some(id.into()),
+                    subscription_key: Some(key.clone()),
+                    context: Some(serde_json::json!({"app": "audio", "items": [{"preview": id}]})),
+                },
+            )
+            .unwrap();
+        };
+        send("first");
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        for _ in 0..100 {
+            if executor.contexts.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(executor.contexts.lock().unwrap().len(), 1);
+        send("second");
+        send("second"); // repeated bus delivery must remain one queued run
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(executor.contexts.lock().unwrap().len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &std::fs::read_to_string(dir.join(EVENT_TRIGGER_CONTEXT_FILE)).unwrap()
+            )
+            .unwrap()["items"][0]["preview"],
+            "first"
+        );
+        executor.release.add_permits(1);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), completed.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.data["source_delivery_id"], "first");
+        assert_eq!(first.data["success"], true);
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        for _ in 0..100 {
+            if executor.contexts.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(executor.contexts.lock().unwrap().len(), 2);
+        executor.release.add_permits(1);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), completed.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.data["source_delivery_id"], "second");
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        manager.stop_scheduler().await;
+        assert_eq!(executor.contexts.lock().unwrap().len(), 2);
+        assert_eq!(
+            executor.contexts.lock().unwrap()[1]["items"][0]["preview"],
+            "second"
+        );
+    }
+
+    #[test]
+    fn source_events_validate_subscription_and_fail_closed_without_context() {
+        let src: SourceTrigger = serde_json::from_value(
+            serde_json::json!({"app": "audio", "filter": {"phrases": "start"}}),
+        )
+        .unwrap();
+        let trigger: TriggerConfig =
+            serde_json::from_value(serde_json::json!({"sources": [src]})).unwrap();
+        let data = serde_json::json!({"subscription_key": connection_triggers::subscription_key("jobs", &src), "delivery_id": "one"});
+        let pending = PendingEvent::targeted("connection_trigger".into(), data.clone(), "jobs");
+        assert!(pending_matches_trigger(&pending, "jobs", &trigger));
+        assert!(!pending_matches_trigger(&pending, "another-task", &trigger));
+        assert!(!pending_matches_trigger(
+            &pending,
+            "jobs",
+            &serde_json::from_value(serde_json::json!({})).unwrap()
+        ));
+        let event = EventTrigger {
+            name: "connection_trigger".into(),
+            key: Some("one".into()),
+            dedupe_key: None,
+            target_pipe: Some("jobs".into()),
+            data,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!write_event_trigger_context(dir.path(), &event));
+        assert!(!dir.path().join(EVENT_TRIGGER_CONTEXT_FILE).exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_event_cannot_replace_a_manual_start_or_its_context() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        let name = "manual-scheduled-admission";
+        let dir = pipes_dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pipe.md"), "---\nschedule: manual\nagent: mock\nmodel: test\ntrigger:\n  sources:\n    - app: audio\n      kind: phrase\n      filter:\n        phrases: start job\n---\nSave the matched transcript.\n").unwrap();
+        let src: SourceTrigger = serde_json::from_value(serde_json::json!({"app": "audio", "kind": "phrase", "filter": {"phrases": "start job"}})).unwrap();
+        let key = connection_triggers::subscription_key(name, &src);
+        let initial_context = r#"{"items":[{"preview":"manual"}]}"#;
+        std::fs::write(dir.join(EVENT_TRIGGER_CONTEXT_FILE), initial_context).unwrap();
+        let executor = Arc::new(SourceContextExecutor {
+            contexts: std::sync::Mutex::new(Vec::new()),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let mut executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::new();
+        executors.insert("mock".into(), executor.clone());
+        let mut manager = PipeManager::new(pipes_dir, executors, None, 0);
+        manager.load_pipes().await.unwrap();
+        manager.start_scheduler().await.unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        manager.start_pipe_background(name).await.unwrap();
+        for _ in 0..100 {
+            if executor.contexts.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(executor.contexts.lock().unwrap().len(), 1);
+        // No child PID yet. This is the native startup window that the old
+        // scheduler mistook for a stale PID file and an available task.
+        let manual_stop = manager.running.lock().await[name].stop_requested.clone();
+        screenpipe_events::send_event(
+            "connection_trigger",
+            screenpipe_events::ConnectionTriggerEvent {
+                pipe: name.into(),
+                app: "audio".into(),
+                kind: "phrase".into(),
+                path: None,
+                count: 1,
+                timestamp: Utc::now(),
+                delivery_id: Some("deferred".into()),
+                subscription_key: Some(key),
+                context: Some(serde_json::json!({"app":"audio","items":[{"preview":"scheduled"}]})),
+            },
+        )
+        .unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            executor.contexts.lock().unwrap().len(),
+            1,
+            "scheduler launched a duplicate agent"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(EVENT_TRIGGER_CONTEXT_FILE)).unwrap(),
+            initial_context
+        );
+        assert!(Arc::ptr_eq(
+            &manager.running.lock().await[name].stop_requested,
+            &manual_stop
+        ));
+        assert_eq!(
+            manager.stop_pipe(name).await.unwrap(),
+            PipeStopStatus::StopPending
+        );
+        assert!(manual_stop.load(Ordering::SeqCst));
+        executor.release.add_permits(1);
+        for _ in 0..100 {
+            if !manager.running.lock().await.contains_key(name) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        for _ in 0..100 {
+            if executor.contexts.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            executor.contexts.lock().unwrap().len(),
+            2,
+            "deferred event was lost"
+        );
+        executor.release.add_permits(1);
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        manager.stop_scheduler().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_scheduler_reservation_blocks_a_racing_manual_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        let event = "test_queued_manual_admission";
+        // Fill all event permits, leaving the last task queued with no PID.
+        // The old scheduler reserved only after acquiring a permit, so a
+        // manual run could start and later have its handle overwritten.
+        for i in 0..=EVENT_TRIGGERED_CONCURRENCY_LIMIT {
+            let dir = pipes_dir.join(format!("queued-admission-{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("pipe.md"), format!("---\nschedule: manual\nagent: mock\nmodel: test\ntrigger:\n  events:\n    - {event}\n---\nCheck the source.\n")).unwrap();
+            std::fs::write(
+                dir.join(EVENT_TRIGGER_CONTEXT_FILE),
+                r#"{"items":[{"preview":"original"}]}"#,
+            )
+            .unwrap();
+        }
+        let executor = Arc::new(SourceContextExecutor {
+            contexts: std::sync::Mutex::new(Vec::new()),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let mut executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::new();
+        executors.insert("mock".into(), executor.clone());
+        let mut manager = PipeManager::new(pipes_dir, executors, None, 0);
+        manager.load_pipes().await.unwrap();
+        manager.start_scheduler().await.unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        screenpipe_events::send_event("workflow_event", serde_json::json!({"event_type":event}))
+            .unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            executor.contexts.lock().unwrap().len(),
+            EVENT_TRIGGERED_CONCURRENCY_LIMIT
+        );
+        let queued = format!("queued-admission-{}", EVENT_TRIGGERED_CONCURRENCY_LIMIT);
+        assert!(
+            manager.start_pipe_background(&queued).await.is_err(),
+            "manual run stole the scheduled task's reserved slot"
+        );
+        executor
+            .release
+            .add_permits(EVENT_TRIGGERED_CONCURRENCY_LIMIT + 1);
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            executor.contexts.lock().unwrap().len(),
+            EVENT_TRIGGERED_CONCURRENCY_LIMIT + 1
+        );
+        manager.stop_scheduler().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_completion_starts_dependent_task_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        for (name, trigger) in [
+            ("manual-chain-source", ""),
+            (
+                "manual-chain-dependent",
+                "trigger:\n  events:\n    - pipe_completed:manual-chain-source\n",
+            ),
+            (
+                "manual-chain-disabled",
+                "enabled: false\ntrigger:\n  events:\n    - pipe_completed:manual-chain-source\n",
+            ),
+        ] {
+            let dir = pipes_dir.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("pipe.md"),
+                format!(
+                "---\nschedule: manual\nagent: mock\nmodel: test\n{trigger}---\nSave the result.\n"
+            ),
+            )
+            .unwrap();
+        }
+        let executor = Arc::new(SequencedExecutor {
+            outputs: std::sync::Mutex::new(VecDeque::from([
+                AgentOutput {
+                    stdout: "source saved".into(),
+                    stderr: String::new(),
+                    success: true,
+                    pid: None,
+                },
+                AgentOutput {
+                    stdout: "dependent saved".into(),
+                    stderr: String::new(),
+                    success: true,
+                    pid: None,
+                },
+            ])),
+            attempts: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::new();
+        executors.insert("mock".into(), executor.clone());
+        let mut manager = PipeManager::new(pipes_dir, executors, None, 0);
+        manager.load_pipes().await.unwrap();
+        let mut events = screenpipe_events::subscribe_to_event::<serde_json::Value>(
+            "pipe_completed:manual-chain-source",
+        );
+        manager.start_scheduler().await.unwrap();
+        // Let the scheduler subscribe before the manual API entry point runs.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        manager
+            .start_pipe_background("manual-chain-source")
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.next())
+            .await
+            .expect("manual completion event missing")
+            .unwrap();
+        assert_eq!(event.data["success"], true);
+        assert!(
+            manager.logs.lock().await["manual-chain-source"]
+                .back()
+                .unwrap()
+                .success
+        );
+        assert!(!manager
+            .running
+            .lock()
+            .await
+            .contains_key("manual-chain-source"));
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        for _ in 0..100 {
+            if manager
+                .logs
+                .lock()
+                .await
+                .get("manual-chain-dependent")
+                .and_then(|logs| logs.back())
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        manager.stop_scheduler().await;
+        assert!(
+            manager.logs.lock().await["manual-chain-dependent"]
+                .back()
+                .unwrap()
+                .success
+        );
+        assert_eq!(executor.attempts.lock().unwrap().len(), 2);
+        assert!(
+            events.next().now_or_never().is_none(),
+            "duplicate source completion"
+        );
+        assert!(!manager
+            .logs
+            .lock()
+            .await
+            .contains_key("manual-chain-disabled"));
+    }
+
+    #[tokio::test]
+    async fn manual_completion_reports_failure_after_persisting_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        let dir = pipes_dir.join("manual-failed-event");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("pipe.md"),
+            "---\nschedule: manual\nagent: mock\nmodel: test\n---\nDo work.\n",
+        )
+        .unwrap();
+        let executor = Arc::new(SequencedExecutor {
+            outputs: std::sync::Mutex::new(VecDeque::from([AgentOutput {
+                stdout: String::new(),
+                stderr: "missing output".into(),
+                success: false,
+                pid: None,
+            }])),
+            attempts: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::new();
+        executors.insert("mock".into(), executor);
+        let manager = PipeManager::new(pipes_dir, executors, None, 0);
+        manager.load_pipes().await.unwrap();
+        let mut events = screenpipe_events::subscribe_to_event::<serde_json::Value>(
+            "pipe_completed:manual-failed-event",
+        );
+        manager
+            .start_pipe_background("manual-failed-event")
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.data["success"], false);
+        assert!(
+            !manager.logs.lock().await["manual-failed-event"]
+                .back()
+                .unwrap()
+                .success
+        );
     }
 
     #[test]
@@ -9445,6 +10869,53 @@ mod tests {
         assert!(!read_tombstones(dir.path()).contains_key("time-breakdown"));
     }
 
+    #[tokio::test]
+    async fn startup_preserves_deleted_builtins_across_bundle_updates() {
+        for deleted_hash in [None, Some("previous-bundle".to_string())] {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = PipeManager::new(dir.path().to_path_buf(), HashMap::new(), None, 0);
+            add_tombstone(dir.path(), "meeting-summary", deleted_hash).unwrap();
+            let before = std::fs::read(dir.path().join(TOMBSTONES_FILE)).unwrap();
+
+            manager.install_builtin_pipes().unwrap();
+            manager.load_pipes().await.unwrap();
+
+            assert!(!dir.path().join("meeting-summary/pipe.md").exists());
+            assert!(manager.get_pipe("meeting-summary").await.is_none());
+            assert_eq!(
+                std::fs::read(dir.path().join(TOMBSTONES_FILE)).unwrap(),
+                before
+            );
+
+            // A later explicit install is still allowed to restore the task.
+            assert!(install_bundled_pipe(dir.path(), "meeting-summary").unwrap());
+            manager.load_pipes().await.unwrap();
+            assert!(manager.get_pipe("meeting-summary").await.is_some());
+            assert!(!read_tombstones(dir.path()).contains_key("meeting-summary"));
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_preserves_disabled_builtins_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = PipeManager::new(dir.path().to_path_buf(), HashMap::new(), None, 0);
+        manager.install_builtin_pipes().unwrap();
+        manager.load_pipes().await.unwrap();
+        for &(name, _) in BUNDLED_BUILTIN_PIPES {
+            manager.enable_pipe(name, false).await.unwrap();
+        }
+
+        let restarted = PipeManager::new(dir.path().to_path_buf(), HashMap::new(), None, 0);
+        restarted.install_builtin_pipes().unwrap();
+        restarted.load_pipes().await.unwrap();
+        for &(name, _) in BUNDLED_BUILTIN_PIPES {
+            assert!(
+                !restarted.get_pipe(name).await.unwrap().config.enabled,
+                "{name}"
+            );
+        }
+    }
+
     fn write_pipe_source(dir: &Path, name: &str, template: bool) -> PathBuf {
         let path = dir.join(format!("{}.md", name));
         std::fs::write(&path, pipe_source(template, name)).unwrap();
@@ -9508,6 +10979,283 @@ mod tests {
         assert!(std::fs::read_to_string(pipes_dir.join("first/pipe.md"))
             .unwrap()
             .contains("updated first"));
+    }
+
+    #[tokio::test]
+    async fn bundled_admission_preserves_completed_tasks_across_reload_and_restart() {
+        let installed = tempfile::tempdir().unwrap();
+        let pipes_dir = installed.path().join("pipes");
+        let mut manager = PipeManager::new(pipes_dir.clone(), HashMap::new(), None, 0);
+        manager.set_max_non_template_pipes(Some(2));
+        manager.install_builtin_pipes().unwrap();
+        manager
+            .install_pipe_from_store(&pipe_source(false, "remember work"), "digital-clone", 1)
+            .await
+            .unwrap();
+        manager
+            .update_config(
+                "speaker-reconciliation",
+                HashMap::from([
+                    ("agent".into(), serde_json::json!("pi")),
+                    ("preset".into(), serde_json::json!(["chosen-model"])),
+                ]),
+            )
+            .await
+            .unwrap();
+        manager
+            .enable_pipe("speaker-reconciliation", true)
+            .await
+            .unwrap();
+
+        let snapshot = || {
+            [
+                "digital-clone/pipe.md",
+                "speaker-reconciliation/pipe.md",
+                "skill-learning/pipe.md",
+                "skill-learning/pipe.md.bak",
+                LOCAL_OVERRIDES_FILE,
+                LOCAL_RUN_DESTINATIONS_FILE,
+            ]
+            .map(|path| std::fs::read(pipes_dir.join(path)).ok())
+        };
+        let before = snapshot();
+        for updates in [
+            HashMap::from([
+                ("enabled".into(), serde_json::json!(true)),
+                ("preset".into(), serde_json::json!(["chosen-model"])),
+                (
+                    "run_in".into(),
+                    serde_json::json!({ "mode": "existing_chat", "chat_id": "local-chat" }),
+                ),
+            ]),
+            HashMap::from([(
+                "raw_content".into(),
+                serde_json::json!(pipe_source(false, "edited skill")),
+            )]),
+        ] {
+            let error = manager
+                .update_config("skill-learning", updates)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().starts_with(PIPE_LIMIT_ERROR_CODE));
+            assert_eq!(snapshot(), before);
+        }
+        let error = manager
+            .enable_pipe("skill-learning", true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().starts_with(PIPE_LIMIT_ERROR_CODE));
+        assert_eq!(snapshot(), before);
+
+        let error = manager
+            .update_pipe_from_store(
+                "skill-learning",
+                &pipe_source(false, "updated skill"),
+                "skill-learning",
+                2,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().starts_with(PIPE_LIMIT_ERROR_CODE));
+        assert_eq!(snapshot(), before);
+        // Reinstalling under a bundled name cannot bypass adoption admission.
+        let error = manager
+            .install_pipe_from_store(&pipe_source(false, "edited skill"), "skill-learning", 1)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().starts_with(PIPE_LIMIT_ERROR_CODE));
+        assert_eq!(snapshot(), before);
+
+        manager.reload_pipes().await.unwrap();
+        assert!(
+            manager
+                .get_pipe("speaker-reconciliation")
+                .await
+                .unwrap()
+                .config
+                .enabled
+        );
+        let mut restarted = PipeManager::new(pipes_dir.clone(), HashMap::new(), None, 0);
+        restarted.set_max_non_template_pipes(Some(2));
+        restarted.load_pipes().await.unwrap();
+        assert!(
+            restarted
+                .get_pipe("digital-clone")
+                .await
+                .unwrap()
+                .config
+                .enabled
+        );
+        let speaker = restarted.get_pipe("speaker-reconciliation").await.unwrap();
+        assert!(speaker.config.enabled);
+        assert_eq!(speaker.config.preset, vec!["chosen-model"]);
+        assert!(
+            restarted
+                .get_pipe("skill-learning")
+                .await
+                .unwrap()
+                .is_bundled_builtin
+        );
+        assert_eq!(snapshot(), before);
+
+        // Existing counted tasks remain editable, including while disabled.
+        restarted
+            .enable_pipe("speaker-reconciliation", false)
+            .await
+            .unwrap();
+        restarted
+            .update_config(
+                "speaker-reconciliation",
+                HashMap::from([("preset".into(), serde_json::json!(["replacement-model"]))]),
+            )
+            .await
+            .unwrap();
+        let error = restarted
+            .enable_pipe("skill-learning", true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().starts_with(PIPE_LIMIT_ERROR_CODE));
+        restarted
+            .enable_pipe("speaker-reconciliation", true)
+            .await
+            .unwrap();
+        restarted
+            .update_config(
+                "speaker-reconciliation",
+                HashMap::from([(
+                    "raw_content".into(),
+                    serde_json::json!(pipe_source(false, "edited counted task")),
+                )]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restarted.installed_user_pipe_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn bundled_admission_keeps_pause_durable_without_consuming_a_slot() {
+        for use_config in [false, true] {
+            let installed = tempfile::tempdir().unwrap();
+            let pipes_dir = installed.path().join("pipes");
+            let mut manager = PipeManager::new(pipes_dir.clone(), HashMap::new(), None, 0);
+            manager.set_max_non_template_pipes(Some(2));
+            manager.install_builtin_pipes().unwrap();
+            for name in ["digital-clone", "speaker-reconciliation"] {
+                manager
+                    .install_pipe_from_store(&pipe_source(false, "completed task"), name, 1)
+                    .await
+                    .unwrap();
+            }
+            let paths = ["digital-clone", "speaker-reconciliation", "meeting-summary"];
+            let snapshot =
+                || paths.map(|name| std::fs::read(pipes_dir.join(name).join("pipe.md")).unwrap());
+            let before = snapshot();
+            assert!(
+                manager
+                    .get_pipe("meeting-summary")
+                    .await
+                    .unwrap()
+                    .config
+                    .enabled
+            );
+
+            // A failed override write must not report a successful pause.
+            let override_tmp = pipes_dir.join(".local-overrides.json.tmp");
+            std::fs::create_dir(&override_tmp).unwrap();
+            assert!(manager.enable_pipe("meeting-summary", false).await.is_err());
+            assert!(
+                manager
+                    .get_pipe("meeting-summary")
+                    .await
+                    .unwrap()
+                    .config
+                    .enabled
+            );
+            assert_eq!(snapshot(), before);
+            std::fs::remove_dir(override_tmp).unwrap();
+
+            if use_config {
+                manager
+                    .update_config(
+                        "meeting-summary",
+                        HashMap::from([("enabled".into(), serde_json::json!(false))]),
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                manager.enable_pipe("meeting-summary", false).await.unwrap();
+            }
+            assert!(
+                !manager
+                    .get_pipe("meeting-summary")
+                    .await
+                    .unwrap()
+                    .config
+                    .enabled
+            );
+            assert_eq!(
+                load_local_overrides(&pipes_dir).get("meeting-summary"),
+                Some(&false)
+            );
+            manager.reload_pipes().await.unwrap();
+            assert!(
+                !manager
+                    .get_pipe("meeting-summary")
+                    .await
+                    .unwrap()
+                    .config
+                    .enabled
+            );
+            let mut restarted = PipeManager::new(pipes_dir.clone(), HashMap::new(), None, 0);
+            restarted.set_max_non_template_pipes(Some(2));
+            restarted.load_pipes().await.unwrap();
+            assert!(
+                !restarted
+                    .get_pipe("meeting-summary")
+                    .await
+                    .unwrap()
+                    .config
+                    .enabled
+            );
+            for name in ["digital-clone", "speaker-reconciliation"] {
+                assert!(restarted.get_pipe(name).await.unwrap().config.enabled);
+            }
+            assert_eq!(restarted.installed_user_pipe_count(), 2);
+            assert_eq!(snapshot(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn bundled_admission_keeps_exact_assets_exempt_and_paid_tasks_unlimited() {
+        let installed = tempfile::tempdir().unwrap();
+        let pipes_dir = installed.path().join("pipes");
+        let mut manager = PipeManager::new(pipes_dir, HashMap::new(), None, 0);
+        manager.set_max_non_template_pipes(Some(0));
+        manager.install_builtin_pipes().unwrap();
+        manager.load_pipes().await.unwrap();
+        let pristine = manager
+            .get_pipe("skill-learning")
+            .await
+            .unwrap()
+            .raw_content;
+        manager
+            .update_config(
+                "skill-learning",
+                HashMap::from([("raw_content".into(), serde_json::json!(pristine))]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manager.installed_user_pipe_count(), 0);
+
+        manager.set_max_non_template_pipes(None);
+        for name in ["speaker-reconciliation", "skill-learning", "day-recap"] {
+            manager.enable_pipe(name, true).await.unwrap();
+        }
+        manager.load_pipes().await.unwrap();
+        assert_eq!(manager.installed_user_pipe_count(), 3);
+        for name in ["speaker-reconciliation", "skill-learning", "day-recap"] {
+            assert!(manager.get_pipe(name).await.unwrap().config.enabled);
+        }
     }
 
     #[tokio::test]
@@ -9962,6 +11710,226 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabling_pipe_requests_stop_before_pid_is_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        let name = "disable-during-startup";
+        let pipe_dir = pipes_dir.join(name);
+        std::fs::create_dir_all(&pipe_dir).unwrap();
+        std::fs::write(
+            pipe_dir.join("pipe.md"),
+            "---\nenabled: true\nschedule: manual\nagent: mock\nmodel: test\n---\nSynthetic lifecycle test.\n",
+        )
+        .unwrap();
+
+        let manager = PipeManager::new(pipes_dir, HashMap::new(), None, 0);
+        manager.load_pipes().await.unwrap();
+        let shared_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let handle = ExecutionHandle::new(shared_pid.clone());
+        manager
+            .running
+            .lock()
+            .await
+            .insert(name.to_string(), handle.clone());
+
+        manager.enable_pipe(name, false).await.unwrap();
+
+        assert!(handle.stop_requested.load(Ordering::SeqCst));
+        assert_eq!(shared_pid.load(Ordering::SeqCst), STOP_REQUESTED_PID);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn disabling_running_pipe_kills_its_helper_tree_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        let name = "synthetic-running-pipe";
+        let pipe_dir = pipes_dir.join(name);
+        std::fs::create_dir_all(&pipe_dir).unwrap();
+        std::fs::write(
+            pipe_dir.join("pipe.md"),
+            "---\nenabled: true\nschedule: manual\nagent: synthetic\nmodel: fixture\n---\nNo network calls.\n",
+        )
+        .unwrap();
+
+        let helper_pid_path = temp.path().join("helper.pid");
+        let parent_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let _pipe_cleanup = WindowsTestProcessGuard(parent_pid.clone());
+        let executor = Arc::new(WindowsLifecycleExecutor {
+            helper_pid_path: helper_pid_path.clone(),
+            parent_pid: parent_pid.clone(),
+        });
+        let mut executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::new();
+        executors.insert("synthetic".into(), executor);
+        let manager = PipeManager::new(pipes_dir, executors, None, 0);
+        manager.load_pipes().await.unwrap();
+
+        let mut unrelated = tokio::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 60",
+            ])
+            .creation_flags(0x08000000 | 0x00004000)
+            .spawn()
+            .unwrap();
+        let unrelated_pid = unrelated.id().unwrap();
+        let _unrelated_cleanup =
+            WindowsTestProcessGuard(Arc::new(std::sync::atomic::AtomicU32::new(unrelated_pid)));
+
+        manager.start_pipe_background(name).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !helper_pid_path.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("synthetic helper did not start");
+        let helper_pid: u32 = std::fs::read_to_string(&helper_pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let parent_pid = manager.running.lock().await[name].current_pid();
+        assert!(is_process_alive(parent_pid));
+        assert!(is_process_alive(helper_pid));
+
+        manager.enable_pipe(name, false).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while is_process_alive(parent_pid) || is_process_alive(helper_pid) {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("disabled pipe left its parent or helper running");
+        assert!(
+            is_process_alive(unrelated_pid),
+            "disabling one pipe killed an unrelated process"
+        );
+
+        unrelated.kill().await.unwrap();
+        let _ = unrelated.wait().await;
+    }
+
+    #[tokio::test]
+    async fn stop_notification_covers_pending_and_waiting_stops() {
+        for stop_first in [true, false] {
+            let handle = ExecutionHandle::new(Arc::new(std::sync::atomic::AtomicU32::new(0)));
+            if stop_first {
+                handle.request_stop();
+            }
+            let waiter = handle.clone();
+            let waiting = tokio::spawn(async move { waiter.wait_for_stop().await });
+            tokio::task::yield_now().await;
+            if !stop_first {
+                assert!(!waiting.is_finished());
+                handle.request_stop();
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+                .await
+                .expect("stop notification was lost")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_scheduled_queue_drains_without_launching_or_waiting_for_active_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        for index in 0..7 {
+            let dir = pipes_dir.join(format!("queued-{index}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("pipe.md"),
+                "---\nschedule: every 1h\nagent: mock\nmodel: test\n---\nTest queued cancellation.\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join(EVENT_TRIGGER_CONTEXT_FILE), "{\"items\":[]}").unwrap();
+        }
+        let executor = Arc::new(SourceContextExecutor {
+            contexts: std::sync::Mutex::new(Vec::new()),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let mut executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::new();
+        executors.insert("mock".into(), executor.clone());
+        let mut manager = PipeManager::new(pipes_dir, executors, None, 0);
+        manager.load_pipes().await.unwrap();
+        manager.start_scheduler().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while manager.running.lock().await.len() != 7
+                || executor.contexts.lock().unwrap().len() != 1
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("one active run and six queued runs");
+        let queued: Vec<_> = manager
+            .running
+            .lock()
+            .await
+            .iter()
+            .filter(|(name, _)| name.as_str() != "queued-0")
+            .map(|(name, handle)| (name.clone(), handle.clone()))
+            .collect();
+        let mut completed =
+            screenpipe_events::subscribe_to_event::<serde_json::Value>("pipe_completed:queued-1");
+        for (index, (name, handle)) in queued.iter().enumerate() {
+            if index == 0 {
+                manager.enable_pipe(name, false).await.unwrap();
+                assert!(handle.stop_requested.load(Ordering::SeqCst));
+            } else {
+                assert_eq!(
+                    manager.stop_pipe(name).await.unwrap(),
+                    PipeStopStatus::StopPending
+                );
+            }
+        }
+        // The first executor deliberately retains its permit. All cancelled
+        // followers must disappear without entering that executor at all.
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while manager.running.lock().await.len() != 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        manager.stop_scheduler().await;
+        executor.release.add_permits(1);
+        assert!(
+            drained.is_ok(),
+            "cancelled queue still waits for the active run"
+        );
+        assert!(queued.iter().all(|(_, handle)| handle.is_finished()));
+        let cancellation =
+            tokio::time::timeout(std::time::Duration::from_secs(1), completed.next())
+                .await
+                .expect("queued cancellation must notify completion consumers")
+                .unwrap();
+        assert_eq!(cancellation.data["success"], false);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !manager.running.lock().await.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(executor.contexts.lock().unwrap().len(), 1);
+        // Cancellation must release the shared admission slot for a later,
+        // explicitly requested run after reopening Screenpipe.
+        manager.start_pipe_background("queued-1").await.unwrap();
+        executor.release.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !manager.running.lock().await.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(executor.contexts.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn stop_pipe_returns_not_running_once_handle_finished() {
         let pm = test_pipe_manager();
         let shared_pid = Arc::new(std::sync::atomic::AtomicU32::new(4242));
@@ -10311,6 +12279,22 @@ mod tests {
     }
 
     #[test]
+    fn retired_private_tasks_never_advance_to_a_fallback_provider() {
+        let message = "model_retired: Private AI is no longer available. Choose another AI model.";
+        let (kind, _) = parse_error_type_from_output(message, "");
+        assert_eq!(kind.as_deref(), Some("model_retired"));
+        assert!(!should_try_fallback_preset(kind.as_deref()));
+        // The scheduler receives a failed executor result rather than model output.
+        assert_eq!(executor_error_type(message, false), "model_retired");
+        assert!(!should_try_fallback_preset(Some(executor_error_type(
+            message, false
+        ))));
+        assert_eq!(executor_error_type("ordinary failure", false), "crash");
+        assert_eq!(executor_error_type(message, true), "cancelled");
+        assert!(should_try_fallback_preset(Some("crash")));
+    }
+
+    #[test]
     fn fallback_advances_after_any_non_safety_failure() {
         for error in [
             "daily_limit",
@@ -10423,6 +12407,9 @@ Do resilient work.
 
         let manager = PipeManager::new(pipes_dir, executors, None, 0);
         manager.load_pipes().await.unwrap();
+        let mut events = screenpipe_events::subscribe_to_event::<serde_json::Value>(
+            "pipe_completed:resilient-pipe",
+        );
         let log = manager
             .run_pipe_with_trigger("resilient-pipe", "manual")
             .await
@@ -10430,6 +12417,12 @@ Do resilient work.
 
         assert!(log.success);
         assert_eq!(log.stdout, "fallback completed");
+        let event = events.next().await.unwrap();
+        assert_eq!(event.data["success"], true);
+        assert!(
+            events.next().now_or_never().is_none(),
+            "fallback attempts emitted extra completion events"
+        );
         assert_eq!(
             executor.attempts.lock().unwrap().as_slice(),
             [
@@ -10536,6 +12529,103 @@ Run the scheduled task.
         assert!(pipe_logs.back().unwrap().success);
     }
 
+    #[tokio::test]
+    async fn scheduled_retired_private_run_does_not_use_configured_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        let pipe_dir = pipes_dir.join("retired-private-e2e");
+        std::fs::create_dir_all(&pipe_dir).unwrap();
+        std::fs::write(
+            temp.path().join("store.bin"),
+            serde_json::to_vec(&serde_json::json!({
+                "settings": {
+                    "aiPresets": [
+                        {
+                            "id": "hosted-primary",
+                            "provider": "screenpipe-cloud",
+                            "model": "glm-5.3-flash-reap50-iq3m"
+                        },
+                        {
+                            "id": "byok-fallback",
+                            "provider": "openai",
+                            "model": "fallback-model",
+                            "apiKey": "test-only"
+                        }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let raw = r#"---
+schedule: every 1m
+enabled: true
+agent: mock
+history: false
+preset:
+  - removed-pipes-preset
+  - hosted-primary
+  - byok-fallback
+---
+Run the scheduled task.
+"#;
+        std::fs::write(pipe_dir.join("pipe.md"), raw).unwrap();
+
+        let executor = Arc::new(SequencedExecutor {
+            outputs: std::sync::Mutex::new(VecDeque::from([
+                AgentOutput {
+                    stdout: String::new(),
+                    stderr: "model_retired: Private AI is no longer available".to_string(),
+                    success: false,
+                    pid: None,
+                },
+                AgentOutput {
+                    stdout: "fallback completed".to_string(),
+                    stderr: String::new(),
+                    success: true,
+                    pid: None,
+                },
+            ])),
+            attempts: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::new();
+        executors.insert("mock".to_string(), executor.clone());
+
+        let mut manager = PipeManager::new(pipes_dir, executors, None, 0);
+        manager.load_pipes().await.unwrap();
+        manager.start_scheduler().await.unwrap();
+
+        for _ in 0..100 {
+            let completed = {
+                let logs = manager.logs.lock().await;
+                logs.get("retired-private-e2e")
+                    .and_then(|pipe_logs| pipe_logs.back())
+                    .map(|_| true)
+                    .unwrap_or(false)
+            };
+            if completed {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        manager.stop_scheduler().await;
+
+        let attempts = executor.attempts.lock().unwrap().clone();
+        assert_eq!(
+            attempts,
+            vec![(
+                "glm-5.3-flash-reap50-iq3m".to_string(),
+                Some("screenpipe".to_string()),
+            )]
+        );
+        let logs = manager.logs.lock().await;
+        let pipe_logs = logs.get("retired-private-e2e").unwrap();
+        assert_eq!(pipe_logs.len(), 1);
+        assert!(!pipe_logs.front().unwrap().success);
+        assert_eq!(executor.outputs.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn test_parse_error_type_rate_limit_text() {
         let (etype, _) = parse_error_type("Error: rate limit reached, try again later");
@@ -10594,6 +12684,76 @@ Run the scheduled task.
         assert!(!classified.success);
         assert_eq!(classified.error_type.as_deref(), Some("provider_protocol"));
         assert!(classified.stderr.contains("provider_protocol_error"));
+    }
+
+    #[test]
+    fn successful_exit_without_output_is_not_completed() {
+        let classified = classify_pipe_process_result(true, false, "", "");
+
+        assert_eq!(classified.status, "failed");
+        assert!(!classified.success);
+        assert_eq!(classified.error_type.as_deref(), Some("missing_output"));
+        assert!(classified.stderr.contains("without a verified result"));
+    }
+
+    #[test]
+    fn agent_protocol_requires_a_successful_final_result() {
+        let stdout = [
+            r#"{"type":"agent_start"}"#,
+            r#"{"type":"agent_end","messages":[{"role":"assistant","content":[],"stopReason":"stop"}]}"#,
+        ]
+        .join("\n");
+        let classified = classify_pipe_process_result(true, false, "", &stdout);
+
+        assert_eq!(classified.status, "failed");
+        assert_eq!(classified.error_type.as_deref(), Some("missing_output"));
+    }
+
+    #[test]
+    fn unfinished_agent_text_after_compaction_failure_is_not_success() {
+        for reason in ["toolUse", "aborted", "length", "error"] {
+            let stdout = [
+                serde_json::json!({"type":"compaction_end","errorMessage":"Auto-compaction failed: 502","aborted":false,"willRetry":false}),
+                serde_json::json!({"type":"agent_end","messages":[{"role":"assistant","stopReason":reason,"content":[
+                    {"type":"text","text":"I will check the next source."},
+                    {"type":"toolCall","id":"t1","name":"lookup","arguments":{}}
+                ]}]})
+            ].iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n");
+            let result = classify_pipe_process_result(true, false, "", &stdout);
+            assert_eq!(result.status, "failed", "{reason}");
+            assert_eq!(result.error_type.as_deref(), Some("context_compaction"));
+            assert!(result.error_message.unwrap().contains("saved progress"));
+            let cancelled = classify_pipe_process_result(true, true, "", &stdout);
+            assert_eq!(cancelled.status, "cancelled");
+        }
+    }
+
+    #[test]
+    fn recovered_compaction_failure_does_not_override_final_success() {
+        let stdout = [
+            r#"{"type":"compaction_end","errorMessage":"Auto-compaction failed: 502"}"#,
+            r#"{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Saved the reviewed result."}]}]}"#
+        ].join("\n");
+        let result = classify_pipe_process_result(true, false, "", &stdout);
+        assert!(result.success);
+        assert_eq!(result.status, "completed");
+    }
+
+    #[test]
+    fn successful_agent_result_can_be_completed() {
+        let stdout = r#"{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"activity updated"}],"stopReason":"stop"}]}"#;
+        let classified = classify_pipe_process_result(true, false, "", stdout);
+
+        assert_eq!(classified.status, "completed");
+        assert!(classified.success);
+    }
+
+    #[test]
+    fn legacy_text_output_can_still_be_completed() {
+        let classified = classify_pipe_process_result(true, false, "", "output saved");
+
+        assert_eq!(classified.status, "completed");
+        assert!(classified.success);
     }
 
     fn successful_agent_then_compaction_retry_stdout() -> String {
@@ -10735,6 +12895,55 @@ Run the scheduled task.
         );
     }
 
+    #[tokio::test]
+    async fn chat_destination_update_stays_local_and_can_be_cleared() {
+        let installed = tempfile::tempdir().unwrap();
+        let pipes_dir = installed.path().join("pipes");
+        std::fs::create_dir_all(&pipes_dir).unwrap();
+
+        let manager = PipeManager::new(pipes_dir.clone(), HashMap::new(), None, 0);
+        manager.install_builtin_pipes().unwrap();
+        manager.load_pipes().await.unwrap();
+        manager
+            .update_config(
+                "day-recap",
+                HashMap::from([(
+                    "run_in".to_string(),
+                    serde_json::json!({
+                        "mode": "existing_chat",
+                        "chat_id": "chat-on-this-device"
+                    }),
+                )]),
+            )
+            .await
+            .unwrap();
+
+        let selected = manager.get_pipe("day-recap").await.unwrap();
+        assert_eq!(
+            selected.config.existing_chat_id().unwrap(),
+            Some("chat-on-this-device")
+        );
+        assert!(!selected.config.history);
+        let synced_source = std::fs::read_to_string(pipes_dir.join("day-recap/pipe.md")).unwrap();
+        assert!(!synced_source.contains("chat-on-this-device"));
+
+        manager
+            .update_config(
+                "day-recap",
+                HashMap::from([("run_in".to_string(), serde_json::Value::Null)]),
+            )
+            .await
+            .unwrap();
+        assert!(manager
+            .get_pipe("day-recap")
+            .await
+            .unwrap()
+            .config
+            .run_in
+            .is_none());
+        assert_eq!(load_local_run_destinations(&pipes_dir)["day-recap"], None);
+    }
+
     #[test]
     fn test_parse_frontmatter_trims_preset_ids() {
         let content = "---\nschedule: every 1h\nenabled: true\npreset:\n  - \" primary \"\n  - \"   \"\n  - \"fallback  \"\n---\n\nBody";
@@ -10824,6 +13033,7 @@ Run the scheduled task.
             source_hash: None,
             subagent: false,
             history: false,
+            run_in: None,
             privacy_filter: false,
             artifacts: vec![],
             trigger: None,
@@ -11561,6 +13771,7 @@ Run the scheduled task.
             source_hash: None,
             subagent: false,
             history: false,
+            run_in: None,
             privacy_filter: false,
             artifacts: vec![],
             trigger: None,
@@ -11700,7 +13911,7 @@ Run the scheduled task.
 
     #[test]
     fn test_render_prompt_uses_port() {
-        // render_prompt_with_port is the *user* prompt (time context only).
+        // render_prompt_with_port supplies per-run context for the user prompt.
         // Port / body / system_prompt are handled by render_pipe_system_prompt.
         let config = PipeConfig {
             name: "test".to_string(),
@@ -11722,11 +13933,32 @@ Run the scheduled task.
             source_hash: None,
             subagent: false,
             history: false,
+            run_in: None,
             privacy_filter: false,
             artifacts: vec![],
             trigger: None,
         };
-        let prompt = render_prompt_with_port(&config, "body text", 3031, None, None);
+        let prompt = render_prompt_with_port(&config, "body text", 3031, None, None, None);
+        assert!(prompt.contains("Execution budget: 600 seconds."));
+        let timestamp = prompt
+            .lines()
+            .find_map(|line| line.strip_prefix("Run context time: "))
+            .unwrap();
+        let rendered = chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
+        assert!(
+            (Utc::now() - rendered.with_timezone(&Utc))
+                .num_seconds()
+                .abs()
+                < 5
+        );
+        let shorter = PipeConfig {
+            timeout: Some(90),
+            ..config.clone()
+        };
+        assert!(
+            render_prompt_with_port(&shorter, "body text", 3031, None, None, None)
+                .contains("Execution budget: 90 seconds.")
+        );
         // User prompt contains a default lookback and the "Execute" instruction.
         assert!(prompt.contains("Default run lookback:"));
         assert!(prompt.contains("authoritative time range"));
@@ -11738,6 +13970,47 @@ Run the scheduled task.
         assert!(sys.contains("http://localhost:3031"));
         assert!(!sys.contains("http://localhost:3030"));
         assert!(sys.contains("body text"));
+
+        let imap = PipeConfig {
+            connections: vec!["imap:work".into(), "imap".into(), "slack".into()],
+            ..config.clone()
+        };
+        let prompt = render_prompt_with_port(&imap, "", 3031, None, None, None);
+        assert!(prompt.contains("selected IMAP instances"));
+        assert!(prompt.contains(r#"["work",null]"#));
+        let event = serde_json::json!({"context": {"app": "imap", "instance": "personal"}});
+        let prompt = render_prompt_with_port(
+            &imap,
+            "",
+            3031,
+            None,
+            None,
+            Some(("connection_trigger", &event)),
+        );
+        assert!(prompt.contains("This run was triggered by IMAP"));
+        assert!(!prompt.contains("selected IMAP instances"));
+
+        // Every workflow stage must resume its pipeline window, including
+        // manual retries after more than the default eight-hour lookback.
+        for task in crate::workflows::pipeline::TASKS {
+            for schedule in ["every 24h", "manual"] {
+                let config = PipeConfig {
+                    name: task.to_string(),
+                    schedule: schedule.to_string(),
+                    ..config.clone()
+                };
+                let prompt = render_prompt_with_port(&config, "body text", 3031, None, None, None);
+                assert!(prompt.contains("/workflows/pipeline"));
+                assert!(
+                    !prompt.contains("screenpipe-api"),
+                    "task prompt chooses its relevant skill"
+                );
+                assert!(prompt.contains("pipeline.window"));
+                assert!(!prompt.contains("Default run lookback:"));
+                assert!(prompt.contains(&format!("Pipe name: {task}")));
+                assert!(prompt.contains("Timezone:"));
+            }
+        }
     }
 
     #[test]
@@ -11762,6 +14035,7 @@ Run the scheduled task.
             source_hash: None,
             subagent: false,
             history: false,
+            run_in: None,
             privacy_filter: false,
             artifacts: vec![],
             trigger: None,
@@ -11792,6 +14066,7 @@ Run the scheduled task.
             source_hash: None,
             subagent: false,
             history: false,
+            run_in: None,
             privacy_filter: false,
             artifacts: vec![],
             trigger: None,
@@ -11831,6 +14106,7 @@ Run the scheduled task.
             source_hash: None,
             subagent: false,
             history: false,
+            run_in: None,
             privacy_filter: false,
             artifacts: vec![],
             trigger: None,
@@ -11958,6 +14234,7 @@ Run the scheduled task.
                 source_hash: None,
                 subagent: false,
                 history: false,
+                run_in: None,
                 privacy_filter: false,
                 artifacts: vec![],
                 trigger: None,
@@ -12124,6 +14401,45 @@ Run the scheduled task.
         let content = "---\nschedule: every 1h\n---\n\nPrompt";
         let (config, _) = parse_frontmatter(content).unwrap();
         assert!(!config.history, "history should default to false");
+    }
+
+    #[test]
+    fn test_parse_frontmatter_existing_chat_destination() {
+        let content = "---\nschedule: every 4h\nrun_in:\n  mode: existing_chat\n  chat_id: chat-42\n---\n\nPrompt";
+        let (config, _) = parse_frontmatter(content).unwrap();
+        assert_eq!(config.existing_chat_id().unwrap(), Some("chat-42"));
+        assert!(existing_chat_executor_config(&config).is_some());
+    }
+
+    #[test]
+    fn test_parse_frontmatter_rejects_empty_existing_chat_id() {
+        let content =
+            "---\nschedule: every 4h\nrun_in:\n  mode: existing_chat\n  chat_id: ''\n---\n\nPrompt";
+        assert!(parse_frontmatter(content).is_err());
+    }
+
+    #[test]
+    fn local_chat_destination_can_override_and_clear_synced_config() {
+        let dir = tempfile::tempdir().unwrap();
+        set_local_run_destination(
+            dir.path(),
+            "daily-recap",
+            Some(PipeRunIn {
+                mode: PipeRunInMode::ExistingChat,
+                chat_id: "chat-on-this-device".to_string(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            load_local_run_destinations(dir.path())["daily-recap"]
+                .as_ref()
+                .unwrap()
+                .chat_id,
+            "chat-on-this-device"
+        );
+
+        set_local_run_destination(dir.path(), "daily-recap", None).unwrap();
+        assert_eq!(load_local_run_destinations(dir.path())["daily-recap"], None);
     }
 
     #[test]

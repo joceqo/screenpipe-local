@@ -23,10 +23,13 @@ import {
   RotateCw,
   Search,
   Square,
+  Star,
   X,
 } from "lucide-react";
+import { useStarredSessions } from "@/components/starred-sessions/use-starred-sessions";
 import { useOverlayData } from "./use-overlay-data";
 import { useMeetingOverlay } from "./use-meeting-overlay";
+import { TranscriptHistory } from "./transcript-history";
 import { AudioEqualizer } from "./audio-equalizer";
 import { formatShortcut, type ShortcutPlatform } from "./format-shortcut";
 import { DragStage } from "./drag-stage";
@@ -38,6 +41,8 @@ import {
   overlayAnchorFromStored,
   type OverlayAnchor,
 } from "./overlay-anchor";
+import { useGT } from "gt-react";
+
 
 type ReminderSettings = {
   disabledShortcuts?: string[];
@@ -46,6 +51,7 @@ type ReminderSettings = {
   showChatShortcut?: string;
   showScreenpipeShortcut?: string;
   searchShortcut?: string;
+  starSessionShortcut?: string;
 };
 
 type RecordingHealthState =
@@ -64,15 +70,19 @@ const DEFAULT_SHORTCUTS = {
   overlay: { mac: "Super+Ctrl+S", other: "Alt+S" },
   chat: { mac: "Control+Super+L", other: "Alt+L" },
   search: { mac: "Control+Super+K", other: "Alt+K" },
+  star: { mac: "Control+Super+B", other: "Alt+Shift+B" },
 } as const;
 
 const COLLAPSED_SIZE = { width: 22, height: 16 };
-const EXPANDED_SIZE = { width: 160, height: 62 };
+const EXPANDED_SIZE = { width: 192, height: 62 };
+const SIMPLIFIED_EXPANDED_SIZE = { width: 96, height: 62 };
 const SETTINGS_MENU_SIZE = { width: 164, height: 96 };
 const INCIDENT_SIZE = { width: 160, height: 40 };
-const MEETING_SIZE = { width: 280, height: 80 };
+const MEETING_SIZE = { width: 320, height: 160 };
 
 export default function ShortcutReminderPage() {
+
+  const ui = useGT();
   const { isMac, isWindows, isLoading } = usePlatform();
   const shortcutPlatform: ShortcutPlatform = isMac
     ? "macos"
@@ -90,6 +100,7 @@ export default function ShortcutReminderPage() {
   const [overlayShortcut, setOverlayShortcut] = useState<string | null>(null);
   const [chatShortcut, setChatShortcut] = useState<string | null>(null);
   const [searchShortcut, setSearchShortcut] = useState<string | null>(null);
+  const [starShortcut, setStarShortcut] = useState<string | null>(null);
   const overlayData = useOverlayData();
   const meetingOverlay = useMeetingOverlay();
   // Hover and pin are stored as the meeting they belong to, not as bare flags.
@@ -98,7 +109,13 @@ export default function ShortcutReminderPage() {
   // id simply stops matching.
   const [hoverMeetingId, setHoverMeetingId] = useState<number | null>(null);
   const [pinnedMeetingId, setPinnedMeetingId] = useState<number | null>(null);
+  const [simplifiedUI, setSimplifiedUI] = useState(() => typeof window !== "undefined" && new URLSearchParams(window.location.search).get("simplified") === "true");
   const [expanded, setExpanded] = useState(false);
+  const [starError, setStarError] = useState(false);
+  const starredSessions = useStarredSessions();
+  const starredMinutes = starredSessions.active
+    ? Math.max(1, Math.ceil((Date.parse(starredSessions.active.end) - starredSessions.now) / 60000))
+    : 0;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hoveredControl, setHoveredControl] = useState<string | null>(null);
   const [overlayScale, setOverlayScale] = useState(1);
@@ -160,6 +177,19 @@ export default function ShortcutReminderPage() {
       ),
     );
 
+    setStarShortcut(
+      formatForReminder(
+        settings.starSessionShortcut,
+        "starSessionShortcut",
+        {
+          mac: DEFAULT_SHORTCUTS.star.mac,
+          other: platformRef.current === "windows"
+            ? DEFAULT_SHORTCUTS.star.other
+            : DEFAULT_SHORTCUTS.star.mac,
+        },
+      ),
+    );
+
     if (settings.shortcutOverlaySize) {
       const s = settings.shortcutOverlaySize;
       setOverlayScale(s === "large" ? 2 : s === "medium" ? 1.5 : 1);
@@ -207,6 +237,10 @@ export default function ShortcutReminderPage() {
       setOverlayShortcut(prev => prev ?? fallback(DEFAULT_SHORTCUTS.overlay));
       setChatShortcut(prev => prev ?? fallback(DEFAULT_SHORTCUTS.chat));
       setSearchShortcut(prev => prev ?? fallback(DEFAULT_SHORTCUTS.search));
+      setStarShortcut(prev => prev ?? formatShortcut(
+        shortcutPlatform === "windows" ? DEFAULT_SHORTCUTS.star.other : DEFAULT_SHORTCUTS.star.mac,
+        shortcutPlatform,
+      ));
     });
 
     // Also listen for store changes via plugin (for live updates when user changes shortcuts).
@@ -234,7 +268,8 @@ export default function ShortcutReminderPage() {
 
   useEffect(() => {
     // Listen for explicit shortcut-reminder-update event (from Rust side)
-    const unlistenShortcut = listen<string>("shortcut-reminder-update", () => {
+    const unlistenShortcut = listen<string>("shortcut-reminder-update", (event) => {
+      try { setSimplifiedUI(JSON.parse(event.payload).simplifiedUI === "true"); } catch { /* Legacy label-only update. */ }
       setExpanded(false);
       setHoveredControl(null);
       setHoverMeetingId(null);
@@ -374,7 +409,7 @@ export default function ShortcutReminderPage() {
     } else if (settingsOpen) {
       resizeOverlay(SETTINGS_MENU_SIZE);
     } else if (expanded) {
-      resizeOverlay(EXPANDED_SIZE);
+      resizeOverlay(simplifiedUI ? SIMPLIFIED_EXPANDED_SIZE : EXPANDED_SIZE);
     } else {
       resizeOverlay(COLLAPSED_SIZE);
     }
@@ -386,7 +421,19 @@ export default function ShortcutReminderPage() {
     meetingOverlay.active,
     resizeOverlay,
     settingsOpen,
+    simplifiedUI,
   ]);
+
+  const openStarPanel = useCallback(async () => {
+    setSettingsOpen(false);
+    setStarError(false);
+    try {
+      const result = await commands.toggleStarredSessions();
+      if (result.status === "error") setStarError(true);
+    } catch {
+      setStarError(true);
+    }
+  }, []);
 
   const handleRestartRecording = useCallback(async (e: React.MouseEvent) => {
     e.preventDefault();
@@ -474,14 +521,9 @@ export default function ShortcutReminderPage() {
       : healthSubsystem === "screen"
         ? "screen capture needs help"
         : "recording needs help";
-  // The pill is lowercase by design; the accessible name is a sentence.
+  // Use sentence case for both the pill and its accessible name.
   const failureHeadlineSentence =
     failureHeadline.charAt(0).toUpperCase() + failureHeadline.slice(1);
-  const latestTranscript = meetingOverlay.items.at(-1);
-  const latestSpeaker = latestTranscript
-    ? latestTranscript.speakerName ||
-      (latestTranscript.deviceType === "input" ? "me" : "speaker")
-    : null;
 
   // While a drag is in flight the window covers every monitor, so the stage is
   // the whole surface. It outranks the health and meeting states rather than
@@ -524,7 +566,7 @@ export default function ShortcutReminderPage() {
             title={failureReason}
             aria-label={manualRecoveryRequired
               ? `${failureHeadlineSentence}: ${failureReason}`
-              : `${failureHeadlineSentence}: ${failureReason}. Restart recording`}
+              : ui("{value1}: {value2}. Restart recording", { value1: failureHeadlineSentence, value2: failureReason })}
           >
             <div
               className="rounded-full bg-red-500 animate-pulse shrink-0"
@@ -547,7 +589,7 @@ export default function ShortcutReminderPage() {
               >
                 <Power style={{ width: `${smIconPx}px`, height: `${smIconPx}px` }} className="shrink-0" />
                 <span className="font-mono font-bold" style={{ fontSize: `${fontPx}px` }}>
-                  quit &amp; reopen
+                  Quit &amp; reopen
                 </span>
               </div>
             ) : (
@@ -557,11 +599,11 @@ export default function ShortcutReminderPage() {
                 onPointerDown={(e) => e.stopPropagation()}
                 className="flex items-center justify-center hover:bg-white/10 transition-colors cursor-pointer text-white/90 flex-1"
                 style={{ gap: `${gap}px`, WebkitAppRegion: 'no-drag' } as React.CSSProperties}
-                title={`Restart recording — ${failureReason}`}
+                title={ui("Restart recording — {value1}", { value1: failureReason })}
               >
                 <RotateCw style={{ width: `${smIconPx}px`, height: `${smIconPx}px` }} className="shrink-0" />
                 <span className="font-mono font-bold" style={{ fontSize: `${fontPx}px` }}>
-                  restart
+                  Restart
                 </span>
               </button>
             )}
@@ -572,7 +614,7 @@ export default function ShortcutReminderPage() {
               onPointerDown={(e) => e.stopPropagation()}
               className="flex items-center justify-center hover:bg-white/10 transition-colors cursor-pointer text-white/60 hover:text-white"
               style={{ padding: `${padY}px ${padX * 2}px`, WebkitAppRegion: 'no-drag' } as React.CSSProperties}
-              title="Dismiss"
+              title={ui("Dismiss")}
             >
               <X style={{ width: `${smIconPx}px`, height: `${smIconPx}px` }} />
             </button>
@@ -606,10 +648,10 @@ export default function ShortcutReminderPage() {
             style={{ fontSize: `${fontPx}px` }}
           >
             {healthState === "recovering"
-              ? "checking recovery..."
+              ? ui("Checking recovery...")
               : healthDetail
-                ? `fixing — ${healthDetail}...`
-                : "fixing recording..."}
+                ? ui("Fixing — {value1}...", { value1: healthDetail })
+                : ui("Fixing recording...")}
           </span>
         </div>
       </div>
@@ -639,7 +681,7 @@ export default function ShortcutReminderPage() {
             className="font-mono text-white/90 whitespace-nowrap"
             style={{ fontSize: `${fontPx}px` }}
           >
-            recording again
+            Recording again
           </span>
         </div>
       </div>
@@ -661,7 +703,7 @@ export default function ShortcutReminderPage() {
           style={{
             background: "rgba(0, 0, 0, 0.92)",
             display: "grid",
-            gridTemplateRows: "1fr 1px 1fr",
+            gridTemplateRows: `${32 * overlayScale}px 1px minmax(0, 1fr)`,
           }}
         >
           <div className="flex items-center min-w-0" style={{ padding: `0 ${padX}px`, gap: `${gap * 2}px` }}>
@@ -670,8 +712,18 @@ export default function ShortcutReminderPage() {
               style={{ width: `${dotPx}px`, height: `${dotPx}px` }}
             />
             <span className="font-mono text-white/85 truncate" style={{ fontSize: `${fontPx}px` }}>
-              meeting live{meetingOverlay.meetingApp ? ` · ${meetingOverlay.meetingApp}` : ""}
+              Meeting live{meetingOverlay.meetingApp ? ` · ${meetingOverlay.meetingApp}` : ""}
             </span>
+            <button
+              aria-label={starredSessions.active ? ui("{minutes} min left · click to end", { minutes: starredMinutes }) : ui("Starred work sessions")}
+              title={starredSessions.active ? ui("{minutes} min left · click to end", { minutes: starredMinutes }) : ui("Starred work sessions")}
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={() => void openStarPanel()}
+              className="ml-auto flex items-center justify-center px-1.5 h-full text-white/70 hover:text-white hover:bg-white/10"
+              style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
+            >
+              <Star className={starredSessions.active ? "fill-white" : ""} style={{ width: `${smIconPx}px`, height: `${smIconPx}px` }} />
+            </button>
             <button
               onClick={(event) => {
                 event.stopPropagation();
@@ -681,8 +733,8 @@ export default function ShortcutReminderPage() {
               aria-pressed={meetingPinned}
               className="ml-auto flex items-center justify-center px-1.5 h-full text-white/70 hover:text-white hover:bg-white/10"
               style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
-              title={meetingPinned ? "Unpin transcript" : "Pin transcript"}
-              aria-label={meetingPinned ? "Unpin transcript" : "Pin transcript"}
+              title={meetingPinned ? ui("Unpin transcript") : ui("Pin transcript")}
+              aria-label={meetingPinned ? ui("Unpin transcript") : ui("Pin transcript")}
             >
               {meetingPinned ? (
                 <PinOff style={{ width: `${smIconPx}px`, height: `${smIconPx}px` }} />
@@ -700,31 +752,32 @@ export default function ShortcutReminderPage() {
               disabled={meetingOverlay.stopping}
               className="flex items-center gap-1 px-1.5 h-full font-mono text-white/70 hover:text-white hover:bg-white/10 disabled:opacity-50"
               style={{ fontSize: `${fontPx}px`, WebkitAppRegion: "no-drag" } as React.CSSProperties}
-              title="Stop meeting"
+              title={ui("Stop meeting")}
             >
               {meetingOverlay.stopping ? (
                 <Loader2 className="animate-spin" style={{ width: `${smIconPx}px`, height: `${smIconPx}px` }} />
               ) : (
                 <Square fill="currentColor" style={{ width: `${smIconPx * 0.75}px`, height: `${smIconPx * 0.75}px` }} />
               )}
-              stop
+              Stop
             </button>
           </div>
           <div className="bg-white/15" />
-          <div className="flex items-center min-w-0" style={{ padding: `0 ${padX}px`, gap: `${gap * 2}px` }}>
-            <span className="font-mono text-white/40 shrink-0" style={{ fontSize: `${fontPx}px` }}>
-              {meetingOverlay.stopError ? "stop failed" : latestSpeaker || "live transcript"}
-            </span>
-            <span className="font-mono text-white/80 truncate" style={{ fontSize: `${fontPx}px` }}>
-              {meetingOverlay.stopError || latestTranscript?.text || "listening for speech…"}
-            </span>
-          </div>
+          {meetingOverlay.stopError || meetingOverlay.items.length === 0 ? (
+            <div className="font-mono text-white/80" style={{ padding: padX, fontSize: fontPx }}>
+              {meetingOverlay.stopError || ui("Listening for speech…")}
+            </div>
+          ) : (
+            <TranscriptHistory key={liveMeetingId} items={meetingOverlay.items} scale={overlayScale} />
+          )}
         </div>
       </div>
     );
   }
 
-  const disclosure = hoveredControl === "search"
+  const disclosure = hoveredControl === "star"
+    ? [starredSessions.active ? ui("{minutes} min left · click to end", { minutes: starredMinutes }) : "Star work session", starShortcut]
+    : hoveredControl === "search"
     ? ["search", searchShortcut]
     : hoveredControl === "brand"
       ? ["screenpipe", "right-click"]
@@ -740,6 +793,7 @@ export default function ShortcutReminderPage() {
 
   const openTimeline = guardDragClick((e: React.MouseEvent) => {
     e.stopPropagation();
+    if (simplifiedUI) { void openStarPanel(); return; }
     void commands.showWindow("Main");
     posthog.capture("shortcut_reminder_timeline_clicked");
   });
@@ -766,12 +820,12 @@ export default function ShortcutReminderPage() {
           className="relative w-full h-full flex items-center justify-center border border-white/25 hover:opacity-100 transition-opacity"
           style={{
             background: "rgba(0, 0, 0, 0.88)",
-            borderRadius: `${4 * overlayScale}px`,
+            borderRadius: `${8 * overlayScale}px`,
             opacity: 0.5,
             cursor: "grab",
             WebkitAppRegion: "no-drag",
           } as React.CSSProperties}
-          title="Open timeline"
+          title={simplifiedUI ? ui("Starred work sessions") : ui("Open timeline")}
         >
           <span
             aria-hidden="true"
@@ -782,11 +836,12 @@ export default function ShortcutReminderPage() {
               backgroundImage: "url('/32x32.png')",
             }}
           />
+          {starredSessions.active && <Star aria-label="Work session starred" className="absolute -top-1 -left-1 h-2 w-2 fill-white text-white" />}
           {meetingOverlay.active && (
             <span
               role="status"
-              aria-label="Meeting live"
-              title="Meeting live — hover for transcript"
+              aria-label={ui("Meeting live")}
+              title={ui("Meeting live — hover for transcript")}
               className="absolute rounded-full bg-red-500 pointer-events-none"
               style={{
                 top: `${-1 * overlayScale}px`,
@@ -834,12 +889,13 @@ export default function ShortcutReminderPage() {
         style={{
           height: `${30 * overlayScale}px`,
           background: "rgba(0, 0, 0, 0.94)",
-          borderRadius: `${4 * overlayScale}px`,
+          borderRadius: `${8 * overlayScale}px`,
           cursor: "grab",
         }}
       >
+        {!simplifiedUI && <>
         <button
-          title="Open search"
+          title={ui("Open search")}
           className={dockButtonClass}
           style={dockButtonStyle}
           onMouseEnter={() => setHoveredControl("search")}
@@ -854,7 +910,7 @@ export default function ShortcutReminderPage() {
           <Search style={{ width: `${12 * overlayScale}px`, height: `${12 * overlayScale}px` }} />
         </button>
         <button
-          title="Open chat"
+          title={ui("Open chat")}
           className={dockButtonClass}
           style={dockButtonStyle}
           onMouseEnter={() => setHoveredControl("chat")}
@@ -868,8 +924,25 @@ export default function ShortcutReminderPage() {
         >
           <MessageCircle style={{ width: `${12 * overlayScale}px`, height: `${12 * overlayScale}px` }} />
         </button>
+        </>}
         <button
-          title="Open timeline"
+          title={starredSessions.active ? ui("{minutes} min left · click to end", { minutes: starredMinutes }) : ui("Starred work sessions")}
+          aria-label={starredSessions.active ? ui("{minutes} min left · click to end", { minutes: starredMinutes }) : ui("Starred work sessions")}
+          aria-haspopup="dialog"
+          className={dockButtonClass}
+          style={dockButtonStyle}
+          onMouseEnter={() => setHoveredControl("star")}
+          onFocus={() => setHoveredControl("star")}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={() => void openStarPanel()}
+        >
+          <span className="flex flex-col items-center gap-px">
+            <Star className={starredSessions.active ? "fill-white" : ""} style={{ width: `${(starredMinutes ? 10 : 12) * overlayScale}px`, height: `${(starredMinutes ? 10 : 12) * overlayScale}px` }} />
+            {starredMinutes > 0 && <span className="font-mono tabular-nums leading-none" style={{ fontSize: `${7 * overlayScale}px` }}>{starredMinutes}m</span>}
+          </span>
+        </button>
+        {!simplifiedUI && <button
+          title={ui("Open timeline")}
           className={dockButtonClass}
           style={dockButtonStyle}
           onMouseEnter={() => setHoveredControl("timeline")}
@@ -878,10 +951,10 @@ export default function ShortcutReminderPage() {
           onClick={openTimeline}
         >
           <PanelLeft style={{ width: `${12 * overlayScale}px`, height: `${12 * overlayScale}px` }} />
-        </button>
+        </button>}
         <div className="my-1 bg-white/25" style={{ width: "1px" }} />
         <div
-          title="Microphone capture status"
+          title={ui("Microphone capture status")}
           className={`${dockButtonClass} min-w-0 overflow-hidden`}
           onMouseEnter={() => setHoveredControl("audio")}
         >
@@ -892,8 +965,8 @@ export default function ShortcutReminderPage() {
         </div>
         <div className="my-1 bg-white/25" style={{ width: "1px" }} />
         <button
-          title="screenpipe — right-click for options"
-          aria-label="screenpipe — open timeline; right-click for options"
+          title={ui("Screenpipe — right-click for options")}
+          aria-label={simplifiedUI ? ui("Starred work sessions") : ui("Screenpipe — open timeline; right-click for options")}
           className={dockButtonClass}
           style={dockButtonStyle}
           onMouseEnter={() => setHoveredControl("brand")}
@@ -903,7 +976,7 @@ export default function ShortcutReminderPage() {
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            setSettingsOpen(true);
+            if (!simplifiedUI) setSettingsOpen(true);
           }}
         >
           <span
@@ -918,35 +991,36 @@ export default function ShortcutReminderPage() {
         </button>
       </div>
 
+      {starError && <p role="alert" className="bg-black px-2 text-xs text-white">Could not open session controls. Try again.</p>}
       {settingsOpen ? (
         <div
           role="menu"
-          aria-label="Shortcut reminder options"
+          aria-label={ui("Shortcut reminder options")}
           className="flex w-full min-h-0 flex-1 flex-col overflow-hidden border border-white/40 font-mono text-white/85"
           style={{
             marginTop: dockAbove ? `${4 * overlayScale}px` : 0,
             marginBottom: dockAbove ? 0 : `${4 * overlayScale}px`,
             background: "rgba(0, 0, 0, 0.96)",
-            borderRadius: `${4 * overlayScale}px`,
+            borderRadius: `${8 * overlayScale}px`,
             fontSize: `${fontPx}px`,
           }}
         >
           <button
             role="menuitem"
             className="flex-1 px-2 text-left hover:bg-white/15"
-            title="Hide for 1 hour"
+            title={ui("Hide for 1 hour")}
             onClick={(e) => void handleHourSnooze(e)}
           >
-            hide for 1 hour
+            Hide for 1 hour
           </button>
           <div className="mx-2 bg-white/20" style={{ height: "1px" }} />
           <button
             role="menuitem"
             className="flex-1 px-2 text-left hover:bg-white/15"
-            title="Open overlay settings"
+            title={ui("Open overlay settings")}
             onClick={handleOpenSettings}
           >
-            settings…
+            Settings…
           </button>
         </div>
       ) : (
@@ -967,7 +1041,7 @@ export default function ShortcutReminderPage() {
           marginBottom: dockAbove ? 0 : `${4 * overlayScale}px`,
           background: disclosure ? "rgba(0, 0, 0, 0.9)" : "transparent",
           border: `1px solid ${disclosure ? "rgba(255, 255, 255, 0.25)" : "transparent"}`,
-          borderRadius: `${4 * overlayScale}px`,
+          borderRadius: `${8 * overlayScale}px`,
           fontSize: `${fontPx}px`,
           }}
         >

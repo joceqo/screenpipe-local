@@ -43,6 +43,8 @@ pub enum SpanLabel {
     /// AND a separate `Sensitive` span. Emitted by the v45 phase 3
     /// model; older adapters always return zero of these.
     Sensitive,
+    /// Explicit dollar / USD amounts in text. Regex-only, opt-in; no image coverage.
+    DollarAmount,
 }
 
 impl SpanLabel {
@@ -63,6 +65,7 @@ impl SpanLabel {
             Self::Date => "[DATE]",
             Self::Secret => "[SECRET]",
             Self::Sensitive => "[SENSITIVE]",
+            Self::DollarAmount => "[DOLLAR_AMOUNT]",
         }
     }
 
@@ -86,6 +89,7 @@ impl SpanLabel {
             "date" => Self::Date,
             "secret" => Self::Secret,
             "sensitive" => Self::Sensitive,
+            "dollar_amount" => Self::DollarAmount,
             _ => return None,
         })
     }
@@ -381,6 +385,30 @@ impl Default for TextRedactionPolicy {
 }
 
 impl TextRedactionPolicy {
+    /// Policy allowing all 13 standard PII categories (matching the cloud
+    /// `/filter` endpoint used by `/search?filter_pii=true`). Opt-in-only
+    /// `DollarAmount` remains excluded unless explicitly requested.
+    pub fn all_pii() -> Self {
+        Self {
+            allow: vec![
+                SpanLabel::Secret,
+                SpanLabel::Person,
+                SpanLabel::Email,
+                SpanLabel::Phone,
+                SpanLabel::Address,
+                SpanLabel::Url,
+                SpanLabel::Company,
+                SpanLabel::Repo,
+                SpanLabel::Handle,
+                SpanLabel::Channel,
+                SpanLabel::Id,
+                SpanLabel::Date,
+                SpanLabel::Sensitive,
+            ],
+            allow_subtypes: BTreeSet::new(),
+        }
+    }
+
     /// Build a policy from user-configured label names (the
     /// `piiRedactionLabels` setting). Coarse [`SpanLabel`] names go to
     /// [`allow`](Self::allow) (see [`parse_allow_list`] — Secret is always

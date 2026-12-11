@@ -648,12 +648,13 @@ impl ShowRewindWindow {
             // Settings window: navigate to the requested section if specified
             // and ensure it comes to front (macOS set_focus alone is unreliable from tray context)
             if id.label() == RewindWindowId::Home.label() {
-                if let ShowRewindWindow::Home {
-                    page: Some(ref section),
-                } = self
-                {
-                    let url = format!("/home?section={}", section);
-                    let _ = window.emit("navigate", serde_json::json!({ "url": url }));
+                if let ShowRewindWindow::Home { ref page } = self {
+                    let url = home_navigation_url(page.as_deref());
+                    // Opening the app should preserve an existing Home view, but
+                    // leave Settings when the same webview is showing that route.
+                    if page.is_some() {
+                        let _ = window.emit("navigate", serde_json::json!({ "url": url }));
+                    }
                     if let Ok(url_literal) = serde_json::to_string(&url) {
                         let _ = window.eval(&format!(
                             "if (window.location.pathname !== '/home') window.location.replace({});",
@@ -742,6 +743,14 @@ impl ShowRewindWindow {
 
                         if let Ok(panel) = app_clone.get_webview_panel(RewindWindowId::Chat.label())
                         {
+                            // A panel pinned to another Space still reports itself as
+                            // visible. Order it out first so MoveToActiveSpace is applied
+                            // when it is ordered front again on the current Space.
+                            if panel.is_visible()
+                                && !crate::window::panel_is_on_active_space(&*panel)
+                            {
+                                panel.order_out(None);
+                            }
                             apply_chat_panel_on_top(&*panel, chat_on_top);
                             let _: () =
                                 unsafe { msg_send![&*panel, setMovableByWindowBackground: true] };
@@ -1601,10 +1610,7 @@ impl ShowRewindWindow {
                 window
             }
             ShowRewindWindow::Home { page } => {
-                let url = match page {
-                    Some(p) => format!("/home?section={}", p),
-                    None => "/home".to_string(),
-                };
+                let url = home_navigation_url(page.as_deref());
 
                 let builder = self.window_builder(app, &url).focused_gated(true);
                 #[cfg(target_os = "macos")]
@@ -1843,30 +1849,9 @@ impl ShowRewindWindow {
                 let builder = builder.hidden_title(true);
                 let window = super::finalize_webview_window(builder.build()?);
 
-                // Exclude from screen capture (NSWindowSharingNone = 0)
-                // MUST run on main thread - AppKit window operations crash from background threads
-                #[cfg(target_os = "macos")]
-                {
-                    let window_clone = window.clone();
-                    run_on_main_thread_safe(app, move || {
-                        use raw_window_handle::HasWindowHandle;
-                        if let Ok(handle) = window_clone.window_handle() {
-                            if let raw_window_handle::RawWindowHandle::AppKit(appkit_handle) =
-                                handle.as_raw()
-                            {
-                                use objc::{msg_send, sel, sel_impl};
-                                let ns_view =
-                                    appkit_handle.ns_view.as_ptr() as *mut objc::runtime::Object;
-                                let ns_window: *mut objc::runtime::Object =
-                                    unsafe { msg_send![ns_view, window] };
-                                if !ns_window.is_null() {
-                                    let _: () =
-                                        unsafe { msg_send![ns_window, setSharingType: 0_u64] };
-                                }
-                            }
-                        }
-                    });
-                }
+                // Recovery contains support instructions, not private capture content.
+                // Keep the regular-window capture policy applied by finalization so
+                // users can share this window while troubleshooting permissions.
 
                 window
             }
@@ -2197,6 +2182,14 @@ impl ShowRewindWindow {
             window.set_size(size).ok();
         }
         Ok(())
+    }
+}
+
+// Used for both a newly created Home window and an existing Settings webview.
+fn home_navigation_url(page: Option<&str>) -> String {
+    match page {
+        Some(section) => format!("/home?section={}", section),
+        None => "/home".to_string(),
     }
 }
 

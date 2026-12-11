@@ -95,6 +95,8 @@ const MEETING_PAYLOAD_BUILDER_START: &str = "  cat > /tmp/title.txt";
 const MEETING_PAYLOAD_BUILDER_END: &str = "  curl -sf -X POST";
 const MEETING_CONNECTION_RENDER_START: &str =
     "  bun -e 'const d=await Bun.file(\"/tmp/conn.json\")";
+const MEETING_REVIEW_ACTION_START: &str = "          {\"label\": \"review in chat\"";
+const MEETING_ACTION_RULE_START: &str = "each button maps to a connection's endpoint";
 const MEETING_MEDIA_START: &str = "step 2c — skip this step";
 const MEETING_MEDIA_END: &str = "step 2d — give every distinct speaker";
 const MEETING_NAMING_START: &str = "step 2d — give every distinct speaker";
@@ -148,6 +150,10 @@ const LEGACY_JQ_PAYLOAD_BUILDER: &str = r#"  jq -n --rawfile s /tmp/summary.md -
 
 const LEGACY_JQ_CONNECTION_RENDER: &str = r#"  jq -r '.data[] | select(.connected == true) | "\(.id)\t\(.name)"' /tmp/conn.json   # already fetched in step 1"#;
 
+const LEGACY_MEETING_REVIEW_ACTION: &str = r#"          {"label": "review in chat", "type": "pipe", "pipe": "meeting-summary", "open_in_chat": true, "context": {"meeting_id": <ID>}},"#;
+
+const LEGACY_MEETING_ACTION_RULE: &str = "each button maps to a connection's endpoint from its `/connections` `description` (`POST /connections/<id>/send` for slack/telegram/discord, `POST /connections/<id>/proxy/...` for notion/linear/etc.). when a target needs a destination you can't infer (a Notion parent page, a Slack channel), make that button `\"review in chat\"` so the user confirms specifics before anything leaves the machine. if nothing is connected, skip the notification and just say that connecting an app would let you push summaries next time.";
+
 const LEGACY_MEETING_SCREEN_FETCH: &str = r#"  # the four fetches below are independent — run them in parallel, not one per turn
   curl -s -G -H "$A" --data-urlencode "start_time=$S" --data-urlencode "end_time=$E" \
     -d content_type=audio -d limit=500 "http://localhost:3030/search" -o /tmp/audio.json &
@@ -163,6 +169,8 @@ const LEGACY_MEETING_RENDER: &str = r#"step 2 — render the transcript and scre
   jq -r '.data[].content | .text' /tmp/ocr.json | tr -s "[:space:]" " " | awk '!seen[$0]++' | head -60
 
 summarize what happened: key topics, decisions, action items. fold in anything the screen shows that the transcript does not — shared slides, docs, code, demos — and use the on-screen name tags video-call apps render on each tile to fill in attendees who never spoke."#;
+
+const LEGACY_V38_MEETING_MEDIA: &str = r#"step 2c — skip this step by default; it costs several round trips. only when the transcript and preferred screen data leave a *specific* visual question unanswered, use the cloud media (video/audio) model for that question — diagrams, charts, whiteboards, slide figures, UI demos, or screen-shared video. choose up to 4 representative `frame_id` values already returned by parsed data, or by the OCR fallback when both preferred sources were unavailable, fetch those still images with `GET /frames/<frame_id>`, and send them as `image_url[]` to `POST /v1/chat/completions` with `"model": "gemma4-e4b"`. NEVER call `POST /export` or run ffmpeg for a routine meeting summary; a full media export requires an explicit user request. if there is no returned `frame_id`, or the cloud-media block is absent or returns `503 cloud_token_missing`, skip visual analysis and summarize from the transcript plus the screen data already fetched."#;
 
 const LEGACY_MEETING_MEDIA: &str = r#"step 2c — skip this step by default; it costs several round trips. only when the transcript and screen text leave a *specific* visual question unanswered, use the cloud media (video/audio) model for that question — diagrams, charts, whiteboards, slide figures, UI demos, or screen-shared video. choose up to 4 representative `frame_id` values already returned by the bounded OCR search, fetch those still images with `GET /frames/<frame_id>`, and send them as `image_url[]` to `POST /v1/chat/completions` with `"model": "gemma4-e4b"`. NEVER call `POST /export` or run ffmpeg for a routine meeting summary; a full media export requires an explicit user request. if the cloud-media block is absent or returns `503 cloud_token_missing`, skip visual analysis and summarize from transcript + OCR."#;
 
@@ -261,6 +269,25 @@ const LEGACY_DIRECT_SAVE_STEP: &str = r#"step 3 — if your summary is worth sav
     -d '{"title": "<NEW_TITLE_OR_OMIT>", "note": "<EXISTING_NOTE>\n\n## Summary\n<YOUR_SUMMARY>"}'
 
 replace `<EXISTING_NOTE>` with the meeting's current `note` field (empty string if none) so you don't overwrite the user's work; just append your summary under a `## Summary` heading. for the title: if the current title is missing, generic ("untitled", "meeting", just the app name) or doesn't capture what actually happened, replace it with a 5-8 word plain-english title (no quotes, no "meeting about…" prefix) — otherwise omit the field so a user-set title is left alone. if there's nothing useful to summarize (empty transcript, irrelevant audio), say so out loud and skip the PUT — don't write a placeholder."#;
+
+/// An official intermediate ending shipped after live output was introduced but
+/// before the dedicated summary endpoint. PR #6718 covered the generations on
+/// either side of it but omitted this exact `step 3 — before saving` fragment.
+const LEGACY_BEFORE_SAVING_ENDING: &str = r#"step 3 — before saving, write the proposed summary in your response starting on a line with exactly `## Summary`. put only summary content after that heading and use that same markdown in `<YOUR_SUMMARY>`. the meeting UI streams this section while you write it, so do not put planning, tool narration, or save confirmations after the heading.
+
+if your summary is worth saving, append it to the meeting note (and refresh the title in the same call) via:
+
+  curl -s -X PUT "http://localhost:3030/meetings/<MEETING_ID>" \
+    -H "Authorization: Bearer $SCREENPIPE_API_KEY" \
+    -H "Content-Type: application/json" \
+    -d '{"title": "<NEW_TITLE_OR_OMIT>", "note": "<EXISTING_NOTE>\n\n## Summary\n<YOUR_SUMMARY>"}'
+
+replace `<EXISTING_NOTE>` with the meeting's current `note` field (empty string if none) so you don't overwrite the user's work; just append your summary under a `## Summary` heading. for the title: if the current title is missing, generic ("untitled", "meeting", just the app name) or doesn't capture what actually happened, replace it with a 5-8 word plain-english title (no quotes, no "meeting about…" prefix) — otherwise omit the field so a user-set title is left alone. if there's nothing useful to summarize (empty transcript, irrelevant audio), say so out loud and skip the PUT — don't write a placeholder."#;
+
+const LEGACY_MEETING_AUDIO_FETCH: &str = r###"  curl -s -G -H "$A" --data-urlencode "start_time=$S" --data-urlencode "end_time=$E" \
+    -d content_type=audio -d limit=500 "http://localhost:3030/search" -o /tmp/audio.json &"###;
+
+const LEGACY_MEETING_TITLE_SAVE_RULE: &str = r###"`-f` matters: if this call fails, say so in your closing message instead of reporting success. for the title: if the current title is missing, generic ("untitled", "meeting", just the app name) or doesn't capture what actually happened, pass a 5-8 word plain-english title (no quotes, no "meeting about…" prefix) — otherwise pass the empty string so a user-set title is left alone. if there's nothing useful to summarize (empty transcript, irrelevant audio), say so out loud and skip the save — don't write a placeholder."###;
 
 /// Swaps for `meeting-summary`, oldest defect first.
 fn meeting_summary_swaps() -> Vec<FragmentSwap> {
@@ -415,6 +442,20 @@ fn meeting_summary_swaps() -> Vec<FragmentSwap> {
             new: preset_chain,
         });
     }
+    if let Some(review_action) = meeting_summary_review_action() {
+        swaps.push(FragmentSwap {
+            why: "post-summary review buttons targeted meeting-summary itself, so a click reran the summarizer and emitted a duplicate notification",
+            old: LEGACY_MEETING_REVIEW_ACTION,
+            new: review_action,
+        });
+    }
+    if let Some(action_rule) = meeting_summary_action_rule() {
+        swaps.push(FragmentSwap {
+            why: "make post-summary destinations use direct API or action-specific chat flows instead of recursively running meeting-summary",
+            old: LEGACY_MEETING_ACTION_RULE,
+            new: action_rule,
+        });
+    }
     if let Some(save_step) = meeting_summary_save_step() {
         swaps.push(FragmentSwap {
             why: "a run assembled the PUT body from an unexported shell variable and \
@@ -431,6 +472,13 @@ fn meeting_summary_swaps() -> Vec<FragmentSwap> {
                   summary, leaving the meeting UI on an empty spinner; upgrade the \
                   whole ending to streamed output plus the dedicated save endpoint",
             old: LEGACY_DIRECT_SAVE_STEP,
+            new: output_and_save_steps,
+        });
+        swaps.push(FragmentSwap {
+            why: "SCR-536: an omitted official ending remained non-identical to the \
+                  bundled prompt, so quota classification suppressed its valid \
+                  pipe.md from the runtime registry",
+            old: LEGACY_BEFORE_SAVING_ENDING,
             new: output_and_save_steps,
         });
     }
@@ -481,6 +529,51 @@ fn meeting_summary_swaps() -> Vec<FragmentSwap> {
         if let Some(new) = replacement {
             swaps.push(FragmentSwap { why, old, new });
         }
+    }
+
+    if let Some(new) = meeting_summary_media_step() {
+        swaps.push(FragmentSwap {
+            why: "retire the separate Gemma media endpoint without sending screenshots to another provider",
+            old: LEGACY_V38_MEETING_MEDIA,
+            new,
+        });
+    }
+
+    // Apply narrow replacements after whole-section legacy migrations.
+    if let Some(fetch) = section_between(
+        bundled_prompt("meeting-summary").unwrap_or(""),
+        "  # Use the same meeting-scoped transcript",
+        "  (curl -sf -G",
+    ) {
+        swaps.push(FragmentSwap {
+            why:
+                "use the meeting transcript instead of missing live speech in general audio search",
+            old: LEGACY_MEETING_AUDIO_FETCH,
+            new: fetch.trim_end(),
+        });
+    }
+    if let Some(rule) = section_between(
+        bundled_prompt("meeting-summary").unwrap_or(""),
+        "summarize what happened: key topics, decisions, action items.",
+        " and parsed data first",
+    ) {
+        swaps.push(FragmentSwap {
+            why: "do not reject readable meeting speech because screen evidence is unrelated",
+            old: "summarize what happened: key topics, decisions, action items. use accessibility",
+            new: rule,
+        });
+    }
+
+    if let Some(rule) = section_between(
+        bundled_prompt("meeting-summary").unwrap_or(""),
+        "`-f` matters:",
+        "\n\nstep 4",
+    ) {
+        swaps.push(FragmentSwap {
+            why: "have the summary agent choose a useful title and verify its save",
+            old: LEGACY_MEETING_TITLE_SAVE_RULE,
+            new: rule,
+        });
     }
 
     swaps
@@ -626,6 +719,20 @@ fn meeting_summary_connection_render() -> Option<&'static str> {
     )
 }
 
+fn meeting_summary_review_action() -> Option<&'static str> {
+    line_starting_with(
+        bundled_prompt("meeting-summary")?,
+        MEETING_REVIEW_ACTION_START,
+    )
+}
+
+fn meeting_summary_action_rule() -> Option<&'static str> {
+    line_starting_with(
+        bundled_prompt("meeting-summary")?,
+        MEETING_ACTION_RULE_START,
+    )
+}
+
 fn meeting_summary_media_step() -> Option<&'static str> {
     section_between(
         bundled_prompt("meeting-summary")?,
@@ -650,12 +757,159 @@ fn meeting_summary_evidence_steps() -> Option<&'static str> {
     )
 }
 
+/// Upgrade only recognized shipped staged-workflow instruction bodies.
+/// Keep frontmatter byte-for-byte for enrichment stages. Final review uses
+/// its existing permission migration below. Preserve disabled state and custom
+/// schedules; upgrade the shipped daily discovery default to hourly.
+/// Customized instructions are never overwritten. Hashes cover
+/// the shipped pipeline prompts from #7020, #7045, #7071, #7095 and the handoff repairs.
+fn migrate_staged_workflow_prompt(name: &str, original: &str) -> Option<String> {
+    let shipped_hashes: &[&str] = match name {
+        // v2.7.56: retain observed knowledge work while repairing unsupported outcomes.
+        "workflow-discover" => &["eff1a9452fd99dd9", "d4d8181286615282", "c68d5744f8a33504"],
+        // Upgrade the shipped knowledge-work prompts too; otherwise existing
+        // tasks never receive the observed-scope repair in a new app build.
+        "workflow-deepen" => &[
+            "621e5a8c003ddcc2",
+            "45c67de30edcc651",
+            "b278bd6a8abcfc77",
+            "996ff7f9a6026e05",
+            "cf31ccaa932b7784",
+        ],
+        "workflow-review" => &[
+            "e37a7bd572729618",
+            "6512c73c08db5ceb",
+            "ac29fac407670584",
+            "182e0b733f5c2bce",
+            "7cace9312eb52b72",
+            // Review must perform its own lookup and continue after self-edits.
+            "09a0ab9de50d94ff",
+        ],
+        "workflow-maintain" => &[
+            "73bda92bb418e095",
+            "6e11baeed08afb5e",
+            "a769acb2f48eb6c3",
+            "3fd301c337d95126",
+            "75da536f6510aa25",
+            // v2.7.61 shipped maintain prompt (intermediate timing-enrichment copy)
+            "152823de2f0041cc",
+        ],
+        "workflow-discovery" => &["9e7b057416c5e119", "57b754f5d27ad27d", "3cb46a10a341de9b"],
+        "workflow-activity" => &[
+            "f5adb347d838aff7",
+            "f4afd94ec5e0270a",
+            "5c54891aced4f9d2",
+            "d4f98410d29b8f0c",
+            "54efbeee72f32fb7",
+        ],
+        "workflow-patterns" => &["a31c48cdb79f4b6d", "f9b67dd914738d05", "09e892b7e53bc79b"],
+        "workflow-procedures" => &["5d59624801ae318f", "e0337eafa55e446a", "20950f99d0200c6a"],
+        "workflow-timing" => &[
+            "8c232b41d405af3f",
+            "5d4517bb8ae2d8bb",
+            "06c5c09cfe623e48",
+            "8e07b86d6863e354",
+        ],
+        _ => return None,
+    };
+    let parts: Vec<_> = original.splitn(3, "---").collect();
+    if parts.len() != 3 || !parts[0].trim().is_empty() {
+        return None;
+    }
+    let body = parts[2].trim();
+    let replacement = bundled_prompt(name)?.splitn(3, "---").nth(2)?.trim();
+    let recognized = body == replacement || shipped_hashes.contains(&simple_hash(body).as_str());
+    if !recognized {
+        return None;
+    }
+    // Migrate shipped high-frequency workflow schedules off polling without
+    // overriding user-customized schedules, enabled state, or custom prompts.
+    let frontmatter = match name {
+        "workflow-discover" => {
+            parts[1].replace("\nschedule: every 1h\n", "\nschedule: every 24h\n")
+        }
+        "workflow-deepen" | "workflow-review" | "workflow-maintain" => {
+            parts[1].replace("\nschedule: every 5m\n", "\nschedule: manual\n")
+        }
+        _ => parts[1].to_owned(),
+    };
+    if body == replacement && frontmatter == parts[1] {
+        return None;
+    }
+    Some(format!(
+        "{}---{}---\n\n{}\n",
+        parts[0], frontmatter, replacement
+    ))
+}
+
 /// Apply every known repair for `name` to an installed prompt.
 ///
 /// Returns the rewritten content only when something actually changed, so the
 /// caller can skip the disk write. Idempotent: running it on already-fixed
 /// content is a no-op.
 pub(super) fn migrate_builtin_pipe_text(name: &str, original: &str) -> Option<String> {
+    if let Some(updated) = migrate_staged_workflow_prompt(name, original) {
+        return Some(updated);
+    }
+    if name == "workflow-discovery" {
+        // Recognize the original discovery body and the shipped staged revisions,
+        // allowing the scheduler's trailing-newline rewrite.
+        let legacy = include_str!("../../assets/pipes/workflow-discovery/legacy-v1.md");
+        let body = legacy.splitn(3, "---").nth(2)?.trim();
+        let timing_start = body.find("Investigate time per workflow run")?;
+        let timing_end = body.find("When a source supplies a frame ID")?;
+        let without_timing = format!("{}{}", &body[..timing_start], &body[timing_end..]);
+        let mut parts = original.splitn(3, "---");
+        parts.next()?;
+        let frontmatter = parts.next()?;
+        let original_body = parts.next()?.trim();
+        // Upgrade recognized staged prompts as well as pre-pipeline discovery.
+        // Custom bodies opt out; all replacement instructions come from the asset.
+        let replacement = bundled_prompt(name)?.splitn(3, "---").nth(2)?.trim();
+        if original_body == replacement {
+            return None;
+        }
+        let shipped_staged_prompt = matches!(
+            simple_hash(original_body).as_str(),
+            "57b754f5d27ad27d" | "120adaeac3926f64" | "bfbd40f62e019ac4" | "8928a07fbb8eaaff"
+        );
+        if original_body != body && original_body != without_timing.trim() && !shipped_staged_prompt
+        {
+            return None;
+        }
+        let mut config: serde_yaml::Value = serde_yaml::from_str(frontmatter).ok()?;
+        let allow = config
+            .get_mut("permissions")?
+            .get_mut("allow")?
+            .as_sequence_mut()?;
+        for rule in [
+            "Api(GET /workflows/pipeline)",
+            "Api(GET /feedback)",
+            "Api(POST /notify)",
+        ] {
+            let rule = serde_yaml::Value::String(rule.into());
+            if !allow.contains(&rule) {
+                allow.push(rule);
+            }
+        }
+        let map = config.as_mapping_mut()?;
+        let trigger = map
+            .entry(serde_yaml::Value::String("trigger".into()))
+            .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
+        let events = trigger
+            .as_mapping_mut()?
+            .entry(serde_yaml::Value::String("events".into()))
+            .or_insert_with(|| serde_yaml::Value::Sequence(vec![]));
+        let event = serde_yaml::Value::String("pipe_completed:workflow-timing".into());
+        if !events.as_sequence()?.contains(&event) {
+            events.as_sequence_mut()?.push(event);
+        }
+        return Some(format!(
+            "---\n{}---\n\n{}\n",
+            serde_yaml::to_string(&config).ok()?,
+            replacement
+        ));
+    }
     if name == "automate-my-work" {
         let replacement = bundled_prompt(name)?;
         return replace_prompt_body_when_hash_matches(
@@ -711,8 +965,220 @@ fn replace_prompt_body_when_hash_matches(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn migrates_meeting_title_instructions_without_changing_user_settings() {
+        let prompt = bundled("meeting-summary");
+        let rule = section_between(prompt, "`-f` matters:", "\n\nstep 4").unwrap();
+        let stale = format!(
+            "{}\nMy custom instructions stay here.\n",
+            prompt
+                .replace(rule, LEGACY_MEETING_TITLE_SAVE_RULE)
+                .replace("enabled: true", "enabled: false")
+        );
+        let migrated = migrate_builtin_pipe_text("meeting-summary", &stale).unwrap();
+        assert!(migrated.contains("Naming the meeting is part of summarizing it"));
+        assert!(migrated.contains("If the title changed while you were working"));
+        assert!(migrated.contains("verify that the summary and any title you supplied are present"));
+        assert!(migrated.contains("skip the save and leave the title unchanged"));
+        assert!(migrated.contains("enabled: false"));
+        assert!(migrated.ends_with("My custom instructions stay here.\n"));
+        assert!(migrate_builtin_pipe_text("meeting-summary", &migrated).is_none());
+        assert!(migrate_builtin_pipe_text("day-recap", &stale).is_none());
+        assert!(migrate_builtin_pipe_text("meeting-summary", "My custom summary prompt").is_none());
+    }
+
+    #[test]
+    fn default_workflow_cadences_migrate_off_polling_without_changing_custom_schedules() {
+        let bundled = super::bundled_prompt("workflow-discover").unwrap();
+        let hourly = bundled.replace("schedule: every 24h", "schedule: every 1h");
+        for enabled in ["false", "true"] {
+            let original = hourly.replace("enabled: false", &format!("enabled: {enabled}"));
+            let updated = super::migrate_builtin_pipe_text("workflow-discover", &original).unwrap();
+            assert!(updated.contains("schedule: every 24h"));
+            assert!(updated.contains(&format!("enabled: {enabled}")));
+            assert!(super::migrate_builtin_pipe_text("workflow-discover", &updated).is_none());
+        }
+        assert!(super::migrate_builtin_pipe_text(
+            "workflow-discover",
+            &hourly.replace("every 1h", "every 48h")
+        )
+        .is_none());
+        assert!(super::migrate_builtin_pipe_text(
+            "workflow-discover",
+            &format!("{hourly}\nOwner instructions")
+        )
+        .is_none());
+
+        for name in ["workflow-deepen", "workflow-review", "workflow-maintain"] {
+            let bundled = super::bundled_prompt(name).unwrap();
+            let polling = bundled.replace("schedule: manual", "schedule: every 5m");
+            for enabled in ["false", "true"] {
+                let original = polling.replace("enabled: false", &format!("enabled: {enabled}"));
+                let updated = super::migrate_builtin_pipe_text(name, &original).unwrap();
+                assert!(updated.contains("schedule: manual"), "{name}");
+                assert!(updated.contains(&format!("enabled: {enabled}")), "{name}");
+                assert!(super::migrate_builtin_pipe_text(name, &updated).is_none());
+            }
+            assert!(super::migrate_builtin_pipe_text(
+                name,
+                &polling.replace("every 5m", "every 48h")
+            )
+            .is_none());
+        }
+
+        // Regression: v2.7.61 shipped workflow-maintain body (hash 152823de2f0041cc)
+        // must migrate off `every 5m` polling while preserving `enabled: true`.
+        let v2_7_61_maintain = include_str!(
+            "../../assets/pipes/legacy-workflow-prompts/before-detail-enrichment-workflow-maintain.md"
+        )
+        .replace("enabled: false", "enabled: true")
+        .replace(
+            "Missing time per run is maintenance work, even when the wording is accurate. Use the index's timing coverage and source dates to select a promising unmeasured workflow, read it in full, and investigate its original recorded interval. Do not finish solely because the latest cycle contains no new occurrence; earlier sources inside historyStart remain available for timing research.",
+            "Missing time per run is also an evidence gap worth investigating, even when the wording is accurate.",
+        );
+        let migrated_maintain =
+            super::migrate_builtin_pipe_text("workflow-maintain", &v2_7_61_maintain)
+                .expect("v2.7.61 workflow-maintain prompt must migrate off every 5m");
+        assert!(migrated_maintain.contains("schedule: manual"));
+        assert!(migrated_maintain.contains("enabled: true"));
+        assert!(
+            super::migrate_builtin_pipe_text("workflow-maintain", &migrated_maintain).is_none()
+        );
+    }
+    #[test]
+    fn all_staged_workflow_prompts_upgrade_without_changing_user_configuration() {
+        let fixtures = [
+            ("workflow-discover", include_str!("../../assets/pipes/legacy-workflow-prompts/before-research-checkpoints-workflow-discover.md")),
+            ("workflow-deepen", include_str!("../../assets/pipes/legacy-workflow-prompts/before-research-checkpoints-workflow-deepen.md")),
+            ("workflow-maintain", include_str!("../../assets/pipes/legacy-workflow-prompts/before-research-checkpoints-workflow-maintain.md")),
+            ("workflow-review", include_str!("../../assets/pipes/legacy-workflow-prompts/before-research-checkpoints-workflow-review.md")),
+            ("workflow-review", include_str!("../../assets/pipes/legacy-workflow-prompts/before-review-ownership-workflow-review.md")),
+            ("workflow-maintain", include_str!("../../assets/pipes/legacy-workflow-prompts/before-detail-enrichment-workflow-maintain.md")),
+            ("workflow-maintain", include_str!("../../assets/pipes/legacy-workflow-prompts/before-timing-enrichment-workflow-maintain.md")),
+            ("workflow-review", include_str!("../../assets/pipes/legacy-workflow-prompts/before-timing-enrichment-workflow-review.md")),
+            ("workflow-deepen", include_str!("../../assets/pipes/legacy-workflow-prompts/before-timing-enrichment-workflow-deepen.md")),
+            ("workflow-deepen", include_str!("../../assets/pipes/legacy-workflow-prompts/before-observed-scope-workflow-deepen.md")),
+            ("workflow-review", include_str!("../../assets/pipes/legacy-workflow-prompts/before-observed-scope-workflow-review.md")),
+            ("workflow-discover", include_str!("../../assets/pipes/legacy-workflow-prompts/before-knowledge-work-workflow-discover.md")),
+            ("workflow-deepen", include_str!("../../assets/pipes/legacy-workflow-prompts/before-knowledge-work-workflow-deepen.md")),
+            ("workflow-review", include_str!("../../assets/pipes/legacy-workflow-prompts/before-knowledge-work-workflow-review.md")),
+            ("workflow-maintain", include_str!("../../assets/pipes/legacy-workflow-prompts/before-knowledge-work-workflow-maintain.md")),
+        ];
+        for (name, old) in fixtures {
+            for enabled in ["true", "false"] {
+                let original = old
+                    .replace("enabled: false", &format!("enabled: {enabled}"))
+                    .replace("every 24h", "every 48h")
+                    .replace("every 1h", "every 48h")
+                    .replace("every 5m", "every 48h");
+                let updated = super::migrate_builtin_pipe_text(name, &original).unwrap();
+                let original_config: serde_yaml::Value =
+                    serde_yaml::from_str(original.splitn(3, "---").nth(1).unwrap()).unwrap();
+                let updated_config: serde_yaml::Value =
+                    serde_yaml::from_str(updated.splitn(3, "---").nth(1).unwrap()).unwrap();
+                for key in ["enabled", "schedule", "model", "timeout", "trigger"] {
+                    assert_eq!(original_config[key], updated_config[key], "{name} {key}");
+                }
+                assert_eq!(
+                    updated.splitn(3, "---").nth(2).unwrap().trim(),
+                    super::bundled_prompt(name)
+                        .unwrap()
+                        .splitn(3, "---")
+                        .nth(2)
+                        .unwrap()
+                        .trim(),
+                    "{name} prompt"
+                );
+                assert!(
+                    super::migrate_builtin_pipe_text(name, &updated).is_none(),
+                    "{name} idempotency"
+                );
+                assert!(
+                    super::migrate_builtin_pipe_text(
+                        name,
+                        &format!("{original}\nCustom user instruction")
+                    )
+                    .is_none(),
+                    "{name} customization"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn retired_legacy_workflow_pipes_are_not_bundled_and_existing_copies_are_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipes_dir = dir.path().join("pipes");
+        std::fs::create_dir_all(&pipes_dir).unwrap();
+
+        let legacy_dir = pipes_dir.join("workflow-discovery");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_file = legacy_dir.join("pipe.md");
+        std::fs::write(
+            &legacy_file,
+            "---\nschedule: every 24h\nenabled: true\n---\nlegacy prompt\n",
+        )
+        .unwrap();
+
+        let manager = super::super::PipeManager::new(
+            pipes_dir.clone(),
+            Default::default(),
+            None,
+            Default::default(),
+        );
+        manager.install_builtin_pipes().unwrap();
+
+        for retired in [
+            "workflow-activity",
+            "workflow-patterns",
+            "workflow-procedures",
+            "workflow-timing",
+        ] {
+            assert!(
+                !pipes_dir.join(retired).join("pipe.md").exists(),
+                "{retired} should not be installed on fresh setups"
+            );
+        }
+        let content = std::fs::read_to_string(&legacy_file).unwrap();
+        assert!(content.contains("\nenabled: false\n"));
+        assert!(!content.contains("\nenabled: true\n"));
+    }
+    #[test]
+    fn retires_gemma_media_in_existing_builtin_without_changing_frontmatter() {
+        let bundled = super::bundled_prompt("meeting-summary").unwrap();
+        let current = super::meeting_summary_media_step().unwrap();
+        let legacy = bundled.replace(current, super::LEGACY_V38_MEETING_MEDIA);
+        let fixed = super::migrate_builtin_pipe_text("meeting-summary", &legacy).unwrap();
+        assert!(!fixed.contains("gemma4-e4b"));
+        assert!(fixed.contains("model has been retired"));
+        assert_eq!(
+            fixed.splitn(3, "---").nth(1),
+            legacy.splitn(3, "---").nth(1)
+        );
+        assert!(super::migrate_builtin_pipe_text("meeting-summary", &fixed).is_none());
+        assert!(
+            super::migrate_builtin_pipe_text("meeting-summary", "My custom meeting prompt")
+                .is_none()
+        );
+    }
+
     use super::*;
-    use crate::pipes::parse_frontmatter;
+    use crate::pipes::{parse_frontmatter, PipeManager};
+    use std::collections::HashMap;
+
+    /// Exact official ending from `1985c855c^`, kept independent from the
+    /// production matcher so a transcription error cannot make the regression
+    /// fixture agree with the implementation by construction.
+    const HISTORICAL_BEFORE_SAVING_ENDING: &str = r#"step 3 — before saving, write the proposed summary in your response starting on a line with exactly `## Summary`. put only summary content after that heading and use that same markdown in `<YOUR_SUMMARY>`. the meeting UI streams this section while you write it, so do not put planning, tool narration, or save confirmations after the heading.
+
+if your summary is worth saving, append it to the meeting note (and refresh the title in the same call) via:
+
+  curl -s -X PUT "http://localhost:3030/meetings/<MEETING_ID>" \
+    -H "Authorization: Bearer $SCREENPIPE_API_KEY" \
+    -H "Content-Type: application/json" \
+    -d '{"title": "<NEW_TITLE_OR_OMIT>", "note": "<EXISTING_NOTE>\n\n## Summary\n<YOUR_SUMMARY>"}'
+
+replace `<EXISTING_NOTE>` with the meeting's current `note` field (empty string if none) so you don't overwrite the user's work; just append your summary under a `## Summary` heading. for the title: if the current title is missing, generic ("untitled", "meeting", just the app name) or doesn't capture what actually happened, replace it with a 5-8 word plain-english title (no quotes, no "meeting about…" prefix) — otherwise omit the field so a user-set title is left alone. if there's nothing useful to summarize (empty transcript, irrelevant audio), say so out loud and skip the PUT — don't write a placeholder."#;
 
     /// The bundled prompt for a pipe, or a clear failure naming the pipe.
     fn bundled(name: &str) -> &'static str {
@@ -861,6 +1327,131 @@ mod tests {
         );
         assert_eq!(fixed_body, bundled_body);
         assert!(migrate_builtin_pipe_text("meeting-summary", &fixed).is_none());
+    }
+
+    #[test]
+    fn migrate_builtin_pipe_upgrades_before_saving_meeting_summary_ending() {
+        let current_ending = meeting_summary_output_and_save_steps()
+            .expect("bundled prompt carries streamed output and save steps");
+        let bundled_presets =
+            meeting_summary_preset_chain().expect("bundled prompt carries preset chain");
+        let stale = bundled("meeting-summary")
+            .replace(current_ending, HISTORICAL_BEFORE_SAVING_ENDING)
+            .replace(
+                bundled_presets,
+                "preset:\n  - screenpipe-cloud\n  - local-model\ntimeout: 600",
+            );
+
+        assert!(stale.contains("step 3 — before saving"));
+        assert!(stale.contains("-X PUT \"http://localhost:3030/meetings/<MEETING_ID>\""));
+        assert!(stale.contains("<EXISTING_NOTE>"));
+        assert!(!stale.contains("/meetings/<MEETING_ID>/summary"));
+
+        let fixed = migrate_builtin_pipe_text("meeting-summary", &stale)
+            .expect("official before-saving ending should migrate");
+        assert!(fixed.contains("step 3 — write the summary"));
+        assert!(fixed.contains("the meeting UI streams this section live"));
+        assert!(fixed.contains("/meetings/<MEETING_ID>/summary"));
+        assert!(!fixed.contains("step 3 — before saving"));
+        assert!(!fixed.contains("<EXISTING_NOTE>"));
+
+        let (stale_prefix, stale_suffix) = stale
+            .split_once(HISTORICAL_BEFORE_SAVING_ENDING)
+            .expect("stale fixture contains the historical ending once");
+        let (fixed_prefix, fixed_suffix) = fixed
+            .split_once(current_ending)
+            .expect("migrated prompt contains the current ending once");
+        assert_eq!(fixed_prefix, stale_prefix);
+        assert_eq!(fixed_suffix, stale_suffix);
+
+        let (config, _) = parse_frontmatter(&fixed).expect("migrated Pipe should parse");
+        assert_eq!(config.preset, ["screenpipe-cloud", "local-model"]);
+        assert!(migrate_builtin_pipe_text("meeting-summary", &fixed).is_none());
+
+        let patch_variant = stale.replace(
+            "-X PUT \"http://localhost:3030/meetings/<MEETING_ID>\"",
+            "-X PATCH \"http://localhost:3030/meetings/<MEETING_ID>\"",
+        );
+        assert_eq!(
+            migrate_builtin_pipe_text("meeting-summary", &patch_variant)
+                .expect("PATCH normalization should expose the official ending migration"),
+            fixed
+        );
+    }
+
+    #[tokio::test]
+    async fn before_saving_official_pipe_is_migrated_and_loaded_at_zero_user_capacity() {
+        let temp = tempfile::tempdir().expect("temporary screenpipe data directory");
+        let pipes_dir = temp.path().join("pipes");
+        let pipe_dir = pipes_dir.join("meeting-summary");
+        std::fs::create_dir_all(&pipe_dir).expect("meeting-summary directory");
+
+        let current = bundled("meeting-summary");
+        let current_ending = meeting_summary_output_and_save_steps()
+            .expect("bundled prompt carries streamed output and save steps");
+        let stale = current.replace(current_ending, HISTORICAL_BEFORE_SAVING_ENDING);
+        std::fs::write(pipe_dir.join("pipe.md"), stale).expect("historical pipe.md fixture");
+
+        let mut manager = PipeManager::new(pipes_dir.clone(), HashMap::new(), None, 0);
+        manager.set_max_non_template_pipes(Some(0));
+        manager
+            .install_builtin_pipes()
+            .expect("startup builtin installation");
+        manager.load_pipes().await.expect("startup pipe loading");
+
+        let persisted = std::fs::read_to_string(pipe_dir.join("pipe.md"))
+            .expect("persisted meeting-summary pipe.md");
+        assert_eq!(persisted, current);
+        let meeting_summary = manager
+            .get_pipe("meeting-summary")
+            .await
+            .expect("meeting-summary remains registered at zero user capacity");
+        assert!(meeting_summary.is_bundled_builtin);
+        assert!(manager
+            .list_pipes()
+            .await
+            .iter()
+            .any(|pipe| pipe.config.name == "meeting-summary"));
+    }
+
+    #[test]
+    fn explicit_bundled_install_repairs_before_saving_meeting_summary() {
+        let temp = tempfile::tempdir().expect("temporary screenpipe data directory");
+        let pipes_dir = temp.path().join("pipes");
+        let pipe_dir = pipes_dir.join("meeting-summary");
+        std::fs::create_dir_all(&pipe_dir).expect("meeting-summary directory");
+
+        let current = bundled("meeting-summary");
+        let current_ending = meeting_summary_output_and_save_steps()
+            .expect("bundled prompt carries streamed output and save steps");
+        let stale = current.replace(current_ending, HISTORICAL_BEFORE_SAVING_ENDING);
+        std::fs::write(pipe_dir.join("pipe.md"), stale).expect("historical pipe.md fixture");
+
+        let created = crate::pipes::install_bundled_pipe(&pipes_dir, "meeting-summary")
+            .expect("explicit bundled installation");
+        assert!(
+            !created,
+            "existing pipe should be repaired, not newly installed"
+        );
+        let persisted = std::fs::read_to_string(pipe_dir.join("pipe.md"))
+            .expect("persisted meeting-summary pipe.md");
+        assert_eq!(persisted, current);
+    }
+
+    #[test]
+    fn before_saving_ending_near_match_is_preserved_as_user_customization() {
+        let current = bundled("meeting-summary");
+        let current_ending = meeting_summary_output_and_save_steps()
+            .expect("bundled prompt carries streamed output and save steps");
+        let customized_ending = HISTORICAL_BEFORE_SAVING_ENDING.replace(
+            "if your summary is worth saving",
+            "if this summary is worth saving",
+        );
+        let customized = current.replace(current_ending, &customized_ending);
+
+        assert!(migrate_builtin_pipe_text("meeting-summary", &customized).is_none());
+        assert!(migrate_builtin_pipe_text("day-recap", &customized).is_none());
+        assert!(migrate_builtin_pipe_text("meeting-summary", current).is_none());
     }
 
     #[test]
@@ -1065,6 +1656,26 @@ mod tests {
         assert!(migrate_builtin_pipe_text("meeting-summary", &fixed).is_none());
     }
 
+    #[test]
+    fn migrate_builtin_pipe_stops_post_summary_actions_from_rerunning_summary() {
+        let review_action =
+            meeting_summary_review_action().expect("bundled prompt carries review action");
+        let action_rule =
+            meeting_summary_action_rule().expect("bundled prompt carries action routing rule");
+        let stale = bundled("meeting-summary")
+            .replace(review_action, LEGACY_MEETING_REVIEW_ACTION)
+            .replace(action_rule, LEGACY_MEETING_ACTION_RULE);
+
+        assert!(stale.contains(r#""type": "pipe", "pipe": "meeting-summary""#));
+        let fixed = migrate_builtin_pipe_text("meeting-summary", &stale)
+            .expect("recursive post-summary actions should migrate");
+        assert!(fixed.contains(r#""type": "chat""#));
+        assert!(fixed.contains("Do not rerun meeting-summary"));
+        assert!(fixed.contains("never use `type: \"pipe\"` with `pipe: \"meeting-summary\"`"));
+        assert!(!fixed.contains(LEGACY_MEETING_REVIEW_ACTION));
+        assert!(migrate_builtin_pipe_text("meeting-summary", &fixed).is_none());
+    }
+
     /// Latency: the shipped prompt sent the agent to read skill files and left it
     /// to probe endpoint shapes, which cost roughly eight of eighteen turns on a
     /// real 7-minute meeting while the user watched a spinner.
@@ -1113,6 +1724,10 @@ mod tests {
         assert!(body.contains("never run recursive `find` or `grep`"));
         assert!(body.contains("screenpipe bundles `bun`"));
         assert!(body.contains("never require `jq`"));
+        assert!(body.contains(r#""type": "chat""#));
+        assert!(body.contains("Do not rerun meeting-summary"));
+        assert!(body.contains("never use `type: \"pipe\"` with `pipe: \"meeting-summary\"`"));
+        assert!(!body.contains(r#""type": "pipe", "pipe": "meeting-summary""#));
         assert!(!body.contains("$(jq"));
         assert!(!body.contains("\n  jq "));
     }
@@ -1125,7 +1740,8 @@ mod tests {
 
         // Primary reads are batched, backgrounded, and joined.
         assert!(body.contains("pull everything the summary needs in ONE command"));
-        assert!(body.contains("-o /tmp/audio.json &"));
+        assert!(body.contains("/meetings/$ID/transcript"));
+        assert!(body.contains("  fi) &"));
         assert!(body.contains("content_type=accessibility"));
         assert!(body.contains("content_type=parsed"));
         assert!(body.contains("> /tmp/a11.json) &"));

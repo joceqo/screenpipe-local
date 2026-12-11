@@ -4,14 +4,14 @@
   "identifier": "screenpi.pe.enterprise",
   "build": {
     "beforeDevCommand": "bun run dev",
-    "beforeBuildCommand": "bun run build",
+    "beforeBuildCommand": "bun run build:production",
     "frontendDist": "../out",
     "devUrl": "http://localhost:3000"
   },
   "bundle": {
     "createUpdaterArtifacts": true,
     "active": true,
-    "publisher": "Screenpipe Inc.",
+    "publisher": "Mediar, Inc.",
     "category": "DeveloperTool",
     "shortDescription": "24/7 memory for your desktop",
     "longDescription": "24/7 memory for your desktop. 100% local. You own your data.",
@@ -49,7 +49,8 @@
     "windows": {
       "signCommand": "powershell -ExecutionPolicy Bypass -File sign-ssl.ps1 %1",
       "nsis": {
-        "installMode": "perMachine",
+        "installMode": "both",
+        "template": "windows/enterprise-installer.nsi",
         "headerImage": "assets/nsis-header.bmp",
         "sidebarImage": "assets/nsis-sidebar.bmp",
         "installerIcon": "icons/icon.ico",
@@ -61,6 +62,9 @@
     }
   },
   "plugins": {
+    "shell": {
+      "open": "(?:https?://.*|mailto:.*|tel:.*|x-apple-reminderkit://.*|claude://claude\\.ai/new\\?q=.*|cursor://anysphere\\.cursor-deeplink/prompt\\?text=.*|codex://threads/new\\?prompt=.*)"
+    },
     "updater": {
       "active": true,
       "dialog": false,

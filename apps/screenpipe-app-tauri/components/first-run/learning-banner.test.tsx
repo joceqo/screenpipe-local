@@ -151,7 +151,7 @@ describe("trial activation summary experience", () => {
     mocks.view = view({ activationState: "summary", phase: "empty" });
     render(<TrialActivationSummaryExperience />);
 
-    fireEvent.click(screen.getByRole("button", { name: "retry summary" }));
+    fireEvent.click(screen.getByRole("button", { name: "Retry summary" }));
     await waitFor(() => expect(mocks.completeOnboarding).toHaveBeenCalled());
     expect(screen.queryByTestId("trial-activation-paywall")).not.toBeInTheDocument();
   });
@@ -211,7 +211,7 @@ describe("first-run learning banner", () => {
     );
     expect(screen.queryByTestId("normal-home")).not.toBeInTheDocument();
     expect(
-      screen.getByText("screenpipe learned enough to help"),
+      screen.getByText("Screenpipe learned enough to help"),
     ).toBeInTheDocument();
     expect(mocks.view.markReadyShown).toHaveBeenCalledTimes(1);
 
@@ -260,7 +260,7 @@ describe("first-run learning banner", () => {
     expect(screen.queryByText("Reading from")).not.toBeInTheDocument();
   });
 
-  it("opens the seeded chat and retires the learning result", async () => {
+  it("requests the seeded chat without treating event delivery as a render", async () => {
     const dismiss = vi.fn();
     mocks.view = view({
       phase: "ready",
@@ -276,7 +276,21 @@ describe("first-run learning banner", () => {
         conversationId: "first-run-1",
       }),
     );
-    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(mocks.view.markSummaryOpened).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the ready card when the open request fails", async () => {
+    mocks.emit.mockRejectedValueOnce(new Error("event delivery failed"));
+    mocks.view = view({ phase: "ready", chatId: "first-run-1" });
+    render(<FirstRunLearningBanner />);
+
+    fireEvent.click(screen.getByTestId("first-run-open-summary"));
+
+    await waitFor(() => expect(mocks.emit).toHaveBeenCalled());
+    expect(mocks.view.dismiss).not.toHaveBeenCalled();
+    expect(mocks.view.markSummaryOpened).not.toHaveBeenCalled();
+    expect(screen.getByTestId("first-run-open-summary")).toBeInTheDocument();
   });
 
   it("does not repeat onboarding setup after learning resolves", () => {
@@ -289,12 +303,12 @@ describe("first-run learning banner", () => {
     render(<FirstRunLearningBanner />);
 
     expect(
-      screen.getByText("screenpipe learned enough to help"),
+      screen.getByText("Screenpipe learned enough to help"),
     ).toBeInTheDocument();
     expect(
       screen.queryByTestId("first-run-next-steps"),
     ).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "this is ready" }));
+    fireEvent.click(screen.getByRole("button", { name: "This is ready" }));
     expect(dismiss).toHaveBeenCalled();
   });
 
@@ -316,7 +330,7 @@ describe("first-run learning banner", () => {
         dismiss,
       });
       const rendered = render(<FirstRunLearningBanner />);
-      expect(screen.getByText("screenpipe is ready")).toBeInTheDocument();
+      expect(screen.getByText("Screenpipe is ready")).toBeInTheDocument();
       expect(
         screen.queryByTestId("first-run-next-steps"),
       ).not.toBeInTheDocument();
@@ -328,7 +342,7 @@ describe("first-run learning banner", () => {
 
     mocks.view = view({ phase: "empty", showProgress: true, dismiss });
     render(<FirstRunLearningBanner />);
-    fireEvent.click(screen.getByRole("button", { name: "this is ready" }));
+    fireEvent.click(screen.getByRole("button", { name: "This is ready" }));
     expect(dismiss).toHaveBeenCalled();
   });
 
@@ -451,6 +465,92 @@ describe("agent handoff on the ready summary", () => {
     rerender(<FirstRunLearningBanner />);
     expect(screen.getByTestId("first-run-ask-agent-hint")).toHaveTextContent(
       /review and send it/i,
+    );
+  });
+});
+
+const CURSOR = {
+  id: "cursor",
+  label: "Cursor",
+  deeplink: "cursor://anysphere.cursor-deeplink/prompt?text=test",
+  hint: "Cursor opened. Review and send the question.",
+};
+
+describe("connected agents footer while learning, writing, and on trial screen", () => {
+  it("offers connected agents calmly while learning without hiding summary progress", () => {
+    mocks.view = view({ phase: "learning", showProgress: true, remainingMs: 45_000 });
+    mocks.handoff.targets = [CLAUDE, CODEX];
+    render(<FirstRunLearningBanner />);
+
+    expect(screen.getByText("Building your first summary")).toBeInTheDocument();
+    expect(screen.getByTestId("first-run-countdown")).toHaveTextContent("0:45");
+    const footer = screen.getByTestId("first-run-connected-agents-footer");
+    expect(footer).toHaveTextContent("While you wait:");
+    expect(footer).toHaveTextContent("We connected Claude and ChatGPT for you.");
+
+    const asks = screen.getAllByTestId("first-run-ask-agent");
+    expect(asks.map((el) => el.getAttribute("data-agent"))).toEqual([
+      "claude",
+      "codex",
+    ]);
+    fireEvent.click(asks[0]);
+    expect(mocks.handoff.askAgent).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "claude" }),
+    );
+  });
+
+  it("formats three connected agents cleanly while writing", () => {
+    mocks.view = view({ phase: "writing", showProgress: true });
+    mocks.handoff.targets = [CLAUDE, CURSOR, CODEX];
+    render(<FirstRunLearningBanner />);
+
+    expect(screen.getByText("Writing your summary")).toBeInTheDocument();
+    expect(screen.getByTestId("first-run-connected-agents-footer")).toHaveTextContent(
+      "We connected Claude, Cursor, and ChatGPT for you.",
+    );
+  });
+
+  it("hides the connected agents footer during learning when no agent is wired", () => {
+    mocks.view = view({ phase: "learning", showProgress: true });
+    mocks.handoff.targets = [];
+    render(<FirstRunLearningBanner />);
+
+    expect(
+      screen.queryByTestId("first-run-connected-agents-footer"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("surfaces connected agents in the full-page trial screen and swaps spinner for check on ready", () => {
+    mocks.view = view({
+      activationState: "summary",
+      phase: "learning",
+      remainingMs: 45_000,
+    });
+    mocks.handoff.targets = [CLAUDE, CODEX];
+    const { rerender } = render(<TrialActivationSummaryExperience />);
+
+    expect(screen.getByTestId("trial-activation-view-summary")).toBeDisabled();
+    expect(screen.getByTestId("trial-activation-view-summary")).toHaveTextContent(
+      "View summary (ready in ~0:45)",
+    );
+    expect(screen.getByTestId("first-run-connected-agents-footer")).toHaveTextContent(
+      "In the meantime: We connected Claude and ChatGPT for you.",
+    );
+    fireEvent.click(screen.getAllByTestId("first-run-ask-agent")[0]);
+    expect(mocks.handoff.askAgent).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "claude" }),
+    );
+
+    mocks.view = view({
+      activationState: "summary",
+      phase: "ready",
+      chatId: "trial-ready-1",
+    });
+    rerender(<TrialActivationSummaryExperience />);
+    expect(screen.getByTestId("trial-activation-ready-check")).toBeInTheDocument();
+    expect(screen.getByTestId("trial-activation-view-summary")).toBeEnabled();
+    expect(screen.getByTestId("first-run-connected-agents-footer")).toHaveTextContent(
+      "Or ask directly:",
     );
   });
 });

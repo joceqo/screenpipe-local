@@ -23,7 +23,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use windows::core::{w, Result};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DCRenderTarget, ID2D1RenderTarget, D2D1_ELLIPSE, D2D1_FEATURE_LEVEL_DEFAULT,
@@ -32,9 +34,9 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
-    MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MonitorFromPoint, MonitorFromWindow, ReleaseDC, ScreenToClient, SelectObject, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
+    HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -46,26 +48,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer,
     LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST,
-    IDC_ARROW, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, ULW_ALPHA,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    HWND_TOPMOST, IDC_ARROW, MF_SEPARATOR, MF_STRING, MSG, SPI_GETCLIENTAREAANIMATION,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, ULW_ALPHA,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::actions::{
     action_for, anchor_action, brand_context_menu_action, BRAND_CONTEXT_MENU_HIDE_HOUR,
     BRAND_CONTEXT_MENU_OPEN_SETTINGS,
 };
-use crate::anim::Equalizer;
+use crate::anim::{Equalizer, Tween};
 use crate::drag_stage;
 use crate::layout::{self, Layout, SHADOW_PAD};
 use crate::notification::{self, Notification, Refusal};
 use crate::render::{premultiplied_bgra, Renderer};
 use crate::state::{Anchor, Control, OverlayState};
+use crate::transcript::TranscriptScroll;
 
 /// In `Win32::UI::Controls` in windows-rs, a feature this crate does not
 /// otherwise need — cheaper to name the constant than to pull it in.
@@ -87,11 +91,28 @@ const ANIM_MS: u32 = 83; // ~12 Hz, same cadence as the macOS meter.
 const HOVER_POLL_MS: u32 = 90;
 /// Pointer travel before a press on the pill becomes a drag rather than a click.
 const DRAG_THRESHOLD: f32 = 4.0;
+const TRANSCRIPT_CAPACITY: usize = 4;
+
+fn show_resets_transcript(visible: bool) -> bool {
+    !visible
+}
+
+fn flush_transcript_on_reexpand(
+    was_visible: bool,
+    state: &mut OverlayState,
+    scroll: &mut TranscriptScroll,
+) {
+    if !was_visible && state.shows_transcript() {
+        scroll.reset();
+        state.transcript = scroll.display().to_vec();
+        state.transcript_scroll_from_latest = 0;
+    }
+}
 
 /// Show the same two-choice brand context menu as the macOS overlay. Returning
 /// the selected app action keeps presentation inside the Win32 window while
 /// preserving the cross-platform callback contract.
-unsafe fn show_brand_context_menu(hwnd: HWND) -> Option<String> {
+unsafe fn show_brand_context_menu(hwnd: HWND, simplified: bool) -> Option<String> {
     let menu = CreatePopupMenu().ok()?;
     let result = (|| {
         AppendMenuW(
@@ -101,14 +122,16 @@ unsafe fn show_brand_context_menu(hwnd: HWND) -> Option<String> {
             w!("Hide for 1 hour"),
         )
         .ok()?;
-        AppendMenuW(menu, MF_SEPARATOR, 0, w!("")).ok()?;
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            BRAND_CONTEXT_MENU_OPEN_SETTINGS,
-            w!("Settings..."),
-        )
-        .ok()?;
+        if !simplified {
+            AppendMenuW(menu, MF_SEPARATOR, 0, w!("")).ok()?;
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                BRAND_CONTEXT_MENU_OPEN_SETTINGS,
+                w!("Settings..."),
+            )
+            .ok()?;
+        }
 
         let mut point = POINT::default();
         GetCursorPos(&mut point).ok()?;
@@ -143,6 +166,7 @@ enum Cmd {
     Show,
     Hide,
     SetCaptureProtected(bool),
+    PreviewSnapshot(Sender<OverlayState>),
     Quit,
 }
 
@@ -227,6 +251,34 @@ impl Overlay {
         Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
     }
 
+    /// Drive the native wheel path from the synthetic preview fixture.
+    #[doc(hidden)]
+    pub fn preview_mouse_wheel(&self, delta: i16) {
+        if let Some(h) = self.raw_hwnd() {
+            let packed = (delta as u16 as usize) << 16;
+            let mut rect = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(h, &mut rect);
+            }
+            let x = rect.left + (rect.right - rect.left) / 2;
+            // Aim well inside the transcript text body, not at its header or
+            // the dock. Use a real screen coordinate, as WM_MOUSEWHEEL does.
+            let y = rect.top + (rect.bottom - rect.top) * 2 / 3;
+            let position = ((y as u16 as isize) << 16) | x as u16 as isize;
+            unsafe {
+                let _ = PostMessageW(h, WM_MOUSEWHEEL, WPARAM(packed), LPARAM(position));
+            }
+        }
+    }
+
+    /// Return window-owned state after every previously queued preview action.
+    #[doc(hidden)]
+    pub fn preview_snapshot(&self) -> OverlayState {
+        let (tx, rx) = channel();
+        self.send(Cmd::PreviewSnapshot(tx));
+        rx.recv().expect("overlay preview snapshot")
+    }
+
     fn raw_hwnd(&self) -> Option<HWND> {
         let h = *self.hwnd.lock().ok()?;
         (h != 0).then_some(HWND(h as *mut _))
@@ -255,6 +307,8 @@ struct Ctx {
     state: OverlayState,
     layout: Layout,
     eq: Equalizer,
+    meeting_stack: Tween,
+    animations_enabled: bool,
     on_action: Box<dyn Fn(OverlayAction) + Send>,
     rx: Receiver<Cmd>,
     visible: Arc<AtomicBool>,
@@ -280,6 +334,7 @@ struct Ctx {
     pushed_anchor: Option<Anchor>,
     /// Same, for the transcript card's pin.
     pushed_pinned: Option<bool>,
+    transcript_scroll: TranscriptScroll,
     dragging: bool,
     drag_offset: (i32, i32),
     animating: bool,
@@ -347,6 +402,8 @@ fn run_message_loop(
             state,
             layout,
             eq: Equalizer::default(),
+            meeting_stack: Tween::default(),
+            animations_enabled: system_animations_enabled(),
             on_action,
             rx,
             visible,
@@ -358,6 +415,7 @@ fn run_message_loop(
             toast_hovered: false,
             pushed_anchor: None,
             pushed_pinned: None,
+            transcript_scroll: TranscriptScroll::default(),
             dragging: false,
             drag_offset: (0, 0),
             animating: false,
@@ -396,6 +454,20 @@ fn dpi_scale(hwnd: HWND) -> f32 {
         1.0
     } else {
         dpi as f32 / 96.0
+    }
+}
+
+fn system_animations_enabled() -> bool {
+    let mut enabled = BOOL(1);
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && enabled.as_bool()
     }
 }
 
@@ -949,7 +1021,8 @@ fn release_dib(ctx: &mut Ctx) {
 fn update_animation_timer(hwnd: HWND) {
     unsafe {
         let Some(ctx) = ctx_of(hwnd) else { return };
-        let wants = ctx.state.audio_active || ctx.eq.is_settling();
+        let wants =
+            ctx.state.audio_active || ctx.eq.is_settling() || ctx.meeting_stack.is_settling();
         if wants && !ctx.animating {
             SetTimer(hwnd, ANIM_TIMER, ANIM_MS, None);
             ctx.animating = true;
@@ -1004,6 +1077,13 @@ fn end_hover(hwnd: HWND) {
         let _ = KillTimer(hwnd, HOVER_TIMER);
         let Some(ctx) = ctx_of(hwnd) else { return };
         ctx.state.hovering = false;
+        ctx.state.meeting_stack_expanded = false;
+        ctx.state.meeting_join_menu = None;
+        ctx.meeting_stack.target = 0.0;
+        if !ctx.animations_enabled {
+            ctx.meeting_stack.value = 0.0;
+            ctx.state.meeting_stack_progress = 0.0;
+        }
         ctx.state.hovered_control = None;
         ctx.state.pressed_control = None;
         let was_reading = std::mem::take(&mut ctx.toast_hovered);
@@ -1076,6 +1156,9 @@ fn drain_commands(hwnd: HWND) -> (bool, bool) {
                 // user's pointer or teleport a pill mid-drag.
                 let mut s = *s;
                 s.hovering = ctx.state.hovering;
+                s.meeting_stack_expanded = ctx.state.meeting_stack_expanded;
+                s.meeting_stack_progress = ctx.state.meeting_stack_progress;
+                s.meeting_join_menu = ctx.state.meeting_join_menu;
                 s.hovered_control = ctx.state.hovered_control;
                 s.pressed_control = ctx.state.pressed_control;
                 s.dragging = ctx.state.dragging;
@@ -1098,6 +1181,14 @@ fn drain_commands(hwnd: HWND) -> (bool, bool) {
                 // The caller does not own the notification either — it arrives
                 // through show_notification and leaves on its own schedule.
                 s.notification = ctx.state.notification.clone();
+                let was_transcript_visible = ctx.state.shows_transcript();
+                let transcript_visible = s.shows_transcript();
+                let preserve = transcript_visible
+                    && was_transcript_visible
+                    && s.meeting_id == ctx.state.meeting_id;
+                ctx.transcript_scroll.sync(&s.transcript, preserve);
+                s.transcript = ctx.transcript_scroll.display().to_vec();
+                s.transcript_scroll_from_latest = ctx.transcript_scroll.from_latest();
                 if s != ctx.state {
                     ctx.state = s;
                     dirty = true;
@@ -1105,16 +1196,27 @@ fn drain_commands(hwnd: HWND) -> (bool, bool) {
             }
             Cmd::Notify(n) => {
                 ctx.state.notification = Some(*n);
+                ctx.state.meeting_join_menu = None;
+                ctx.state.meeting_stack_expanded = false;
+                ctx.state.meeting_stack_progress = 0.0;
+                ctx.meeting_stack = Tween::default();
                 dirty = true;
                 rearm_dismiss = true;
             }
             Cmd::DismissNotification => {
+                ctx.state.meeting_join_menu = None;
                 if ctx.state.notification.take().is_some() {
                     dirty = true;
                     rearm_dismiss = true;
                 }
             }
             Cmd::Show => {
+                ctx.state.meeting_join_menu = None;
+                if show_resets_transcript(ctx.visible.load(Ordering::SeqCst)) {
+                    ctx.transcript_scroll.reset();
+                    ctx.state.transcript = ctx.transcript_scroll.display().to_vec();
+                    ctx.state.transcript_scroll_from_latest = 0;
+                }
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
@@ -1132,6 +1234,10 @@ fn drain_commands(hwnd: HWND) -> (bool, bool) {
                 ctx.state.hovered_control = None;
                 ctx.state.pressed_control = None;
                 ctx.state.notification = None;
+                ctx.state.meeting_join_menu = None;
+                ctx.transcript_scroll.reset();
+                ctx.state.transcript = ctx.transcript_scroll.display().to_vec();
+                ctx.state.transcript_scroll_from_latest = 0;
                 rearm_dismiss = true;
             }
             Cmd::SetCaptureProtected(protected) => {
@@ -1147,6 +1253,9 @@ fn drain_commands(hwnd: HWND) -> (bool, bool) {
                         let _ = SetWindowDisplayAffinity(stage.hwnd, affinity);
                     }
                 }
+            }
+            Cmd::PreviewSnapshot(reply) => {
+                let _ = reply.send(ctx.state.clone());
             }
             Cmd::Quit => quit = true,
         }
@@ -1214,6 +1323,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
                 if let Some(ctx) = ctx_of(hwnd) {
                     ctx.work_area = monitor_work_area_of_window(hwnd);
+                    if msg == WM_SETTINGCHANGE {
+                        ctx.animations_enabled = system_animations_enabled();
+                        if !ctx.animations_enabled {
+                            ctx.meeting_stack.value = ctx.meeting_stack.target;
+                            ctx.state.meeting_stack_progress = ctx.meeting_stack.value;
+                        }
+                    }
                 }
                 apply_state(hwnd);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1285,10 +1401,31 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 // dock here would restack the pill and slide the toast out from
                 // under the pointer mid-aim.
                 let on_toast = ctx.layout.is_notification_at(x, y);
+                let stack_expanded = on_toast
+                    && ctx
+                        .state
+                        .notification
+                        .as_ref()
+                        .is_some_and(|n| !n.overlapping_meetings.is_empty());
                 let hovering = if on_toast { ctx.state.hovering } else { inside };
-                if ctx.state.hovering != hovering || ctx.state.hovered_control != hovered {
+                if ctx.state.hovering != hovering
+                    || ctx.state.hovered_control != hovered
+                    || ctx.state.meeting_stack_expanded != stack_expanded
+                {
+                    let was_transcript_visible = ctx.state.shows_transcript();
                     ctx.state.hovering = hovering;
                     ctx.state.hovered_control = hovered;
+                    ctx.state.meeting_stack_expanded = stack_expanded;
+                    ctx.meeting_stack.target = if stack_expanded { 1.0 } else { 0.0 };
+                    if !ctx.animations_enabled {
+                        ctx.meeting_stack.value = ctx.meeting_stack.target;
+                        ctx.state.meeting_stack_progress = ctx.meeting_stack.value;
+                    }
+                    flush_transcript_on_reexpand(
+                        was_transcript_visible,
+                        &mut ctx.state,
+                        &mut ctx.transcript_scroll,
+                    );
                     apply_state(hwnd);
                 }
                 // …and it holds the toast open too: a notification that expires
@@ -1307,6 +1444,29 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
 
+            WM_MOUSEWHEEL => {
+                if let Some(ctx) = ctx_of(hwnd) {
+                    let mut point = POINT {
+                        x: lparam.0 as i16 as i32,
+                        y: (lparam.0 >> 16) as i16 as i32,
+                    };
+                    let _ = ScreenToClient(hwnd, &mut point);
+                    let over_body = ctx.layout.transcript.is_some_and(|r| {
+                        r.contains(point.x as f32, point.y as f32)
+                            && point.y as f32 >= r.y + 27.0 * ctx.layout.scale
+                    });
+                    if ctx.state.shows_transcript() && over_body {
+                        let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
+                        ctx.transcript_scroll.wheel(delta, TRANSCRIPT_CAPACITY);
+                        ctx.state.transcript = ctx.transcript_scroll.display().to_vec();
+                        ctx.state.transcript_scroll_from_latest =
+                            ctx.transcript_scroll.from_latest();
+                        repaint(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
+
             // Not believed on its own: reaching for the card or the toast
             // crosses a transparent gap, and that arrives here exactly like a
             // real exit. The corridor timer decides which one it was.
@@ -1322,6 +1482,28 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_LBUTTONDOWN => {
                 let (x, y) = mouse_dip(hwnd, lparam);
                 if let Some(ctx) = ctx_of(hwnd) {
+                    if ctx.state.meeting_join_menu.is_some() {
+                        let hit = ctx.layout.hit_test(x, y);
+                        let belongs_to_menu = hit.is_some_and(|control| {
+                            matches!(
+                                control,
+                                Control::NotificationJoinStandard
+                                    | Control::NotificationJoinHd
+                                    | Control::MeetingOverlap0JoinStandard
+                                    | Control::MeetingOverlap0JoinHd
+                                    | Control::MeetingOverlap1JoinStandard
+                                    | Control::MeetingOverlap1JoinHd
+                                    | Control::NotificationJoinOptions
+                                    | Control::MeetingOverlap0JoinOptions
+                                    | Control::MeetingOverlap1JoinOptions
+                            )
+                        });
+                        if !belongs_to_menu {
+                            ctx.state.meeting_join_menu = None;
+                            apply_state(hwnd);
+                            return LRESULT(0);
+                        }
+                    }
                     ctx.press_origin = Some((x, y));
                     ctx.press_can_drag = ctx.layout.press_can_drag(x, y);
                     ctx.state.pressed_control = ctx.layout.hit_test(x, y);
@@ -1350,7 +1532,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         // Only fire when the release lands on the same control
                         // the press did — dragging off a button cancels it.
                         if ctx.layout.hit_test(x, y) == Some(pressed) {
-                            action = action_for(&ctx.state, pressed);
+                            if matches!(
+                                pressed,
+                                Control::NotificationJoinOptions
+                                    | Control::MeetingOverlap0JoinOptions
+                                    | Control::MeetingOverlap1JoinOptions
+                            ) {
+                                let owner = match pressed {
+                                    Control::NotificationJoinOptions => 0,
+                                    Control::MeetingOverlap0JoinOptions => 1,
+                                    _ => 2,
+                                };
+                                ctx.state.meeting_join_menu =
+                                    (ctx.state.meeting_join_menu != Some(owner)).then_some(owner);
+                            } else {
+                                action = action_for(&ctx.state, pressed);
+                            }
                             // Pinning is the overlay's own state, so it is applied
                             // here rather than reported and echoed back.
                             if pressed == Control::TranscriptPin {
@@ -1362,9 +1559,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 pressed,
                                 Control::NotificationAction0
                                     | Control::NotificationAction1
+                                    | Control::MeetingOverlapAction0
+                                    | Control::MeetingOverlapAction1
+                                    | Control::MeetingOverlapAction2
+                                    | Control::MeetingOverlapAction3
+                                    | Control::NotificationJoinStandard
+                                    | Control::NotificationJoinHd
+                                    | Control::MeetingOverlap0JoinStandard
+                                    | Control::MeetingOverlap0JoinHd
+                                    | Control::MeetingOverlap1JoinStandard
+                                    | Control::MeetingOverlap1JoinHd
                                     | Control::NotificationDismiss
                             ) {
                                 ctx.state.notification = None;
+                                ctx.state.meeting_join_menu = None;
                             }
                         }
                     }
@@ -1385,7 +1593,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let is_brand = ctx_of(hwnd)
                     .is_some_and(|ctx| ctx.layout.hit_test(x, y) == Some(Control::Brand));
                 let action = if is_brand {
-                    show_brand_context_menu(hwnd)
+                    show_brand_context_menu(
+                        hwnd,
+                        ctx_of(hwnd).is_some_and(|ctx| ctx.state.simplified_ui),
+                    )
                 } else {
                     None
                 };
@@ -1407,7 +1618,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 ctx.state.speech_ratio,
                                 max_h,
                             );
-                            repaint(hwnd);
+                            ctx.meeting_stack.tick(ANIM_MS as f32 / 1000.0);
+                            ctx.state.meeting_stack_progress = ctx.meeting_stack.value;
+                            apply_state(hwnd);
                             update_animation_timer(hwnd);
                         }
                     }
@@ -1476,6 +1689,54 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_hidden_to_visible_show_resets_the_transcript() {
+        assert!(show_resets_transcript(false));
+        assert!(!show_resets_transcript(true));
+    }
+
+    #[test]
+    fn hover_reexpand_flushes_latest_streamed_while_collapsed() {
+        use crate::state::TranscriptItem;
+
+        let line = |id: usize| TranscriptItem {
+            id: id.to_string(),
+            speaker: "synthetic".into(),
+            text: format!("line {id}"),
+            device_type: "output".into(),
+        };
+        let initial: Vec<_> = (0..6).map(line).collect();
+        let mut scroll = TranscriptScroll::default();
+        scroll.sync(&initial, false);
+        scroll.wheel(120, TRANSCRIPT_CAPACITY);
+
+        let mut latest = initial[1..].to_vec();
+        latest.push(line(6));
+        scroll.sync(&latest, true);
+        let mut state = OverlayState {
+            meeting_active: true,
+            transcript: initial.clone(),
+            transcript_scroll_from_latest: 1,
+            ..Default::default()
+        };
+        assert!(
+            !state.shows_transcript(),
+            "collapsed before pointer returns"
+        );
+
+        state.hovering = true;
+        flush_transcript_on_reexpand(false, &mut state, &mut scroll);
+        assert_eq!(state.transcript_scroll_from_latest, 0);
+        assert_eq!(
+            state.transcript, latest,
+            "hover publishes latest exact bytes"
+        );
+        assert_ne!(
+            state.transcript, initial,
+            "stale frozen snapshot was replaced"
+        );
+    }
 
     /// Replays the drag that would not stick: the app's own copy of the state
     /// is stale the moment the pointer is released, and it re-pushes that copy

@@ -67,12 +67,14 @@ use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
+use crate::text_pii_metrics::{record_request, RequestOutcome};
 use crate::{RedactError, RedactionOutput, Redactor};
 
 /// Same threshold the existing `screenpipe-engine::privacy_filter` uses.
 pub const MIN_FILTER_CHARS: usize = 8;
 
-const TINFOIL_REDACTOR_VERSION: u32 = 1;
+pub const TINFOIL_REDACTOR_VERSION: u32 = 4;
+pub const TINFOIL_CONFIGURED_MODEL: &str = "v61_multilingual_sensitive_int8";
 const DEFAULT_ENCLAVE: &str = "pii.screenpipe.containers.tinfoil.dev";
 /// GitHub repo whose Sigstore-attested release measurement must match
 /// the running enclave (Step 2/3 of Tinfoil's verification).
@@ -221,7 +223,9 @@ impl TinfoilRedactor {
             repo,
             bearer,
             timeout: cfg.timeout.unwrap_or(DEFAULT_TIMEOUT),
-            labels: cfg.labels,
+            // Dollar amounts are handled by the local text regex pre-pass.
+            // The deployed enclave taxonomy has no such model category.
+            labels: super::model_labels(cfg.labels),
             client: RwLock::new(None),
             has_auth,
         }
@@ -339,12 +343,19 @@ pub(crate) fn strip_scheme_and_path(s: &str) -> &str {
 
 #[async_trait]
 impl Redactor for TinfoilRedactor {
+    fn provides_model_detection(&self) -> bool {
+        true
+    }
     fn name(&self) -> &str {
         "tinfoil"
     }
 
     fn version(&self) -> u32 {
         TINFOIL_REDACTOR_VERSION
+    }
+
+    async fn redact_required(&self, text: &str) -> Result<RedactionOutput, RedactError> {
+        self.redact_one_inner(text, false).await
     }
 
     async fn redact_batch(&self, texts: &[String]) -> Result<Vec<RedactionOutput>, RedactError> {
@@ -358,7 +369,15 @@ impl Redactor for TinfoilRedactor {
 
 impl TinfoilRedactor {
     async fn redact_one(&self, text: &str) -> Result<RedactionOutput, RedactError> {
-        if text.chars().count() < MIN_FILTER_CHARS {
+        self.redact_one_inner(text, true).await
+    }
+
+    async fn redact_one_inner(
+        &self,
+        text: &str,
+        allow_shortcut: bool,
+    ) -> Result<RedactionOutput, RedactError> {
+        if allow_shortcut && text.chars().count() < MIN_FILTER_CHARS {
             return Ok(RedactionOutput {
                 input: text.to_string(),
                 redacted: text.to_string(),
@@ -366,7 +385,10 @@ impl TinfoilRedactor {
             });
         }
 
-        let http = self.http().await?;
+        let http = self
+            .http()
+            .await
+            .inspect_err(|_| record_request(RequestOutcome::AttestationError))?;
         let mut req = http
             .post(format!("https://{}/filter", self.enclave))
             .timeout(self.timeout)
@@ -388,12 +410,15 @@ impl TinfoilRedactor {
                 // need to make sure the next attempt isn't stuck on the
                 // stale fingerprint.
                 if looks_like_attestation_drift(&e) {
+                    record_request(RequestOutcome::AttestationError);
                     tracing::warn!(
                         error = %e,
                         "tinfoil: attestation drift detected — invalidating cached client; \
                          next request will re-attest"
                     );
                     self.invalidate().await;
+                } else {
+                    record_request(RequestOutcome::OtherError);
                 }
                 return Err(e.into());
             }
@@ -401,11 +426,21 @@ impl TinfoilRedactor {
 
         if !resp.status().is_success() {
             let status = resp.status();
+            let code = resp
+                .headers()
+                .get("x-screenpipe-text-pii-error")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let body = resp.text().await.unwrap_or_default();
+            record_request(filter_failure(status.as_u16(), code.as_deref(), &body));
             return Err(RedactError::HttpStatus { status, body });
         }
 
-        let parsed: FilterResponse = resp.json().await?;
+        let parsed: FilterResponse = resp
+            .json()
+            .await
+            .inspect_err(|_| record_request(RequestOutcome::OtherError))?;
+        record_request(RequestOutcome::Success);
         Ok(RedactionOutput {
             input: text.to_string(),
             redacted: parsed.redacted,
@@ -414,9 +449,54 @@ impl TinfoilRedactor {
     }
 }
 
+fn filter_failure(status: u16, code: Option<&str>, body: &str) -> RequestOutcome {
+    match (status, code) {
+        (503, Some("model_unavailable")) => RequestOutcome::ModelUnavailable,
+        (500, Some("inference_error")) => RequestOutcome::InferenceError,
+        (500 | 503, None) => {
+            // Older enclave builds expose these fixed signatures in FastAPI's
+            // error envelope. Only the category leaves this function.
+            let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+            let detail = parsed.as_ref().and_then(|value| value["detail"].as_str());
+            match (status, detail) {
+                (503, Some("model not loaded yet")) => RequestOutcome::ModelUnavailable,
+                (500, Some(detail)) if detail.starts_with("inference error: ") => {
+                    RequestOutcome::InferenceError
+                }
+                _ => RequestOutcome::OtherError,
+            }
+        }
+        _ => RequestOutcome::OtherError,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_text_model_failures_without_exporting_response_detail() {
+        assert_eq!(
+            filter_failure(500, Some("inference_error"), "private-test-value"),
+            RequestOutcome::InferenceError
+        );
+        assert_eq!(
+            filter_failure(503, None, r#"{"detail":"model not loaded yet"}"#,),
+            RequestOutcome::ModelUnavailable
+        );
+        assert_eq!(
+            filter_failure(
+                500,
+                None,
+                r#"{"detail":"inference error: private-test-value"}"#,
+            ),
+            RequestOutcome::InferenceError
+        );
+        assert_eq!(
+            filter_failure(503, None, "upstream unavailable"),
+            RequestOutcome::OtherError
+        );
+    }
 
     fn cfg(enclave: &str) -> TinfoilConfig {
         TinfoilConfig {
@@ -426,6 +506,18 @@ mod tests {
             timeout: None,
             labels: vec![],
         }
+    }
+
+    #[test]
+    fn dollar_amount_is_not_forwarded_to_enclave() {
+        let mut config = cfg("never.invalid");
+        config.labels = vec!["secret".into(), " Dollar_Amount ".into(), "person".into()];
+        let redactor = TinfoilRedactor::new(config);
+        assert_eq!(redactor.labels, ["secret", "person"]);
+        let mut config = cfg("never.invalid");
+        config.labels = vec!["dollar_amount".into()];
+        assert_eq!(TinfoilRedactor::new(config).labels, ["secret"]);
+        assert!(TinfoilRedactor::new(cfg("never.invalid")).labels.is_empty());
     }
 
     #[tokio::test]
@@ -449,6 +541,12 @@ mod tests {
             .redact("this text is long enough to trigger a request")
             .await;
         assert!(res.is_err(), "expected attestation error, got {:?}", res);
+    }
+
+    #[tokio::test]
+    async fn required_short_text_does_not_bypass_failed_model() {
+        let r = TinfoilRedactor::new(cfg("127.0.0.1.never.invalid"));
+        assert!(r.redact_required("hi").await.is_err());
     }
 
     #[tokio::test]

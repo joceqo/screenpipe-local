@@ -97,6 +97,61 @@ fn audio_backlog_is_stalled(
     backlog_deep_and_old && no_recent_progress
 }
 
+// This predicate is shared by the live health route and its regression eval.
+fn vision_persistence_stalled(
+    now: u64,
+    last_attempt: u64,
+    last_progress: u64,
+    uptime_secs: f64,
+    threshold: u64,
+) -> bool {
+    if uptime_secs <= 120.0 || last_attempt == 0 {
+        return false;
+    }
+    let capture_fresh = now.saturating_sub(last_attempt) < threshold;
+    // Never having made progress is a failure after warm-up, not perpetual startup.
+    let db_stale = last_progress == 0 || now.saturating_sub(last_progress) > threshold;
+    capture_fresh && db_stale
+}
+
+#[cfg(test)]
+mod persistence_startup_regression {
+    use super::vision_persistence_stalled;
+    #[test]
+    fn startup_and_freshness_boundaries_and_recovery() {
+        for (attempt, progress, uptime, expected) in [
+            (999, 0, 119.0, false),
+            (999, 0, 120.0, false),
+            (999, 0, 120.001, true),
+            (0, 0, 300.0, false),
+            (940, 0, 300.0, false),
+            (941, 0, 300.0, true),
+            (999, 940, 300.0, false),
+            (999, 939, 300.0, true),
+            (999, 999, 300.0, false),
+            (999, 1001, 300.0, false),
+        ] {
+            assert_eq!(
+                vision_persistence_stalled(1000, attempt, progress, uptime, 60),
+                expected,
+                "attempt={attempt} progress={progress} uptime={uptime}"
+            );
+        }
+        assert!(vision_persistence_stalled(1000, 999, 0, 300.0, 60));
+        assert!(!vision_persistence_stalled(1001, 1001, 1001, 301.0, 60));
+    }
+    #[test]
+    fn active_capture_with_no_success_after_warmup_is_stalled() {
+        assert!(vision_persistence_stalled(1000, 999, 0, 121.0, 60));
+    }
+    #[test]
+    fn recent_progress_and_idle_capture_are_not_write_stalls() {
+        assert!(!vision_persistence_stalled(1000, 999, 990, 121.0, 60));
+        assert!(!vision_persistence_stalled(1000, 800, 800, 121.0, 60));
+        assert!(vision_persistence_stalled(1000, 999, 800, 121.0, 60));
+    }
+}
+
 /// Describe the most likely cause of a DB-write stall from pool stats.
 /// Old message always said "pool exhaustion likely" which was wrong when the
 /// real cause was elsewhere (e.g. metrics gap on reconciliation path) and the
@@ -468,9 +523,9 @@ fn input_device_is_available(device_name: &str, clamshell_mode: bool) -> bool {
 }
 
 /// Classify the raw audio capture status from health signals. Pure so it can be
-/// unit-tested in isolation. `stream_timeout_recent` must mean a recent timeout
-/// that the same current device has not recovered from, NOT a cumulative count
-/// or aggregate activity from some other stream.
+/// unit-tested in isolation. Timeouts are correlated to the same current device.
+/// A retained native teardown failure is separate: its recording handle may be
+/// gone and its original timeout may have expired while the worker is stuck.
 #[allow(clippy::too_many_arguments)]
 fn classify_audio_status(
     audio_disabled: bool,
@@ -484,6 +539,7 @@ fn classify_audio_status(
     last_audio_ts: u64,
     now_ts: u64,
     threshold_secs: u64,
+    native_teardown_failed: bool,
 ) -> &'static str {
     if audio_disabled {
         "disabled"
@@ -497,6 +553,11 @@ fn classify_audio_status(
         "meeting_detector_unavailable"
     } else if audio_waiting_for_meeting {
         "waiting_for_meeting"
+    } else if native_teardown_failed {
+        // Includes a selected stream whose native teardown is still stuck.
+        // Its recording handle may already be gone. Neither that absence nor
+        // a healthy output stream turns the capture failure into benign idle.
+        "active_no_data"
     } else if !has_input_device {
         // Audio is on but there is no microphone to capture from — expected
         // idle, not a failure. Distinct from "not_started" so /health stays 200
@@ -507,9 +568,7 @@ fn classify_audio_status(
     } else if audio_never_captured {
         "not_started"
     } else if stream_timeout_recent {
-        // The watchdog fired on a current device and that same device has not
-        // produced usable audio since. This remains a failure even if another
-        // microphone or system-output stream is healthy.
+        // Healthy system output cannot clear a timeout on a current microphone.
         "active_no_data"
     } else if global_audio_active {
         "ok"
@@ -645,6 +704,16 @@ pub struct MonitorInfo {
 pub struct HealthCheckResponse {
     pub status: String,
     pub status_code: u16,
+    /// Cached observations. Health polling never installs or probes dependencies.
+    #[serde(default)]
+    pub dependencies: serde_json::Value,
+    #[serde(default)]
+    pub runtime: serde_json::Value,
+    #[serde(default)]
+    pub startup: serde_json::Value,
+    /// Stable causes and remedies; legacy message text is retained unchanged.
+    #[serde(default)]
+    pub unhealthy_reasons: Vec<serde_json::Value>,
     pub last_frame_timestamp: Option<chrono::DateTime<Utc>>,
     pub last_audio_timestamp: Option<chrono::DateTime<Utc>>,
     pub frame_status: String,
@@ -713,7 +782,10 @@ pub struct HealthCheckResponse {
     /// How many times the persistent-failure hook fired (engine-restart requests).
     #[serde(default)]
     pub persistent_failure_signals: u64,
-    /// True when vision capture loop is alive but DB writes have stopped (pool exhaustion).
+    /// macOS monitor focus has remained unresolved beyond the grace period.
+    #[serde(default)]
+    pub vision_focus_unresolved: bool,
+    /// Capture attempts are fresh but persistence progress is stale after warm-up.
     #[serde(default)]
     pub vision_db_write_stalled: bool,
     /// True when audio devices are active but DB writes have stopped (pool exhaustion).
@@ -984,6 +1056,12 @@ fn degraded_response() -> HealthCheckResponse {
     HealthCheckResponse {
         status: "degraded".to_string(),
         status_code: 503,
+        dependencies: json!({"status": "unknown"}),
+        runtime: json!({"status": "unknown"}),
+        startup: json!({"phase": "unknown"}),
+        unhealthy_reasons: vec![
+            json!({"subsystem": "startup", "code": "health_snapshot_timeout", "severity": "warning", "detail": "health snapshot timed out", "remedy": "Retry the health request and inspect the engine log if it persists.", "since": null}),
+        ],
         last_frame_timestamp: None,
         last_audio_timestamp: None,
         frame_status: "unknown".to_string(),
@@ -1016,6 +1094,7 @@ fn degraded_response() -> HealthCheckResponse {
         write_queue_consecutive_contention: 0,
         write_pool_reopens: 0,
         persistent_failure_signals: 0,
+        vision_focus_unresolved: false,
         vision_db_write_stalled: false,
         audio_db_write_stalled: false,
         drm_content_paused: false,
@@ -1303,19 +1382,14 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
     // Detect DB write stalls: capture loop is alive (heartbeat fresh) but DB
     // writes have stopped. This indicates pool exhaustion or DB lock contention
     // — data is being captured but silently lost.
-    let vision_db_write_stalled = if !state.vision_disabled
-        && vision_capture_expected
-        && vision_snap.last_capture_attempt_ts > 0
-        && vision_snap.uptime_secs > 120.0
-    {
-        let capture_fresh =
-            now_ts.saturating_sub(vision_snap.last_capture_attempt_ts) < threshold_secs;
-        // Require at least one successful DB write before flagging a stall.
-        // last_db_write_ts == 0 means "never written yet" (pipeline warming up),
-        // not "writes stopped" — same fix as audio side.
-        let db_stale = vision_snap.last_db_write_ts > 0
-            && now_ts.saturating_sub(vision_snap.last_db_write_ts) > threshold_secs;
-        let stalled = capture_fresh && db_stale;
+    let vision_db_write_stalled = if !state.vision_disabled && vision_capture_expected {
+        let stalled = vision_persistence_stalled(
+            now_ts,
+            vision_snap.last_capture_attempt_ts,
+            vision_snap.last_db_write_ts,
+            vision_snap.uptime_secs,
+            threshold_secs,
+        );
 
         // Baseline captured on the transition into a stall so the classifier
         // sees what moved *during* it. Lifetime totals cannot answer
@@ -1519,15 +1593,19 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
         .any(|device| input_device_is_available(&device.to_string(), clamshell_mode));
 
     // Detect "active_no_data": the device appears active (selected and in the
-    // device list) but the zero-fill watchdog has fired *recently*, indicating
-    // the stream was hijacked by another app or went dead (Issue #3144). The
-    // watchdog reconnects after 30s of no real audio and keeps re-firing while
-    // the stream stays dead.
+    // device list) but its delivery watchdog has fired *recently*. Silent
+    // microphone samples are valid delivery and do not produce a timeout.
     //
     // Gate on a recent timeout that the SAME current device has not recovered
     // from. The old global timestamp let a healthy output stream mask a dead
     // mic, while the older cumulative counter pinned recovered devices forever.
     let now_ts = now.timestamp().max(0) as u64;
+    let mut failed_capture_devices = state.audio_manager.capture_failure_devices().await;
+    // A built-in microphone is intentionally unavailable in clamshell mode.
+    failed_capture_devices.retain(|device| {
+        let name = device.to_string();
+        !name.contains("(input)") || input_device_is_available(&name, clamshell_mode)
+    });
     let stream_timeout_recent = has_unrecovered_recent_stream_timeout(
         &state.audio_metrics.per_device_stream_timeouts_snapshot(),
         &current_device_capture_at,
@@ -1552,6 +1630,7 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
         last_audio_ts,
         now_ts,
         threshold_secs,
+        !failed_capture_devices.is_empty(),
     )
     .to_string();
 
@@ -1592,9 +1671,10 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
     );
 
     // Format device statuses as a string for a more detailed view
-    let device_status_details = if !device_statuses.is_empty() {
+    let device_status_details = if !device_statuses.is_empty() || !failed_capture_devices.is_empty()
+    {
         let now_secs = now.timestamp() as u64;
-        let device_details: Vec<String> = device_statuses
+        let mut device_details: Vec<String> = device_statuses
             .iter()
             .map(|(name, active, last_capture)| {
                 format!(
@@ -1606,6 +1686,12 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
             })
             .collect();
 
+        device_details.extend(failed_capture_devices.iter().map(|device| {
+            format!(
+                "{}: capture failed (native teardown did not finish)",
+                device
+            )
+        }));
         Some(device_details.join(", "))
     } else {
         None
@@ -1846,7 +1932,16 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
     // so remote monitoring can see degradation and engine-restart requests.
     let wqh = state.db.write_queue_health();
 
-    HealthCheckResponse {
+    let diagnostics = screenpipe_core::health_diagnostics::snapshot(state.audio_disabled);
+    let mut response = HealthCheckResponse {
+        dependencies: diagnostics.dependencies,
+        runtime: diagnostics.runtime,
+        startup: serde_json::to_value(diagnostics.startup).unwrap_or_default(),
+        unhealthy_reasons: diagnostics
+            .unhealthy_reasons
+            .into_iter()
+            .map(|f| serde_json::to_value(f).unwrap_or_default())
+            .collect(),
         status: overall_status.to_string(),
         status_code,
         last_frame_timestamp: last_frame,
@@ -1983,12 +2078,138 @@ async fn health_check_inner(state: &Arc<AppState>) -> HealthCheckResponse {
         write_queue_consecutive_contention: wqh.consecutive_contention_batches(),
         write_pool_reopens: wqh.write_pool_reopens(),
         persistent_failure_signals: wqh.persistent_failure_signals(),
+        vision_focus_unresolved: cfg!(target_os = "macos")
+            && vision_capture_expected
+            && !state.vision_disabled
+            && !crate::sleep_monitor::screen_is_locked()
+            && state
+                .vision_manager
+                .load()
+                .as_ref()
+                .as_ref()
+                .is_some_and(|manager| manager.focus_resolution_degraded()),
         vision_db_write_stalled,
         audio_db_write_stalled,
         drm_content_paused: crate::drm_detector::drm_content_paused(),
         schedule_paused: crate::schedule_monitor::schedule_paused(),
         hostname: hostname::get().ok().and_then(|h| h.into_string().ok()),
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
+    };
+    add_health_reasons(&mut response);
+    response
+}
+
+/// Derive faults from the same typed state as the legacy response, never by
+/// parsing its human-readable message. This also covers timeout fallback above.
+fn add_health_reasons(response: &mut HealthCheckResponse) {
+    let mut add = |subsystem: &str, code: &str, detail: &str, remedy: &str| {
+        response
+            .unhealthy_reasons
+            .push(json!({"subsystem": subsystem, "code": code,
+            "severity": "warning", "detail": detail, "remedy": remedy, "since": null}));
+    };
+    if !matches!(response.frame_status.as_str(), "ok" | "disabled") {
+        add("vision", &format!("vision_{}", response.vision_reason), &response.frame_status,
+            "Inspect vision_reason and capture permissions; check selected displays and the capture loop.");
+    } else if matches!(
+        response.vision_reason.as_str(),
+        "permission_denied" | "capture_stalled" | "not_started" | "ocr_unavailable"
+    ) {
+        add(
+            "vision",
+            &format!("vision_{}", response.vision_reason),
+            &response.vision_reason,
+            "Inspect capture permissions and the local OCR installation.",
+        );
+    }
+    if !matches!(
+        response.audio_status.as_str(),
+        "ok" | "disabled" | "no_input_device" | "waiting_for_meeting"
+    ) {
+        add(
+            "audio",
+            &format!("audio_{}", response.audio_status),
+            &response.audio_status,
+            "Check selected audio devices, permissions, and the transcription engine.",
+        );
+    }
+    if response.vision_focus_unresolved {
+        add("vision", "focus_unresolved", "capture is running without resolved monitor focus",
+            "Inspect focus tracking and display topology. Frames remain unattributed until focus resolves.");
+    }
+    if response.write_queue_degraded {
+        add(
+            "database",
+            "write_queue_degraded",
+            "database writer reported repeated failures",
+            "Check free disk space and the database write error in the engine log.",
+        );
+    }
+    if response.vision_db_write_stalled {
+        add(
+            "vision",
+            "vision_write_stalled",
+            "vision persistence is stalled",
+            "Inspect capture loop and database pipeline counters.",
+        );
+    }
+    if response.audio_db_write_stalled {
+        add(
+            "audio",
+            "transcription_write_stalled",
+            "audio transcription persistence is stalled",
+            "Inspect the transcription engine and pending segment backlog.",
+        );
+    }
+    if let Some(p) = &response.pipeline {
+        if response.status == "degraded" && p.frame_drop_rate > 0.5 && p.uptime_secs > 120.0 {
+            add(
+                "vision",
+                "frame_drop_rate_high",
+                "capture frames are being dropped",
+                "Inspect capture pipeline errors and database latency.",
+            );
+        }
+        if response.status == "degraded" && p.avg_db_latency_ms > 10_000.0 && p.uptime_secs > 120.0
+        {
+            add(
+                "database",
+                "write_latency_high",
+                "vision database writes are slow",
+                "Inspect disk latency and database lock contention.",
+            );
+        }
+    }
+    if let Some(p) = &response.audio_pipeline {
+        if response.status == "degraded" && p.chunks_channel_full > 0 && p.uptime_secs > 120.0 {
+            add(
+                "audio",
+                "transcription_queue_full",
+                "transcription queue dropped audio chunks",
+                "Inspect transcription throughput and engine errors.",
+            );
+        }
+    }
+    if response
+        .ui_recorder
+        .as_ref()
+        .is_some_and(|ui| ui.configured && !ui.running)
+    {
+        add(
+            "ui_recorder",
+            "ui_recorder_not_running",
+            "UI capture is configured but not running",
+            "Check accessibility/input monitoring permissions and UI recorder startup errors.",
+        );
+    }
+    // Preserve the contract even if a future degradation condition has not yet
+    // received its own code; tests require every degraded response to explain it.
+    if response.status == "degraded" && response.unhealthy_reasons.is_empty() {
+        response.unhealthy_reasons.push(json!({"subsystem":"startup", "code":"pipeline_degraded", "severity":"warning", "detail":"a recording pipeline is degraded", "remedy":"Inspect the detailed pipeline counters and engine log.", "since":null}));
+    }
+    if !response.unhealthy_reasons.is_empty() {
+        response.status = "degraded".into();
+        response.status_code = 503;
     }
 }
 
@@ -2503,9 +2724,103 @@ mod tests {
         );
     }
 
+    #[test]
+    fn health_diagnostics_preserve_legacy_messages_and_explain_faults() {
+        let mut response = dummy_response("healthy");
+        let old_message = response.message.clone();
+        add_health_reasons(&mut response);
+        assert!(response.unhealthy_reasons.is_empty());
+        assert_eq!(response.status, "healthy");
+        response.write_queue_degraded = true;
+        add_health_reasons(&mut response);
+        assert_eq!(response.status, "degraded");
+        assert_eq!(response.status_code, 503);
+        assert_eq!(response.message, old_message);
+        assert_eq!(
+            response.unhealthy_reasons[0]["code"],
+            "write_queue_degraded"
+        );
+    }
+
+    #[test]
+    fn health_diagnostics_intentional_idle_states_remain_healthy() {
+        for audio in ["ok", "disabled", "no_input_device", "waiting_for_meeting"] {
+            for vision in ["ok", "disabled"] {
+                let mut response = dummy_response("healthy");
+                response.audio_status = audio.into();
+                response.frame_status = vision.into();
+                add_health_reasons(&mut response);
+                assert_eq!(response.status, "healthy", "{audio}/{vision}");
+                assert_eq!(response.status_code, 200);
+                assert!(response.unhealthy_reasons.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn health_diagnostics_observed_dependency_fault_changes_status_only() {
+        let mut response = dummy_response("healthy");
+        let original = response.clone();
+        response.unhealthy_reasons.push(json!({
+            "subsystem": "dependencies", "code": "ffmpeg_spawn_failing",
+            "severity": "warning", "detail": "encode failed", "remedy": "repair ffmpeg", "since": 42
+        }));
+        add_health_reasons(&mut response);
+        assert_eq!(response.status, "degraded");
+        assert_eq!(response.status_code, 503);
+        assert_eq!(response.message, original.message);
+        assert_eq!(response.verbose_instructions, original.verbose_instructions);
+        assert_eq!(response.audio_status, original.audio_status);
+        assert_eq!(response.frame_status, original.frame_status);
+        assert_eq!(response.unhealthy_reasons.len(), 1);
+        assert_eq!(response.unhealthy_reasons[0]["since"], 42);
+    }
+
+    #[test]
+    fn health_diagnostics_legacy_responses_deserialize() {
+        let mut value = serde_json::to_value(dummy_response("healthy")).unwrap();
+        for key in ["dependencies", "runtime", "startup", "unhealthy_reasons"] {
+            value.as_object_mut().unwrap().remove(key);
+        }
+        let response: HealthCheckResponse = serde_json::from_value(value).unwrap();
+        assert!(response.unhealthy_reasons.is_empty());
+    }
+
+    #[test]
+    fn health_diagnostics_timeout_and_unknown_degradation_have_reasons() {
+        assert_eq!(
+            degraded_response().unhealthy_reasons[0]["code"],
+            "health_snapshot_timeout"
+        );
+        let mut response = dummy_response("degraded");
+        add_health_reasons(&mut response);
+        assert!(!response.unhealthy_reasons.is_empty());
+    }
+
+    #[test]
+    fn unresolved_focus_degrades_health_even_with_fresh_frames() {
+        let mut response = dummy_response("healthy");
+        response.vision_focus_unresolved = true;
+        add_health_reasons(&mut response);
+        assert_eq!(response.status, "degraded");
+        assert_eq!(response.status_code, 503);
+        assert!(response
+            .unhealthy_reasons
+            .iter()
+            .any(|r| r["code"] == "focus_unresolved"));
+        let mut recovered = dummy_response("healthy");
+        add_health_reasons(&mut recovered);
+        assert_eq!(recovered.status, "healthy");
+        assert!(recovered.unhealthy_reasons.is_empty());
+    }
+
     fn dummy_response(status: &str) -> HealthCheckResponse {
         HealthCheckResponse {
             status: status.to_string(),
+            dependencies: json!({}),
+            runtime: json!({}),
+            startup: json!({}),
+            unhealthy_reasons: vec![],
             status_code: 200,
             last_frame_timestamp: None,
             last_audio_timestamp: None,
@@ -2539,6 +2854,7 @@ mod tests {
             write_queue_consecutive_contention: 0,
             write_pool_reopens: 0,
             persistent_failure_signals: 0,
+            vision_focus_unresolved: false,
             vision_db_write_stalled: false,
             audio_db_write_stalled: false,
             drm_content_paused: false,
@@ -2919,7 +3235,27 @@ mod tests {
             1_000, // last_audio_ts
             1_010, // now_ts
             60,    // threshold_secs
+            false,
         )
+    }
+
+    #[test]
+    fn failed_mic_with_live_output_is_not_healthy() {
+        // The recording handle was removed, but the selected native worker is
+        // still stuck. Fresh system output must not make the mic loss benign.
+        assert_eq!(
+            classify_audio_status(
+                false, false, false, false, false, false, false, true, 999, 1000, 60, true,
+            ),
+            "active_no_data"
+        );
+        // A real machine without a mic and without a failure remains healthy.
+        assert_eq!(
+            classify_audio_status(
+                false, false, false, false, false, false, false, true, 999, 1000, 60, false,
+            ),
+            "no_input_device"
+        );
     }
 
     #[test]
@@ -3054,7 +3390,7 @@ mod tests {
 
     #[test]
     fn audio_status_active_no_data_only_while_timeout_is_recent() {
-        // Issue #3144: an active device whose zero-fill watchdog fired *recently*
+        // An active device whose delivery watchdog fired recently
         // is "active_no_data" (hijacked / dead stream, recovery in progress).
         assert_eq!(audio_status_for(true, true), "active_no_data");
         assert_eq!(audio_status_for(true, false), "active_no_data");
@@ -3101,29 +3437,35 @@ mod tests {
         // Guard the unrelated branches against accidental regressions.
         assert_eq!(
             classify_audio_status(
-                true, true, false, false, false, true, true, true, 1000, 1010, 60
+                true, true, false, false, false, true, true, true, 1000, 1010, 60, false,
             ),
             "disabled"
         );
         // intentional lock pause wins over stale/not-started signals
         assert_eq!(
-            classify_audio_status(false, true, false, false, true, true, false, false, 0, 1010, 60),
+            classify_audio_status(
+                false, true, false, false, true, true, false, false, 0, 1010, 60, false
+            ),
             "ok"
         );
         // a missing prerequisite fails closed and is visible, not benign idle
         assert_eq!(
-            classify_audio_status(false, false, true, false, true, true, false, false, 0, 1010, 60),
+            classify_audio_status(
+                false, false, true, false, true, true, false, false, 0, 1010, 60, false
+            ),
             "meeting_detector_unavailable"
         );
         // intentional meetings-only idle is distinct and benign
         assert_eq!(
-            classify_audio_status(false, false, false, true, true, true, false, false, 0, 1010, 60),
+            classify_audio_status(
+                false, false, false, true, true, true, false, false, 0, 1010, 60, false
+            ),
             "waiting_for_meeting"
         );
         // never captured + no mic -> benign no_input_device (stays 200)
         assert_eq!(
             classify_audio_status(
-                false, false, false, false, true, false, false, false, 0, 1010, 60
+                false, false, false, false, true, false, false, false, 0, 1010, 60, false,
             ),
             "no_input_device"
         );
@@ -3131,28 +3473,28 @@ mod tests {
         // remains the same benign state instead of degrading to stale.
         assert_eq!(
             classify_audio_status(
-                false, false, false, false, false, false, true, false, 1000, 2000, 60
+                false, false, false, false, false, false, true, false, 1000, 2000, 60, false,
             ),
             "no_input_device"
         );
         // never captured but a mic exists -> not_started
         assert_eq!(
             classify_audio_status(
-                false, false, false, false, true, true, false, false, 0, 1010, 60
+                false, false, false, false, true, true, false, false, 0, 1010, 60, false,
             ),
             "not_started"
         );
         // not active, last audio within threshold -> ok
         assert_eq!(
             classify_audio_status(
-                false, false, false, false, false, true, false, false, 1000, 1030, 60
+                false, false, false, false, false, true, false, false, 1000, 1030, 60, false,
             ),
             "ok"
         );
         // not active, last audio stale -> stale
         assert_eq!(
             classify_audio_status(
-                false, false, false, false, false, true, false, false, 1000, 2000, 60
+                false, false, false, false, false, true, false, false, 1000, 2000, 60, false,
             ),
             "stale"
         );

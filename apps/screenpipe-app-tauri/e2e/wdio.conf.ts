@@ -4,9 +4,9 @@
 
 import type { Options } from '@wdio/types';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { Agent, setGlobalDispatcher } from 'undici';
 import { startApp, stopApp, WEBDRIVER_PORT } from './helpers/app-launcher.js';
 import { GatewayRequestProxy } from './helpers/gateway-request-proxy.js';
 import { getReporters, getMochaTimeout } from './helpers/reporter-utils.js';
@@ -16,7 +16,12 @@ import { TestRecorder } from './helpers/test-recorder.js';
 // WebdriverIO passes the current dispatcher explicitly into every WebDriver
 // fetch; that wrapper rejects the explicit `dispatcher` option with
 // UND_ERR_INVALID_ARG. E2E only talks to the local Tauri WebDriver server, so use
-// a plain Agent here.
+// a plain Agent here. Resolve WebDriver's own undici: a hoisted v8 Agent
+// rejects the numeric Content-Length sent by WebDriver's v6 fetch.
+const wdioRequire = createRequire(import.meta.resolve('@wdio/cli'));
+const webdriverioRequire = createRequire(wdioRequire.resolve('webdriverio'));
+const webdriverRequire = createRequire(webdriverioRequire.resolve('webdriver'));
+const { Agent, setGlobalDispatcher } = webdriverRequire('undici');
 setGlobalDispatcher(new Agent());
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -33,11 +38,11 @@ const isDestructiveDbFaultRun = (process.env.SCREENPIPE_E2E_SEED ?? '')
   .some((flag) => flag.trim().toLowerCase() === 'db-hard-fault');
 const allSpecs = [resolve(__dirname, 'specs', '**', '*.spec.ts')];
 const windowsCiSpecs = [
-  'brain-overview.spec.ts',
   'acp-backend.spec.ts',
   'history-swipe-navigation.spec.ts',
   'search/search-bugs-4645.spec.ts',
   'settings-sections.spec.ts',
+  'starred-session-popover.spec.ts',
   'windows-system-integration.spec.ts',
   'windows-user-journey.spec.ts',
 ].map((spec) => resolve(__dirname, 'specs', spec));
@@ -204,7 +209,7 @@ export const config: TestrunnerConfig = {
   // CI-only: retry a whole spec file on transient WebDriver glitches
   // (e.g. "Session not found" on WebKit) before failing the run. The suite has
   // a distributed ~1-flaky-failure-per-run rate spread across different specs
-  // (focus-server, owned-browser, timeline, etc.), so a single retry wasn't
+  // (focus-server, timeline, etc.), so a single retry wasn't
   // enough and a different spec reddened E2E almost every run. Three retries
   // make a genuine flake (which passes most of the time) very unlikely to
   // survive, while a truly broken spec still fails every attempt.

@@ -319,6 +319,46 @@ async fn simulate_calendar_meeting_match(
     .await
 }
 
+/// E2E helper: replay a back-to-back meeting boundary through the production
+/// detector rules and lifecycle (see
+/// `screenpipe_engine::meeting_watcher::e2e_simulate_back_to_back_rooms`).
+///
+/// The harness supplies two conference-room URLs and a calendar snapshot; the
+/// engine decides whether the second room ends the first meeting and starts a
+/// new one. Private-data-free by construction.
+#[command]
+async fn simulate_back_to_back_meeting_rooms(
+    state: State<'_, RecordingState>,
+    first_room_url: String,
+    second_room_url: String,
+    events: serde_json::Value,
+    now: String,
+    first_started_secs_ago: u64,
+) -> Result<serde_json::Value, String> {
+    let now = chrono::DateTime::parse_from_rfc3339(&now)
+        .map_err(|error| error.to_string())?
+        .with_timezone(&chrono::Utc);
+    let events_json = serde_json::to_string(&events).map_err(|error| error.to_string())?;
+    let db = {
+        let server_guard = state.server.lock().await;
+        server_guard
+            .as_ref()
+            .ok_or_else(|| "server not running".to_string())?
+            .db
+            .clone()
+    };
+    let outcome = screenpipe_engine::meeting_watcher::e2e_simulate_back_to_back_rooms(
+        &db,
+        &first_room_url,
+        &second_room_url,
+        &events_json,
+        now,
+        first_started_secs_ago,
+    )
+    .await?;
+    serde_json::to_value(outcome).map_err(|error| error.to_string())
+}
+
 /// E2E helper: report the currently open meeting, if any.
 ///
 /// Mirrors the "is a meeting still in progress?" question the streaming
@@ -732,64 +772,32 @@ async fn recording_health_return_race(
 }
 
 #[command]
-async fn owned_browser_visible() -> bool {
-    crate::owned_browser::visibility_for_harness().await
-}
-
-#[command]
-async fn owned_browser_detach() -> Result<(), String> {
-    crate::owned_browser::detach_for_harness().await
-}
-
-#[command]
-async fn owned_browser_tab_snapshot(tab_id: String) -> Option<serde_json::Value> {
-    crate::owned_browser::tab_snapshot_for_harness(&tab_id).await
-}
-
-/// Drive the production tab commands from a WebDriver context that survives
-/// native child attachment. On macOS, attaching a child replaces the parent
-/// window's automation context even though the visible app stays intact.
-#[command]
-async fn owned_browser_tab_control(
-    app_handle: tauri::AppHandle,
-    tab_id: String,
-    action: String,
-    url: Option<String>,
-) -> Result<(), String> {
-    match action.as_str() {
-        "navigate" => {
-            let url = url.ok_or_else(|| "navigate requires a url".to_string())?;
-            crate::owned_browser::owned_browser_tab_navigate(
-                app_handle,
-                tab_id,
-                url,
-                Some("e2e-browser-tabs".to_string()),
-            )
-            .await
-        }
-        "show" => {
-            crate::owned_browser::owned_browser_tab_set_bounds(
-                app_handle,
-                tab_id,
-                "home".to_string(),
-                920.0,
-                120.0,
-                420.0,
-                560.0,
-            )
-            .await
-        }
-        "hide" => crate::owned_browser::owned_browser_tab_hide(tab_id).await,
-        "close" => crate::owned_browser::owned_browser_tab_close(tab_id).await,
-        _ => Err(format!("unsupported browser tab action: {action}")),
-    }
-}
-
-#[command]
 async fn inject_db_hard_fault(
     state: State<'_, RecordingState>,
 ) -> Result<serde_json::Value, String> {
     super::seeds::inject_db_hard_fault(state).await
+}
+
+#[command]
+async fn inject_db_transient_fault(
+    state: State<'_, RecordingState>,
+) -> Result<serde_json::Value, String> {
+    super::seeds::inject_db_transient_fault(state).await
+}
+
+#[command]
+async fn recover_meeting_from_db_wedge(
+    app: tauri::AppHandle,
+    state: State<'_, RecordingState>,
+) -> Result<serde_json::Value, String> {
+    super::seeds::recover_meeting_from_db_wedge(app, state).await
+}
+
+#[command]
+async fn db_retry_write_probe(
+    state: State<'_, RecordingState>,
+) -> Result<serde_json::Value, String> {
+    super::seeds::db_retry_write_probe(state).await
 }
 
 #[command]
@@ -898,6 +906,7 @@ pub(super) fn plugin() -> TauriPlugin<Wry> {
             shortcut_reminder_visible,
             open_auto_meeting,
             simulate_calendar_meeting_match,
+            simulate_back_to_back_meeting_rooms,
             active_meeting_id,
             native_meeting_overlay_state,
             native_timeline_search_state,
@@ -914,11 +923,10 @@ pub(super) fn plugin() -> TauriPlugin<Wry> {
             set_screen_recording_restart_required,
             screen_recording_restart_requested,
             recording_health_return_race,
-            owned_browser_visible,
-            owned_browser_detach,
-            owned_browser_tab_control,
-            owned_browser_tab_snapshot,
             inject_db_hard_fault,
+            inject_db_transient_fault,
+            recover_meeting_from_db_wedge,
+            db_retry_write_probe,
             db_hard_fault_state,
             seed_flags,
             capture_pi_start_error,

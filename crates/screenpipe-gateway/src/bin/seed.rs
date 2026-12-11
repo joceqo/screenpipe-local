@@ -73,6 +73,9 @@ fn batch_for(device: &Device) -> Vec<u8> {
         device.label,
         &[
             FrameRow {
+                monitor_name: None,
+                focused: None,
+                accessibility_tree: None,
                 frame_id: 1,
                 timestamp: ts(0),
                 app_name: Some("Arc".to_string()),
@@ -84,6 +87,9 @@ fn batch_for(device: &Device) -> Vec<u8> {
                 )),
             },
             FrameRow {
+                monitor_name: None,
+                focused: None,
+                accessibility_tree: None,
                 frame_id: 2,
                 timestamp: ts(5),
                 app_name: Some("Slack".to_string()),
@@ -158,6 +164,9 @@ fn batch_for(device: &Device) -> Vec<u8> {
             device.id,
             device.label,
             &[FrameRow {
+                monitor_name: None,
+                focused: None,
+                accessibility_tree: None,
                 frame_id: STALE_FRAME_ID,
                 timestamp: format!("{STALE_DAY}T{:02}:00:00Z", device.hour),
                 app_name: Some("Arc".to_string()),
@@ -205,6 +214,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // compute_batch_id, so they have to match what was actually written.
             frames: 2 + usize::from(device.stale_sentinel),
             parsed: 1,
+            activities: 0,
+            starred: 0,
             audio: 1,
             ui: 1,
             snapshots: 0,
@@ -214,6 +225,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cursors = DirectUploadCursors {
             last_frame_ts: Some(format!("2026-07-22T{:02}:05:00Z", device.hour)),
             last_parsed_ts: Some(format!("2026-07-22T{:02}:06:00Z", device.hour)),
+            last_activity_ts: None,
             last_audio_ts: Some(format!("2026-07-22T{:02}:02:00Z", device.hour)),
             last_ui_ts: Some(format!("2026-07-22T{:02}:03:00Z", device.hour)),
             last_memory_ts: Some(format!("2026-07-22T{:02}:08:00Z", device.hour)),

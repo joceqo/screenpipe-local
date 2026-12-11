@@ -12,6 +12,7 @@ use tracing::{error, info, warn};
 
 /// Global app handle stored so native action callbacks can emit events.
 static GLOBAL_APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+static STARRED_STATE_INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 static NATIVE_TIMELINE_PLACEMENT_INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 fn handle_shortcut_overlay_hour_snooze(app: &tauri::AppHandle) {
@@ -77,6 +78,15 @@ pub(super) fn install_shortcut_action_callback(app_handle: &tauri::AppHandle) {
     // here rather than adding a second startup hook that could drift.
     crate::native_timeline::set_action_callback(native_timeline_action_callback);
     install_native_timeline_placement(app_handle);
+    if STARRED_STATE_INSTALLED.set(()).is_err() { return; }
+    use tauri::Listener;
+    app_handle.listen("starred-session-state", |event| {
+        if let Ok(end) = serde_json::from_str::<Option<String>>(event.payload()) {
+            let until = end.and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
+                .map(|value| value.timestamp_millis()).unwrap_or(0);
+            native_shortcut_reminder::set_starred_until(until);
+        }
+    });
 }
 
 /// Lets the webview pin the native timeline over a slice of its own layout.
@@ -254,8 +264,9 @@ fn native_timeline_action_callback_inner(action_ptr: *const std::os::raw::c_char
             // in the app that wants to react (toasts, analytics).
             let _ = app.emit("timeline-tag-applied", tag);
         }
-        TimelineAction::DeleteRange => {
-            let _ = app.emit("timeline-delete-range", ());
+        TimelineAction::DeleteRange { result } => {
+            // Swift already deleted the range; the webview only reports it.
+            emit_timeline_event(&app, target.as_deref(), "timeline-delete-range", result);
         }
         TimelineAction::Unknown { raw } => {
             // Forwarded rather than dropped so a newer Swift build is not
@@ -362,69 +373,11 @@ fn viewer_path_from_notification_url(url: &str) -> Option<String> {
     Some(decoded)
 }
 
-fn artifact_request_from_notification_url(url: &str) -> Option<serde_json::Value> {
-    if let Some(rest) = url.strip_prefix("screenpipe://artifact/") {
-        let id = rest
-            .split(|c| c == '/' || c == '?')
-            .next()?
-            .parse::<u64>()
-            .ok()?;
-        if id > 0 {
-            return Some(serde_json::json!({
-                "registeredId": id,
-                "source": "notification",
-            }));
-        }
-    }
-
-    if let Some(query) = url
-        .strip_prefix("screenpipe://artifact?")
-        .or_else(|| url.strip_prefix("screenpipe://artifact/?"))
-    {
-        let id = query.split('&').find_map(|part| {
-            let value = part.strip_prefix("id=")?;
-            value.parse::<u64>().ok().filter(|id| *id > 0)
-        });
-        if let Some(id) = id {
-            return Some(serde_json::json!({
-                "registeredId": id,
-                "source": "notification",
-            }));
-        }
-    }
-
-    viewer_path_from_notification_url(url).map(|path| {
-        serde_json::json!({
-            "path": path,
-            "source": "notification",
-        })
-    })
-}
-
-/// Recover a notification result into Brain. The event is repeated because a
-/// notification can cold-create Home before React has mounted its listener;
-/// Brain deduplicates the stable request while preserving the artifact list.
-fn open_brain_artifact_from_notification(app: &tauri::AppHandle, request: serde_json::Value) {
+fn open_notification_file(app: &tauri::AppHandle, path: String) {
     let app = app.clone();
-    std::thread::spawn(move || {
-        let app_for_show = app.clone();
-        if let Err(error) = app.run_on_main_thread(move || {
-            if let Err(error) = (ShowRewindWindow::Home {
-                page: Some("brain".to_string()),
-            })
-            .show(&app_for_show)
-            {
-                error!("failed to show Brain for notification artifact: {error}");
-            }
-        }) {
-            error!("failed to schedule Brain notification artifact open: {error}");
-        }
-
-        let navigation = serde_json::json!({ "url": "/home?section=brain" });
-        for delay_ms in [150_u64, 500, 1200, 2200] {
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            let _ = app.emit("navigate", navigation.clone());
-            let _ = app.emit("open-brain-artifact", request.clone());
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = crate::viewer::open_viewer_window(app, path).await {
+            error!("failed to open notification file: {error}");
         }
     });
 }
@@ -646,6 +599,28 @@ fn native_notif_action_callback_inner(json_ptr: *const std::os::raw::c_char) {
     dispatch_notification_action(json);
 }
 
+/// The optional join setting uses the same authenticated local endpoint as
+/// the HD action. Bound the wait so recording trouble cannot strand joining.
+fn start_meeting_join_screen_detail(
+    api: &crate::recording::LocalApiContext,
+    body: &serde_json::Value,
+) -> Result<(), String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let response = api
+        .apply_auth_blocking(client.post(api.url("/capture/hd/start")).json(body))
+        .send()
+        .map_err(|e| e.to_string())?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("HTTP {}", response.status()))
+    }
+}
+
 /// Run one notification action. Shared by the standalone notification panel and
 /// by notifications the shortcut overlay renders itself, so a meeting alert
 /// behaves identically whichever surface showed it.
@@ -830,8 +805,12 @@ pub(crate) fn dispatch_notification_action(json: String) {
             return;
         };
 
-        if let Some(request) = artifact_request_from_notification_url(&url) {
-            open_brain_artifact_from_notification(app, request);
+        if let Some(path) = viewer_path_from_notification_url(&url) {
+            open_notification_file(app, path);
+            return;
+        }
+
+        if crate::notifications::workflow::open_review(app, &url) {
             return;
         }
 
@@ -884,14 +863,45 @@ pub(crate) fn dispatch_notification_action(json: String) {
             return;
         };
 
+        let screen_detail = parsed
+            .as_ref()
+            .and_then(|v| v.get("screen_detail"))
+            .filter(|v| v.is_object())
+            .cloned();
+        let remember_choice = parsed
+            .as_ref()
+            .and_then(|v| v.get("remember_meeting_join_choice"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let joined_with_hd = screen_detail.is_some();
         let app_clone = app.clone();
         std::thread::spawn(move || {
             use tauri_plugin_opener::OpenerExt;
+            let capture_error = screen_detail.and_then(|body| {
+                let api = crate::recording::local_api_context_from_app(&app_clone);
+                start_meeting_join_screen_detail(&api, &body).err()
+            });
             if let Err(e) = app_clone.opener().open_url(&meeting_url, None::<&str>) {
                 error!(
-                    "failed to open meeting url '{}' from notification: {}",
-                    meeting_url, e
+                    "failed to open meeting link from notification: {}",
+                    e.to_string().replace(&meeting_url, "[meeting URL]")
                 );
+            } else if remember_choice {
+                crate::notifications::meeting_join::remember(&app_clone, joined_with_hd);
+            }
+
+            if let Some(error) = capture_error {
+                warn!("meeting join screen detail failed: {}", error);
+                let _ = app_clone.run_on_main_thread(|| {
+                    native_notification::show(&serde_json::json!({
+                        "id": "meeting-screen-detail-failed",
+                        "type": "warning",
+                        "title": crate::localization::ui_text("Screen detail could not start"),
+                        "body": crate::localization::ui_text("You can still join your meeting normally."),
+                        "actions": [],
+                        "autoDismissMs": 12000,
+                    }).to_string());
+                });
             }
 
             let Some(deeplink_url) = deeplink_url else {
@@ -943,16 +953,18 @@ pub(crate) fn dispatch_notification_action(json: String) {
             return;
         };
 
-        // Saved result links recover into Brain. Legacy view/file links carry
-        // a path; new artifact links carry only a registered local id.
-        if let Some(request) = artifact_request_from_notification_url(&url) {
-            open_brain_artifact_from_notification(app, request);
+        if let Some(path) = viewer_path_from_notification_url(&url) {
+            open_notification_file(app, path);
             return;
         }
 
         // Guard against senders putting a browser URL into "deeplink" or a
         // screenpipe:// URL into "link". We route on actual scheme, not on
         // the declared type, so a typo doesn't break the click.
+        if crate::notifications::workflow::open_review(app, &url) {
+            return;
+        }
+
         let is_in_app = url.starts_with("screenpipe://");
         let app_clone = app.clone();
         std::thread::spawn(move || {
@@ -1124,11 +1136,7 @@ fn is_first_run_deeplink(url: &str) -> bool {
 }
 
 fn notification_deeplink_target(url: &str) -> ShowRewindWindow {
-    if url.starts_with("screenpipe://artifact") {
-        ShowRewindWindow::Home {
-            page: Some("brain".to_string()),
-        }
-    } else if is_meeting_deeplink(url) {
+    if is_meeting_deeplink(url) {
         ShowRewindWindow::Home {
             page: Some(meeting_page_with_id(url)),
         }
@@ -1304,6 +1312,50 @@ fn stop_native_overlay_meeting(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+// The native menu uses the same engine writes as the webview and CLI. This
+// runs on the existing callback worker, never the macOS UI thread.
+fn native_star_session(app: &tauri::AppHandle, minutes: u32, hd: bool) -> Result<(), String> {
+    use crate::recording::local_api_context_from_app;
+    let api = local_api_context_from_app(app);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let now = chrono::Utc::now();
+    let body = if minutes == 0 {
+        let response = api
+            .apply_auth_blocking(
+                client
+                    .get(api.url("/starred-sessions"))
+                    .query(&[("start_time", now.to_rfc3339())]),
+            )
+            .send()
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        let value: serde_json::Value = response.json().map_err(|e| e.to_string())?;
+        let mut row = value["data"]
+            .as_array()
+            .and_then(|a| a.first())
+            .cloned()
+            .ok_or("No active starred session")?;
+        row["end"] = serde_json::json!(now);
+        row
+    } else {
+        serde_json::json!({"id":uuid::Uuid::new_v4().to_string(),"start":now,"end":now+chrono::Duration::minutes(minutes as i64),"hd_requested":hd,"revision":0})
+    };
+    let response = api
+        .apply_auth_blocking(client.post(api.url("/starred-sessions")).json(&body))
+        .send()
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(
+            "Could not save the session. Open session controls to check its current state.".into(),
+        );
+    }
+    Ok(())
+}
+
 fn native_shortcut_action_callback_inner(action_ptr: *const std::os::raw::c_char) {
     if action_ptr.is_null() {
         return;
@@ -1312,6 +1364,10 @@ fn native_shortcut_action_callback_inner(action_ptr: *const std::os::raw::c_char
         .to_string_lossy()
         .to_string();
     info!("native shortcut action: {}", action);
+    if crate::enterprise_policy::is_simplified_ui()
+        && matches!(action.as_str(), "open_timeline" | "open_chat" | "open_search" | "open_settings" | "open_overlay_settings") {
+        return;
+    }
 
     // Notifications the pill rendered itself run the same dispatch as the
     // standalone panel, on the same thread the panel callback uses.
@@ -1324,6 +1380,28 @@ fn native_shortcut_action_callback_inner(action_ptr: *const std::os::raw::c_char
         let app_clone = app.clone();
         std::thread::spawn(move || {
             let app_for_show = app_clone.clone();
+            if let Some(payload) = action.strip_prefix("star_session:") {
+                if let Some((minutes, mode)) = payload.split_once(':') {
+                    if let Ok(minutes) = minutes.parse::<u32>() {
+                        if [0, 5, 15, 30, 60].contains(&minutes) && ["normal", "hd"].contains(&mode)
+                        {
+                            let result = native_star_session(&app_clone, minutes, mode == "hd");
+                            let title = if result.is_ok() {
+                                if minutes == 0 {
+                                    "Starred session ended"
+                                } else {
+                                    "Work session starred"
+                                }
+                            } else {
+                                "Could not update starred session"
+                            };
+                            let detail = result.err().unwrap_or_else(|| if minutes == 0 { "View or edit it in the timeline.".into() } else { format!("Starring for {minutes} minutes. Recording pauses and exclusions still apply.") });
+                            crate::notifications::client::send(title, detail);
+                        }
+                    }
+                }
+                return;
+            }
             if let Some(anchor) = parse_overlay_anchor(&action) {
                 let persisted = persist_shortcut_overlay_anchor(&app_clone, anchor);
                 track_native_overlay_event(
@@ -1366,6 +1444,13 @@ fn native_shortcut_action_callback_inner(action_ptr: *const std::os::raw::c_char
                 return;
             }
             match action.as_str() {
+                "open_starred_sessions" => {
+                    let _ = app_clone.run_on_main_thread(move || {
+                        if let Err(error) = super::starred_sessions::toggle(&app_for_show) {
+                            warn!("failed to open starred session controls: {error}");
+                        }
+                    });
+                }
                 "open_timeline" => {
                     track_native_overlay_event(
                         &app_clone,
@@ -1461,7 +1546,7 @@ fn native_shortcut_action_callback_inner(action_ptr: *const std::os::raw::c_char
                                     .header("Content-Type", "application/json")
                                     .body(r#"{"app":"manual"}"#),
                             );
-                            if let Ok(res) = req.send() {
+                            if let Ok(res) = req.send().and_then(|r| r.error_for_status()) {
                                 track_native_overlay_event(
                                     &app_clone,
                                     "shortcut_reminder_meeting_toggled",
@@ -1496,12 +1581,73 @@ fn native_shortcut_action_callback_inner(action_ptr: *const std::os::raw::c_char
 #[cfg(test)]
 mod tests {
     use super::{
-        artifact_request_from_notification_url, chat_prefill_payload_from_action,
+        chat_prefill_payload_from_action,
         native_overlay_meeting_note_id, notification_copy_value, notification_deeplink_target,
         notification_source_url, parse_meeting_deeplink, parse_overlay_anchor,
-        resolve_timeline_event_target, viewer_path_from_notification_url, SHORTCUT_OVERLAY_ANCHORS,
+        resolve_timeline_event_target, start_meeting_join_screen_detail,
+        viewer_path_from_notification_url, SHORTCUT_OVERLAY_ANCHORS,
     };
     use serde_json::json;
+
+    #[test]
+    fn meeting_join_screen_detail_posts_authenticated_scope_and_reports_failures() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        for (status, succeeds) in [
+            ("200 OK", true),
+            ("503 Service Unavailable", false),
+            ("302 Found", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                loop {
+                    let count = stream.read(&mut buffer).unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buffer[..count]);
+                    if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers =
+                            String::from_utf8_lossy(&request[..header_end]).to_lowercase();
+                        let length: usize = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        if request.len() >= header_end + 4 + length {
+                            assert!(headers.starts_with("post /capture/hd/start http/1.1"));
+                            assert!(headers.contains("authorization: bearer test-key"));
+                            let body: serde_json::Value =
+                                serde_json::from_slice(&request[header_end + 4..]).unwrap();
+                            assert_eq!(body, json!({"boundTo": "prewarm_pending"}));
+                            break;
+                        }
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                )
+                .unwrap();
+            });
+            let api = crate::recording::LocalApiContext {
+                api_key: Some("test-key".into()),
+                port,
+            };
+            assert_eq!(
+                start_meeting_join_screen_detail(&api, &json!({"boundTo": "prewarm_pending"}))
+                    .is_ok(),
+                succeeds
+            );
+            server.join().unwrap();
+        }
+    }
 
     #[test]
     fn viewer_path_parses_view_deeplinks() {
@@ -1546,48 +1692,6 @@ mod tests {
             None
         );
         assert_eq!(viewer_path_from_notification_url("file://host/x.md"), None);
-    }
-
-    #[test]
-    fn notification_artifact_request_prefers_stable_ids() {
-        assert_eq!(
-            artifact_request_from_notification_url("screenpipe://artifact/42"),
-            Some(json!({
-                "registeredId": 42,
-                "source": "notification",
-            }))
-        );
-        assert_eq!(
-            artifact_request_from_notification_url("screenpipe://artifact?id=84"),
-            Some(json!({
-                "registeredId": 84,
-                "source": "notification",
-            }))
-        );
-        assert_eq!(
-            artifact_request_from_notification_url("screenpipe://artifact/not-a-number"),
-            None
-        );
-    }
-
-    #[test]
-    fn notification_artifact_request_accepts_legacy_paths() {
-        assert_eq!(
-            artifact_request_from_notification_url(
-                "screenpipe://view?path=%2FUsers%2Flouis%2Freport.md"
-            ),
-            Some(json!({
-                "path": "/Users/louis/report.md",
-                "source": "notification",
-            }))
-        );
-        assert_eq!(
-            artifact_request_from_notification_url("file:///Users/louis/report.md"),
-            Some(json!({
-                "path": "/Users/louis/report.md",
-                "source": "notification",
-            }))
-        );
     }
 
     #[test]
@@ -1757,15 +1861,6 @@ mod tests {
             notification_deeplink_target("screenpipe://activity?range=today"),
             crate::window::ShowRewindWindow::Home { page: Some(page) }
                 if page == "activity"
-        ));
-    }
-
-    #[test]
-    fn artifact_notification_deeplink_targets_brain_home() {
-        assert!(matches!(
-            notification_deeplink_target("screenpipe://artifact/42"),
-            crate::window::ShowRewindWindow::Home { page: Some(page) }
-                if page == "brain"
         ));
     }
 

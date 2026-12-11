@@ -27,7 +27,6 @@ use std::collections::BTreeMap;
 use zerocopy::AsBytes;
 
 use crate::{
-    text_similarity::{is_similar_to_normalized, normalize_transcription},
     AudioChunkProcessingSnapshot, AudioChunksResponse, AudioDevice, AudioEntry, AudioResult,
     AudioResultRaw, ChunkOutcome, ContentType, DeviceType, Element, ElementRow, ElementSource,
     FrameData, FrameRow, FrameRowLight, FrameWindowData, InsertUiEvent, MeetingRecord,
@@ -49,9 +48,6 @@ const DEDUP_TIME_WINDOW_SECS: i64 = 45;
 /// stall threw away recordings the write path could have stored (CLI-SN).
 const PRE_READ_ATTEMPTS: u32 = 3;
 
-/// Similarity threshold for cross-device deduplication (0.0 to 1.0).
-/// Higher = stricter matching, lower = more aggressive deduplication.
-const DEDUP_SIMILARITY_THRESHOLD: f64 = 0.85;
 const FRAMES_FTS_EXTERNAL_CONTENT_MIGRATION_VERSION: i64 = 20260415000000;
 /// Migration that retires the ocr_text table: backfills its data onto frames
 /// (app/window/focused + per-word text_json) then drops it. Scans the whole
@@ -67,6 +63,12 @@ pub const MEETING_END_REASON_EXPLICIT_STOP: &str = "explicit_stop";
 pub const MEETING_END_REASON_AUTO_END: &str = "auto_end";
 /// App shutdown closed an active meeting row. Eligible for auto-merge on next launch.
 pub const MEETING_END_REASON_SHUTDOWN: &str = "shutdown";
+/// The detector saw the same app move to a different conference room (or the
+/// calendar roll into the next scheduled event while the mic was re-acquired)
+/// and closed this row so the next call gets its own. Auto-merge MUST NOT
+/// reopen these: the boundary was chosen deliberately, and reopening would
+/// glue two back-to-back meetings into one again.
+pub const MEETING_END_REASON_ROOM_CHANGED: &str = "room_changed";
 
 fn normalize_timestamp_for_range_query(timestamp: &str) -> String {
     DateTime::parse_from_rfc3339(timestamp)
@@ -153,7 +155,7 @@ impl HardFaultReporter {
         self.close_token.cancel();
         if first_for_manager {
             if let Some(hook) = self.persistent_failure_hook.take_hard_fault_hook() {
-                hook();
+                hook(crate::write_queue::DatabaseRestartReason::SqliteHardFault);
             }
         }
         true
@@ -164,6 +166,7 @@ pub struct ImmediateTx {
     conn: Option<PoolConnection<Sqlite>>,
     committed: bool,
     _write_permit: Option<OwnedSemaphorePermit>,
+    _admission: Option<tokio::sync::OwnedMutexGuard<()>>,
     hard_fault_reporter: HardFaultReporter,
 }
 
@@ -179,6 +182,7 @@ impl ImmediateTx {
             conn: Some(conn),
             committed: false,
             _write_permit: Some(write_permit),
+            _admission: None,
             hard_fault_reporter: HardFaultReporter {
                 health,
                 persistent_failure_hook,
@@ -247,6 +251,7 @@ impl Drop for ImmediateTx {
                 // slot than poison the pool with a stuck transaction).
                 warn!("ImmediateTx dropped without commit — rolling back");
                 let permit = self._write_permit.take(); // Hold permit until rollback completes
+                let admission = self._admission.take();
                 let reporter = self.hard_fault_reporter.clone();
                 tokio::spawn(async move {
                     // The statement that made the caller abandon this transaction
@@ -284,6 +289,7 @@ impl Drop for ImmediateTx {
                         }
                     }
                     drop(permit); // Release the write permit so other writers can proceed
+                    drop(admission);
                 });
             }
         }
@@ -291,6 +297,10 @@ impl Drop for ImmediateTx {
 }
 
 pub struct DatabaseManager {
+    pub(crate) release_read_pools: Arc<tokio::sync::Mutex<Vec<SqlitePool>>>,
+    pub(crate) release_owner: Option<Arc<DatabaseManager>>,
+    pub(crate) storage: Option<Arc<crate::storage::HybridStorage>>,
+    upload_source_id: tokio::sync::OnceCell<String>,
     /// Read-only pool. Used for all SELECT queries.
     /// Separated from writes so read bursts (search, timeline, API) can never
     /// starve the write pipeline. Size depends on DbConfig tier.
@@ -457,11 +467,19 @@ mod frames;
 mod maintenance;
 mod meetings;
 mod memories;
+#[cfg(test)]
+mod planner_stats_tests;
+pub mod privacy_exports;
+pub mod privacy_release;
+mod starred;
+pub use starred::StarredSession;
 mod outputs;
 mod place_samples;
 mod search;
 mod semantic;
 mod setup;
+pub(crate) use setup::register_sqlite_extensions;
+mod source_identity;
 mod speakers;
 mod tags;
 mod text_positions;

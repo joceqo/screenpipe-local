@@ -12,6 +12,7 @@
 
 import { readFile, writeFile, access, mkdir } from 'fs/promises'
 import path from 'path'
+import { readStarterSkills } from '../../../scripts/lib/skill-bundle.mjs'
 
 const repoRoot = path.resolve(__dirname, '../../..')
 const outFile = path.resolve(__dirname, '../lib/generated/screenpipe-skills.ts')
@@ -59,6 +60,8 @@ async function main() {
 		)
 	}
 
+	const starters = (await readStarterSkills(repoRoot)).map(({ name, description }) => ({ name, description }))
+	body += `export const SCREENPIPE_STARTER_SKILLS = ${JSON.stringify(starters, null, 2)} as const;\n`
 	await mkdir(path.dirname(outFile), { recursive: true })
 	await writeFile(outFile, `${HEADER}\n${body}`, 'utf8')
 	console.log(`[gen-skill-content] wrote ${path.relative(repoRoot, outFile)} from crates/screenpipe-core/assets/skills/*/SKILL.md`)

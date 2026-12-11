@@ -161,7 +161,7 @@ describe("notification deeplink routing", () => {
     );
   });
 
-  it("sends file link actions to the Brain artifact detail", async () => {
+  it("sends file link actions to the standalone viewer", async () => {
     tauriCommandMocks.openViewerWindow.mockClear();
     tauriCommandMocks.showWindowActivated.mockClear();
     const { emit } = await import("@tauri-apps/api/event");
@@ -174,13 +174,27 @@ describe("notification deeplink routing", () => {
     await vi.runAllTimersAsync();
     await actionPromise;
 
-    expect(tauriCommandMocks.openViewerWindow).not.toHaveBeenCalled();
-    expect(tauriCommandMocks.showWindowActivated).toHaveBeenCalledWith({
-      Home: { page: "brain" },
-    });
-    expect(emit).toHaveBeenCalledWith("open-brain-artifact", {
-      path: "/Users/louis/.screenpipe/pipes/time-breakdown/output/2026-08-25.md",
-      source: "notification",
-    });
+    expect(tauriCommandMocks.openViewerWindow).toHaveBeenCalledWith(
+      "/Users/louis/.screenpipe/pipes/time-breakdown/output/2026-08-25.md",
+    );
+    expect(tauriCommandMocks.showWindowActivated).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("workflow review notification routing", () => {
+  it("opens Home and retries the same request while a cold window mounts", async () => {
+    const showWindowActivated = vi.fn(async () => ({ status: "ok" as const, data: null }));
+    const emitEvent = vi.fn(async () => undefined);
+    await routeNotificationDeeplink("screenpipe://workflows?workflow=wf-example", { showWindowActivated, emitEvent, sleepMs: async () => undefined });
+    expect(emitEvent).toHaveBeenCalledTimes(4);
+    const urls = emitEvent.mock.calls.map((call: any) => call[1].url);
+    expect(new Set(urls).size).toBe(1);
+    const params = new URL(urls[0], "http://localhost").searchParams;
+    expect(params.get("mode")).toBe("workflows");
+    expect(params.get("workflow")).toBe("wf-example");
+    expect(params.get("reviewRequest")).toBeTruthy();
+    expect(showWindowActivated).toHaveBeenCalledWith({ Home: { page: `home&${params}` } });
   });
 });

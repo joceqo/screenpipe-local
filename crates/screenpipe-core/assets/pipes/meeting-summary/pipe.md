@@ -56,8 +56,15 @@ step 1 — pull everything the summary needs in ONE command. the scheduler names
   S=$(bun -e 'const d=await Bun.file("/tmp/m.json").json();process.stdout.write(String(d.meeting_start??""))')
   E=$(bun -e 'const d=await Bun.file("/tmp/m.json").json();process.stdout.write(String(d.meeting_end??""))')
   # screen evidence priority: accessibility and parsed first; OCR only if neither has useful rows
-  curl -s -G -H "$A" --data-urlencode "start_time=$S" --data-urlencode "end_time=$E" \
-    -d content_type=audio -d limit=500 "http://localhost:3030/search" -o /tmp/audio.json &
+  # Use the same meeting-scoped transcript the user sees; a general audio search can miss live segments.
+  # Retry transient HTTP failures at most twice. Never widen to another meeting or client.
+  (curl -sf --retry 2 --retry-delay 1 --max-time 20 -H "$A" \
+    "http://localhost:3030/meetings/$ID/transcript" -o /tmp/meeting-transcript.json || printf 'null' > /tmp/meeting-transcript.json
+  if ! bun -e 'const rows=await Bun.file("/tmp/meeting-transcript.json").json();if(!Array.isArray(rows)||!rows.some(r=>String(r.transcript??"").trim()))process.exit(1);await Bun.write("/tmp/audio.json",JSON.stringify({data:rows.map(r=>({type:"Audio",content:{transcription:r.transcript,timestamp:r.capturedAt,device_type:r.deviceType,speaker:{id:r.speakerId,name:r.speakerName},speaker_label:r.speakerName,chunk_id:r.audioChunkId}}))}))'; then
+    curl -sf --retry 2 --retry-delay 1 --max-time 20 -G -H "$A" \
+      --data-urlencode "start_time=$S" --data-urlencode "end_time=$E" \
+      -d content_type=audio -d limit=500 "http://localhost:3030/search" -o /tmp/audio.json || printf '{"data":[],"fetch_failed":true}' > /tmp/audio.json
+  fi) &
   (curl -sf -G -H "$A" --data-urlencode "start_time=$S" --data-urlencode "end_time=$E" \
     -d content_type=accessibility -d on_screen=true -d limit=150 -d offset=0 \
     "http://localhost:3030/search" -o /tmp/a11.json || printf '{"data":[]}' > /tmp/a11.json) &
@@ -87,9 +94,9 @@ step 2 — render the transcript and screen text compactly in ONE more command, 
   bun -e 'const d=await Bun.file("/tmp/parsed.json").json(),seen=new Set;let n=0;for(const r of d.data??[]){const c=r?.content??{};if(!String(c.text??"").length&&!(c.items?.length??0)&&!(c.actors?.length??0))continue;const line=JSON.stringify({timestamp:c.timestamp,app_name:c.app_name,window_name:c.window_name,text:c.text,actors:c.actors,items:c.items});if(!seen.has(line)){seen.add(line);console.log(line);if(++n===60)break}}'
   bun -e 'const d=await Bun.file("/tmp/ocr.json").json(),seen=new Set;let n=0;for(const r of d.data??[]){const c=r?.content??{},text=String(c.text??"");if(!text)continue;const line=`${c.timestamp??""} [OCR fallback] ${text}`.replace(/\s+/g," ").trim();if(!seen.has(line)){seen.add(line);console.log(line);if(++n===60)break}}'
 
-summarize what happened: key topics, decisions, action items. use accessibility and parsed data first for anything the transcript misses — shared slides, docs, code, demos, and participant labels. `/tmp/ocr.json` contains rows only when both preferred sources were unavailable or empty; use those rows as the fallback, never as an extra source when accessibility or parsed data worked.
+summarize what happened: key topics, decisions, action items. The meeting-scoped transcript is the primary evidence. Unrelated screen text or a calendar invitation must not invalidate readable speech. Collapse repeated/echoed utterances without discarding the underlying discussion. Never mix neighboring meetings or clients. If every audio fetch failed, report a retrieval failure instead of claiming there was no transcript. If the retrieved transcript really has no useful speech, stop without saving; never put a refusal or failure message under `## Summary` just to make the result nonempty. use accessibility and parsed data first for anything the transcript misses — shared slides, docs, code, demos, and participant labels. `/tmp/ocr.json` contains rows only when both preferred sources were unavailable or empty; use those rows as the fallback, never as an extra source when accessibility or parsed data worked.
 
-step 2c — skip this step by default; it costs several round trips. only when the transcript and preferred screen data leave a *specific* visual question unanswered, use the cloud media (video/audio) model for that question — diagrams, charts, whiteboards, slide figures, UI demos, or screen-shared video. choose up to 4 representative `frame_id` values already returned by parsed data, or by the OCR fallback when both preferred sources were unavailable, fetch those still images with `GET /frames/<frame_id>`, and send them as `image_url[]` to `POST /v1/chat/completions` with `"model": "gemma4-e4b"`. NEVER call `POST /export` or run ffmpeg for a routine meeting summary; a full media export requires an explicit user request. if there is no returned `frame_id`, or the cloud-media block is absent or returns `503 cloud_token_missing`, skip visual analysis and summarize from the transcript plus the screen data already fetched.
+step 2c — skip this step. the separate cloud media analysis model has been retired. summarize from the meeting transcript and the accessibility, parsed data, or OCR already fetched. do not fetch screenshots or upload audio/video for a routine meeting summary. NEVER call `POST /export` or run ffmpeg for a routine meeting summary; a media export requires an explicit user request.
 
 step 2d — give every distinct speaker a useful label (do this every run, don't ask first). build one meeting-local speaker map from `speaker.id`, `speaker_label`, `device_type`, and `chunk_id`, and apply it consistently to transcript excerpts and the summary. current-run evidence outranks any older `memory.md` lesson that says to leave a two-person call unnamed. use this order:
 
@@ -131,7 +138,7 @@ step 3b — now save it through the dedicated summary endpoint. the server merge
     -H "Content-Type: application/json" \
     --data @/tmp/summary.json
 
-`-f` matters: if this call fails, say so in your closing message instead of reporting success. for the title: if the current title is missing, generic ("untitled", "meeting", just the app name) or doesn't capture what actually happened, pass a 5-8 word plain-english title (no quotes, no "meeting about…" prefix) — otherwise pass the empty string so a user-set title is left alone. if there's nothing useful to summarize (empty transcript, irrelevant audio), say so out loud and skip the save — don't write a placeholder.
+`-f` matters: if this call fails, say so in your closing message instead of reporting success. Naming the meeting is part of summarizing it: choose a concise, specific title from what was actually discussed, rather than leaving it named after the calling app. Before preparing `/tmp/title.txt`, fetch `GET /meetings/<MEETING_ID>` again and compare its title with the record from step 1. If the title changed while you were working, or already describes the discussion, leave `/tmp/title.txt` empty to preserve it. Otherwise put your chosen title in that file and save it together with the summary through the existing endpoint above. Do not add a special title heading to the summary or make a separate AI request for naming. After saving, read `GET /meetings/<MEETING_ID>` and verify that the summary and any title you supplied are present. If either is missing, report the failed save instead of claiming success. If there is nothing useful to summarize, skip the save and leave the title unchanged.
 
 step 4 — offer to push the summary into one of the user's connected apps (ask, never push on your own). list what's actually connected, then let them pick with one click:
 
@@ -143,8 +150,8 @@ rank the connected targets by relevance — an app used during the meeting first
     -H "Content-Type: application/json" \
     -d '{"title": "<TITLE> summarized", "body": "<one-line recap> — push it somewhere?", "priority": "high", "actions": [
           {"label": "push to notion", "type": "api", "method": "POST", "url": "http://localhost:3030/connections/notion/proxy/v1/pages", "body": { /* page payload built from the summary */ }},
-          {"label": "review in chat", "type": "pipe", "pipe": "meeting-summary", "open_in_chat": true, "context": {"meeting_id": <ID>}},
+          {"label": "review in chat", "type": "chat", "prompt": "Review the existing summary for meeting <ID>. Do not rerun meeting-summary.", "context": {"meeting_id": <ID>}},
           {"label": "dismiss", "type": "dismiss"}
         ]}'
 
-each button maps to a connection's endpoint from its `/connections` `description` (`POST /connections/<id>/send` for slack/telegram/discord, `POST /connections/<id>/proxy/...` for notion/linear/etc.). when a target needs a destination you can't infer (a Notion parent page, a Slack channel), make that button `"review in chat"` so the user confirms specifics before anything leaves the machine. if nothing is connected, skip the notification and just say that connecting an app would let you push summaries next time.
+each button maps to a connection's endpoint from its `/connections` `description` (`POST /connections/<id>/send` for slack/telegram/discord, `POST /connections/<id>/proxy/...` for notion/linear/etc.). use `type: "api"` only when the endpoint, payload, and destination are complete. when a target needs a destination you can't infer (a Notion parent page, a Slack channel), use an action-specific `type: "chat"` button whose prompt names the existing meeting summary and asks the user for the missing destination before writing. never use `type: "pipe"` with `pipe: "meeting-summary"` for a post-summary button — that runs the summarizer again. a review-only button must also use `type: "chat"` and tell the chat to review the saved summary without rerunning it. if nothing is connected, skip the notification and just say that connecting an app would let you push summaries next time.

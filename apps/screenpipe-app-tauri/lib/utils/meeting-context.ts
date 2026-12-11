@@ -35,6 +35,7 @@ export interface AudioSegment {
 export interface MeetingAudioChunk {
   audioChunkId: number;
   audioFilePath: string;
+  audioStartTimeSecs?: number | null;
   speakerId: number | null;
   sessionSpeakerId?: string | null;
   speakerName: string;
@@ -58,6 +59,7 @@ interface MeetingTranscriptSegment {
   audioTranscriptionId?: number | null;
   audioChunkId?: number | null;
   audioFilePath?: string | null;
+  audioStartTimeSecs?: number | null;
   speakerId?: number | null;
   sessionSpeakerId?: string | null;
   speakerName?: string | null;
@@ -127,6 +129,17 @@ function sortAudioChunks(chunks: MeetingAudioChunk[]): MeetingAudioChunk[] {
   });
 }
 
+/** Provider speaker numbers restart on each stream, so qualify generic labels by source. */
+export function sourceQualifiedSpeakerName(
+  speakerName: string,
+  deviceType: string | undefined,
+): string {
+  if (!/^speaker(?:[ _]\d+)?$/i.test(speakerName.trim())) return speakerName;
+  const direction = deviceType?.trim().toLowerCase();
+  const source = direction === "input" ? "Microphone" : direction === "output" ? "Meeting audio" : "Unidentified";
+  return `${source} · ${speakerName}`;
+}
+
 interface SpeakerTurn {
   speakerName: string;
   /** Timestamp of the first chunk in this turn — used for display. */
@@ -152,7 +165,7 @@ function groupConsecutiveSpeakerTurns(
   const MAX_GAP_MS = 10_000;
   const turns: SpeakerTurn[] = [];
   for (const c of chunks) {
-    const speakerName = c.speakerName ?? "";
+    const speakerName = sourceQualifiedSpeakerName(c.speakerName ?? "", c.deviceType);
     const text = c.transcription.replace(/\s+/g, " ").trim();
     if (!text) continue;
     const last = turns[turns.length - 1];
@@ -592,7 +605,7 @@ export function buildMeetingSummarizeInstructions(
     `fallback transcript source: /search?content_type=audio for the meeting time window. audio rows use content.transcription (not content.text); content.text may be missing for audio and should not be treated as an empty transcript.`,
     `also read the screenpipe-api skill and query the screen for what was *shown* during the meeting: GET /search?content_type=ocr for the meeting window (this returns the frame's on-screen text — accessibility tree + OCR merged, not just OCR) — shared slides, docs, code, demos, and the on-screen name tags video-call apps render for participants. fold anything useful into the summary, and use on-screen names to fill in attendees who never spoke.`,
     `then name the speakers from the screen (do this every run, don't ask first): for every speaker still unnamed or generic ("speaker 1", "unknown", "") in the transcript above, line up when they were talking with the on-screen name tag showing at that moment, then GET /speakers/unnamed?limit=20 and POST /speakers/update {"id": <SPEAKER_ID>, "name": "<NAME_FROM_SCREEN>"} for each confident match. only rename when the on-screen evidence is unambiguous — never guess from voice alone. note which speakers you renamed (and which you left as-is) in your reply.`,
-    `*if available*, use the cloud media (video/audio) model only for a concrete visual question that transcript and OCR cannot answer — diagrams, charts, whiteboards, slide figures, UI demos, or screen-shared video. choose up to 4 representative frame_id values already returned by the bounded OCR search, fetch those still images with GET /frames/<frame_id>, and send them as image_url[] to POST /v1/chat/completions with "model": "gemma4-e4b". NEVER call POST /export or run ffmpeg for a routine meeting summary; a full media export requires an explicit user request. if the cloud-media block is absent or returns 503 cloud_token_missing, skip visual analysis and summarize from transcript + OCR.`,
+    `The separate cloud media analysis model has been retired. Summarize from the meeting transcript and screen text already fetched. Do not fetch screenshots or upload audio/video for a routine meeting summary. NEVER call POST /export or run ffmpeg for a routine meeting summary; a media export requires an explicit user request.`,
     `before the PUT, write the proposed summary in your response starting on a line with exactly "## Summary". put only summary content after that heading and use that same markdown in <YOUR_SUMMARY>. the meeting UI streams this section while you write it, so do not put planning, tool narration, or save confirmations after the heading.`,
     `if your summary is worth saving, append it to the meeting note (and refresh the title in the same call) via:`,
     `  curl -s -X PUT "http://localhost:3030/meetings/${meetingId}" \\`,
@@ -856,6 +869,7 @@ interface SearchAudioItem {
     transcription?: string;
     timestamp?: string;
     file_path?: string;
+    start_time?: number | null;
     device?: string;
     device_type?: string;
     speaker?: { id?: number; name?: string } | null;
@@ -904,6 +918,7 @@ export async function fetchMeetingAudio(
         out.push({
           audioChunkId: id,
           audioFilePath: c.file_path,
+          audioStartTimeSecs: c.start_time,
           speakerId: c.speaker?.id ?? null,
           sessionSpeakerId: null,
           // Mic rows show "me" only until someone is actually assigned —
@@ -982,6 +997,7 @@ async function fetchRoutedMeetingTranscript(
               ? segment.audioChunkId
               : -segment.id,
           audioFilePath: segment.audioFilePath ?? "",
+          audioStartTimeSecs: segment.audioStartTimeSecs,
           speakerId: segment.speakerId ?? null,
           sessionSpeakerId: segment.sessionSpeakerId ?? null,
           // The endpoint only returns a name for mic rows once a real speaker

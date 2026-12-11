@@ -21,6 +21,8 @@ import {
   type BusinessUpgradeOffer,
 } from "@/lib/business-upgrade-offer";
 import type { BusinessUpgradeSelection } from "@/lib/upgrade-flow";
+import { useGT } from "gt-react";
+
 
 const OFFER_URL = screenpipeWebUrl(
   "/api/subscription/offer",
@@ -44,6 +46,8 @@ export function BusinessUpgradeCard({
   busy,
   onContinue,
 }: BusinessUpgradeCardProps) {
+
+  const ui = useGT();
   const { settings } = useSettings();
   const [offer, setOffer] = useState<BusinessUpgradeOffer>(
     DEFAULT_BUSINESS_UPGRADE_OFFER,
@@ -135,18 +139,25 @@ export function BusinessUpgradeCard({
 
   const month = offer.prices.month;
   const year = offer.prices.year;
+  // The sale is annual-only, comes from the same server response as the
+  // prices, and repeats exactly what Stripe checkout will charge today.
+  const sale = interval === "year" ? offer.annualSale : null;
+  const saleAnnualAmount = sale?.firstYearAmount ?? year.totalAmount;
+  const saleSavingsAmount = sale
+    ? sale.listAmount - sale.firstYearAmount
+    : offer.prices.annualSavingsAmount;
   const selected = interval === "year" ? year : month;
   const selectedAvailable = selected.checkoutAvailable;
   const selectedCharge = formatOfferAmount(
-    selected.totalAmount,
+    sale ? saleAnnualAmount : selected.totalAmount,
     selected.currency,
   );
   const annualEquivalent = formatOfferAmount(
-    year.monthlyEquivalentAmount,
+    sale ? Math.round(saleAnnualAmount / 12) : year.monthlyEquivalentAmount,
     year.currency,
   );
   const savings = formatOfferAmount(
-    offer.prices.annualSavingsAmount,
+    saleSavingsAmount,
     offer.prices.currency,
   );
   const ctaLabel = existingSubscription
@@ -161,7 +172,7 @@ export function BusinessUpgradeCard({
       data-testid="business-upgrade-card"
     >
       <div className="border-b border-border px-6 py-5">
-        <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-muted-foreground">
+        <p className="font-mono text-[11px] normal-case tracking-[0.18em] text-muted-foreground">
           Business
         </p>
         <div className="mt-3 max-w-xl">
@@ -187,8 +198,8 @@ export function BusinessUpgradeCard({
               : "hover:bg-muted/40"
           }`}
         >
-          <span className="font-mono text-xs uppercase tracking-wide">
-            monthly
+          <span className="font-mono text-xs normal-case tracking-wide">
+            Monthly
           </span>
           <div className="mt-4 flex items-baseline gap-1">
             <span className="text-3xl font-semibold">
@@ -197,11 +208,11 @@ export function BusinessUpgradeCard({
             <span className="text-sm text-muted-foreground">/ month</span>
           </div>
           <p className="mt-3 text-xs font-medium">
-            charged today:{" "}
+            Charged today:{" "}
             {formatOfferAmount(month.totalAmount, month.currency)}
           </p>
           <p className="mt-1 text-xs text-muted-foreground">
-            renews monthly · cancel any time
+            Renews monthly · cancel any time
           </p>
         </button>
 
@@ -218,24 +229,33 @@ export function BusinessUpgradeCard({
           }`}
         >
           <div className="flex items-center justify-between gap-3">
-            <span className="font-mono text-xs uppercase tracking-wide">
-              annual
+            <span className="font-mono text-xs normal-case tracking-wide">
+              Annual
             </span>
-            <span className="border border-foreground px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide">
-              {offer.copy.annualBadge}
+            <span className="border border-foreground px-2 py-0.5 font-mono text-[10px] normal-case tracking-wide">
+              {sale
+                ? `${sale.discountPercent}% off`
+                : offer.copy.annualBadge}
             </span>
           </div>
           <div className="mt-4 flex items-baseline gap-1">
+            {sale && (
+              <span className="text-sm text-muted-foreground line-through">
+                {formatOfferAmount(sale.listAmount, year.currency)}
+              </span>
+            )}
             <span className="text-3xl font-semibold">
-              {formatOfferAmount(year.totalAmount, year.currency)}
+              {formatOfferAmount(saleAnnualAmount, year.currency)}
             </span>
             <span className="text-sm text-muted-foreground">/ year</span>
           </div>
           <p className="mt-3 text-xs font-medium">
-            charged today: {formatOfferAmount(year.totalAmount, year.currency)}
+            Charged today: {formatOfferAmount(saleAnnualAmount, year.currency)}
           </p>
           <p className="mt-1 text-xs text-muted-foreground">
-            {annualEquivalent}/month effective · save {savings}/year
+            {sale
+              ? `${sale.campaignName} first year · renews at ${formatOfferAmount(sale.renewalAmount, year.currency)} · ends ${sale.deadlineLabel}`
+              : `${annualEquivalent}/month effective · save ${savings}/year`}
           </p>
         </button>
       </div>
@@ -253,11 +273,11 @@ export function BusinessUpgradeCard({
         <div className="self-end">
           <div className="mb-3 border-l border-border pl-3 text-xs leading-relaxed text-muted-foreground">
             {existingSubscription
-              ? "your current subscription stays in place until you review and confirm the prorated upgrade"
-              : `${selectedCharge} is charged today in Stripe checkout, then renews ${interval === "year" ? "yearly" : "monthly"}`}
+              ? ui("Your current subscription stays in place until you review and confirm the prorated upgrade")
+              : ui("{value1} is charged today in Stripe checkout, then renews {value2}", { value1: selectedCharge, value2: interval === "year" ? (sale ? `yearly at ${formatOfferAmount(sale.renewalAmount, year.currency)} after the first year` : "yearly") : "monthly" })}
           </div>
           <Button
-            className="h-11 w-full rounded-none bg-foreground font-mono text-xs uppercase tracking-wide text-background hover:bg-background hover:text-foreground"
+            className="h-11 w-full rounded-md bg-foreground font-mono text-xs normal-case tracking-wide text-background hover:bg-background hover:text-foreground"
             data-testid="account-upgrade-business-button"
             disabled={busy || !selectedAvailable}
             onClick={() =>
@@ -276,15 +296,15 @@ export function BusinessUpgradeCard({
               <ExternalLinkIcon className="mr-2 h-4 w-4" />
             )}
             {busy
-              ? "opening checkout"
+              ? ui("Opening checkout")
               : selectedAvailable
                 ? ctaLabel
-                : "billing option unavailable"}
+                : ui("Billing option unavailable")}
           </Button>
           <p className="mt-2 text-center text-[11px] text-muted-foreground">
             {selectedAvailable
-              ? "payment details stay in Stripe's secure checkout"
-              : "choose another billing interval or try again later"}
+              ? ui("Payment details stay in Stripe's secure checkout")
+              : ui("Choose another billing interval or try again later")}
           </p>
         </div>
       </div>

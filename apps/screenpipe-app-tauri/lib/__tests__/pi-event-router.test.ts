@@ -15,10 +15,6 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  deleteCachedBrowserState,
-  setCachedBrowserState,
-} from "../browser-state-cache";
 
 const routerCommandMocks = vi.hoisted(() => ({
   piStopIfIdle: vi.fn(async () => ({
@@ -57,7 +53,6 @@ function piEvt(sessionId: string, event: AgentInnerEvent): AgentEventEnvelope {
 
 function reset() {
   vi.clearAllMocks();
-  deleteCachedBrowserState("A");
   useChatStore.setState({
     sessions: {},
     ephemeralSideConversationIds: {},
@@ -313,42 +308,6 @@ describe("pi-event-router: status mirroring for backgrounded sessions", () => {
 describe("pi-event-router: browser state preservation", () => {
   beforeEach(reset);
 
-  it("preserves browserState from the shadow cache when background save runs before the file exists", async () => {
-    seed("A", {
-      messages: [
-        {
-          id: "u1",
-          role: "user",
-          content: "hello",
-          timestamp: 1,
-        },
-      ],
-      messageCount: 1,
-      isLoading: true,
-      isStreaming: true,
-    });
-    useChatStore.setState({ currentId: "B" });
-    setCachedBrowserState("A", {
-      url: "https://example.com/background-shadow",
-      updatedAt: 4_321,
-      width: 480,
-    });
-
-    handleTerminated({ sessionId: "A", exitCode: 0 } as any);
-    await flushPendingSaves();
-
-    expect(saveConversationFile).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: "A",
-        browserState: {
-          url: "https://example.com/background-shadow",
-          updatedAt: 4_321,
-          width: 480,
-        },
-      }),
-    );
-  });
-
   it("persists never-viewed background chats with a zero lastViewedAt watermark", async () => {
     seed("A", {
       messages: [
@@ -381,6 +340,23 @@ describe("pi-event-router: browser state preservation", () => {
 
 describe("pi-event-router: background content accumulation (the parallel-chat repro)", () => {
   beforeEach(reset);
+
+  it("persists a retry action when background tool work ends without an answer", async () => {
+    seed("A");
+    await handlePiEvent(piEvt("A", { type: "message_start", message: { role: "user", content: "Check the classification" } }));
+    await handlePiEvent(piEvt("A", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Checking the evidence." } }));
+    await handlePiEvent(piEvt("A", { type: "tool_execution_start", toolCallId: "read-1", toolName: "read", args: {} }));
+    await handlePiEvent(piEvt("A", { type: "tool_execution_end", toolCallId: "read-1", result: { content: [{ text: "Routine report" }] } }));
+    await handlePiEvent(piEvt("A", { type: "agent_end", messages: [
+      { role: "assistant", content: [] },
+    ] }));
+    await flushPendingSaves();
+    const saved = (saveConversationFile as any).mock.calls.at(-1)[0];
+    const assistant = saved.messages.find((message: any) => message.role === "assistant");
+    expect(assistant.content).toContain("without a final answer");
+    expect(assistant.retryPrompt).toBe("Check the classification");
+    expect(assistant.contentBlocks.some((block: any) => block.type === "tool")).toBe(true);
+  });
 
   it("grows messages for a session that is NOT the current one", async () => {
     // This is the load-bearing behavior for parallel chat. User starts

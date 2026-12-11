@@ -19,7 +19,7 @@ type SafeNotificationType =
   | "unknown";
 type SafeNotificationPriority = "high" | "normal" | "low" | "unknown";
 type SafeNotificationCategory =
-  | "onboarding_h1_follow_up"
+  | "workflow_review"
   | "general"
   | "meeting"
   | "pipe"
@@ -78,9 +78,7 @@ function notificationCategory(
   notification: NotificationAnalyticsContext | null | undefined,
   type: SafeNotificationType,
 ): SafeNotificationCategory {
-  if (notification?.id?.startsWith("onboarding-live-view-follow-up:")) {
-    return "onboarding_h1_follow_up";
-  }
+  if (notification?.id?.startsWith("workflow-review:")) return "workflow_review";
   return type;
 }
 

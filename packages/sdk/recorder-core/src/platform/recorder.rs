@@ -838,6 +838,7 @@ fn skip_verdict(reason: SkipReason) -> (bool, Option<String>) {
         SkipReason::UserIgnored => "ignored_window",
         SkipReason::NotInIncludeList => "included_window_mismatch",
         SkipReason::BlockedUrl => "blocked_url",
+        SkipReason::UrlPending => "url_pending",
     };
     (true, Some(tag.to_string()))
 }
@@ -1136,7 +1137,7 @@ async fn paired_capture_loop_for_monitor(
             document_path: snapshot.document_path.as_deref(),
             focused: true,
             capture_trigger: trigger_label,
-            use_pii_removal,
+            pii_removal_scope: use_pii_removal.into(),
             languages: Vec::new(),
             elements_ref_frame_id: None,
             screenshot_disabled: false,

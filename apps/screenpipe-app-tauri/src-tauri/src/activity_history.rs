@@ -7,6 +7,10 @@
 //! The native app owns both the schedule and generation lifecycle. React only
 //! reads the persisted projection or asks the backend for an immediate run.
 
+mod quota;
+use quota::QuotaPause;
+use sha2::{Digest, Sha256};
+
 use crate::pi::{self, AcpAgentConfig, PiBackend, PiProviderConfig, PiState};
 use crate::recording::{local_api_context_from_app, RecordingState};
 use crate::store::{self, AIProviderType, SettingsStore};
@@ -24,6 +28,7 @@ use tracing::{error, info, warn};
 
 const STORE_KEY: &str = "activityHistory:activity-history-pi-v9";
 const DEFAULT_INTERVAL_MINUTES: u64 = 15;
+const QUOTA_PAUSE_KEY: &str = "activitiesQuotaPause";
 const COVERAGE_SLOP_MS: i64 = 1_000;
 const OBSERVED_WINDOW_MINUTES: i64 = 30;
 const MIN_OBSERVED_OVERLAP_MINUTES: i64 = 2;
@@ -189,6 +194,7 @@ impl QualityAudit {
 #[derive(Default)]
 pub struct ActivityHistoryState {
     run_lock: Arc<Mutex<()>>,
+    pub(crate) export_lock: Arc<Mutex<()>>,
     active_idempotency_keys: Arc<StdMutex<HashSet<String>>>,
 }
 
@@ -418,7 +424,50 @@ fn read_all(app: &AppHandle) -> Result<PersistedActivityHistory, String> {
         .unwrap_or_default())
 }
 
-fn write_all(app: &AppHandle, history: &PersistedActivityHistory) -> Result<(), String> {
+pub(crate) fn entries_ending_after(
+    app: &AppHandle,
+    since: DateTime<Utc>,
+) -> Result<Vec<ActivityHistoryEntry>, String> {
+    let mut entries = read_all(app)?.entries;
+    entries.retain(|entry| parse_time(&entry.end_at).is_some_and(|end| end > since));
+    entries.sort_by(|left, right| left.end_at.cmp(&right.end_at).then(left.id.cmp(&right.id)));
+    Ok(entries)
+}
+
+pub(crate) fn export_row(entry: ActivityHistoryEntry) -> screenpipe_telemetry_wire::ActivityRow {
+    screenpipe_telemetry_wire::ActivityRow {
+        activity_id: entry.id,
+        activity_kind: entry.kind,
+        meeting_id: entry.meeting_id,
+        timestamp: entry.end_at.clone(),
+        start_at: entry.start_at,
+        end_at: entry.end_at,
+        title: entry.title,
+        summary: entry.summary,
+        evidence: entry
+            .evidence
+            .into_iter()
+            .map(|e| screenpipe_telemetry_wire::ActivityEvidenceRow {
+                kind: e.kind,
+                at: e.at,
+                frame_id: e.frame_id,
+                meeting_id: e.meeting_id,
+                app_name: e.app_name,
+                label: e.label,
+            })
+            .collect(),
+    }
+}
+
+pub(crate) fn export_rows(
+    app: &AppHandle,
+) -> Result<Vec<screenpipe_telemetry_wire::ActivityRow>, String> {
+    Ok(read_all(app)?.entries.into_iter().map(export_row).collect())
+}
+
+async fn write_all(app: &AppHandle, history: &PersistedActivityHistory) -> Result<(), String> {
+    let state = app.state::<ActivityHistoryState>();
+    let _export = state.export_lock.lock().await;
     let store = store::get_store(app, None).map_err(|error| error.to_string())?;
     store.set(
         STORE_KEY,
@@ -507,14 +556,14 @@ fn restricted_history_in_range(
 
 fn activity_history_is_restricted(app: &AppHandle) -> bool {
     let settings = SettingsStore::get(app).ok().flatten().unwrap_or_default();
-    settings_restrict_activity_history(&settings, cfg!(feature = "enterprise-build"))
+    settings_restrict_activity_history(&settings, crate::app_mode::for_settings(&settings))
 }
 
 fn settings_restrict_activity_history(settings: &SettingsStore, is_enterprise_build: bool) -> bool {
     !is_enterprise_build && settings.is_free_or_unattributed_user()
 }
 
-fn provider_config(
+pub(crate) fn provider_config(
     settings: &SettingsStore,
     selected_preset_key: Option<&str>,
     task_system_prompt: &str,
@@ -699,6 +748,26 @@ fn classify_activity_run_event(event: &Value, empty_completion_retries: u8) -> A
             ActivityRunEvent::Fail("Pi process terminated during activity generation".to_string())
         }
         _ => ActivityRunEvent::Ignore,
+    }
+}
+
+fn activity_completion_event(
+    event: Value,
+    is_acp: bool,
+    pending_pi_end: &mut Option<Value>,
+) -> Option<Value> {
+    if is_acp {
+        return Some(event);
+    }
+    match event.get("type").and_then(Value::as_str) {
+        // Pi can continue after agent_end and rejects new prompts until it settles.
+        // Keep the latest end event because agent_settled carries no messages.
+        Some("agent_end") => {
+            *pending_pi_end = Some(event);
+            None
+        }
+        Some("agent_settled") => pending_pi_end.take(),
+        _ => Some(event),
     }
 }
 
@@ -1050,8 +1119,88 @@ pub(crate) async fn run_background_pi(
     selected_preset_key: Option<&str>,
     task_system_prompt: &str,
 ) -> Result<String, String> {
+    run_background_pi_after_start(
+        app,
+        session_prefix,
+        project_directory_name,
+        async { Ok(Some(prompt)) },
+        timeout,
+        selected_preset_key,
+        task_system_prompt,
+    )
+    .await?
+    .ok_or_else(|| "Activity generation has no prompt".to_string())
+}
+
+/// Wait for the selected runtime to start before gathering expensive prompt
+/// evidence. A caller with no evidence can close the session without a turn.
+pub(crate) async fn run_background_pi_after_start(
+    app: &AppHandle,
+    session_prefix: &str,
+    project_directory_name: &str,
+    prompt: impl std::future::Future<Output = Result<Option<String>, String>>,
+    timeout: Option<std::time::Duration>,
+    selected_preset_key: Option<&str>,
+    task_system_prompt: &str,
+) -> Result<Option<String>, String> {
     let settings = SettingsStore::get(app)?.ok_or("Settings are not available")?;
     let (config, token) = provider_config(&settings, selected_preset_key, task_system_prompt)?;
+    run_background_pi_with_config_after_start(
+        app,
+        session_prefix,
+        project_directory_name,
+        prompt,
+        timeout,
+        config,
+        token,
+    )
+    .await
+}
+
+/// Run a private, headless turn through the same Pi/ACP harness, command queue,
+/// and completion events used by Chat. Callers with a fixed product-owned
+/// model can supply that configuration without writing a fake user preset.
+pub(crate) async fn run_background_pi_with_config(
+    app: &AppHandle,
+    session_prefix: &str,
+    project_directory_name: &str,
+    prompt: String,
+    timeout: Option<std::time::Duration>,
+    config: PiProviderConfig,
+    token: Option<String>,
+) -> Result<String, String> {
+    run_background_pi_with_config_after_start(
+        app,
+        session_prefix,
+        project_directory_name,
+        async { Ok(Some(prompt)) },
+        timeout,
+        config,
+        token,
+    )
+    .await?
+    .ok_or_else(|| "Activity generation has no prompt".to_string())
+}
+
+async fn after_background_pi_starts<T>(
+    start: impl std::future::Future<Output = Result<bool, String>>,
+    run: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    if !start.await? {
+        return Err("AI did not start".to_string());
+    }
+    run.await
+}
+
+async fn run_background_pi_with_config_after_start(
+    app: &AppHandle,
+    session_prefix: &str,
+    project_directory_name: &str,
+    prompt: impl std::future::Future<Output = Result<Option<String>, String>>,
+    timeout: Option<std::time::Duration>,
+    config: PiProviderConfig,
+    token: Option<String>,
+) -> Result<Option<String>, String> {
     let is_agent = config.backend.is_some();
     let session_id = format!("__title:{session_prefix}-{}", uuid::Uuid::new_v4());
     let project_dir = screenpipe_core::paths::default_screenpipe_data_dir()
@@ -1060,7 +1209,7 @@ pub(crate) async fn run_background_pi(
         .to_string();
     let state = app.state::<PiState>();
     let mut events = pi::subscribe_internal_agent_events();
-    let started = pi::pi_start_inner(
+    let start = pi::pi_start_inner(
         app.clone(),
         state.inner(),
         &session_id,
@@ -1068,24 +1217,31 @@ pub(crate) async fn run_background_pi(
         token,
         Some(config),
         None,
-    )
-    .await
-    .map_err(|error| agent_failure(is_agent, error))?;
-    if !started.running {
-        return Err("AI did not start".to_string());
-    }
-    let prompt_result =
-        pi::pi_prompt_inner(app, state.inner(), &session_id, prompt, None, None).await;
-    if let Err(error) = prompt_result {
-        let mut pool = state.0.lock().await;
-        if let Some(manager) = pool.sessions.get_mut(&session_id) {
-            manager.stop().await;
+    );
+    let start = async {
+        start
+            .await
+            .map(|info| info.running)
+            .map_err(|error| agent_failure(is_agent, error))
+    };
+    let prompt = match after_background_pi_starts(start, prompt).await {
+        Ok(Some(prompt)) => prompt,
+        result => {
+            stop_background_pi(state.inner(), &session_id).await;
+            return result;
         }
+    };
+
+    if let Err(error) =
+        pi::pi_prompt_inner(app, state.inner(), &session_id, prompt, None, None).await
+    {
+        stop_background_pi(state.inner(), &session_id).await;
         return Err(agent_failure(is_agent, error));
     }
 
     let wait_for_result = async {
         let mut empty_completion_retries = 0;
+        let mut pending_pi_end = None;
         loop {
             let envelope = match events.recv().await {
                 Ok(envelope) => envelope,
@@ -1095,7 +1251,12 @@ pub(crate) async fn run_background_pi(
             if envelope.session_id != session_id {
                 continue;
             }
-            match classify_activity_run_event(&envelope.event, empty_completion_retries) {
+            let Some(event) =
+                activity_completion_event(envelope.event, is_agent, &mut pending_pi_end)
+            else {
+                continue;
+            };
+            match classify_activity_run_event(&event, empty_completion_retries) {
                 ActivityRunEvent::Complete(text) => return Ok(text),
                 ActivityRunEvent::RetryEmptyCompletion => {
                     empty_completion_retries += 1;
@@ -1123,11 +1284,15 @@ pub(crate) async fn run_background_pi(
         None => Ok(wait_for_result.await),
     };
 
-    let mut pool = state.0.lock().await;
-    if let Some(manager) = pool.sessions.get_mut(&session_id) {
+    stop_background_pi(state.inner(), &session_id).await;
+    result?.map(Some)
+}
+
+async fn stop_background_pi(state: &PiState, session_id: &str) {
+    let manager = state.0.lock().await.sessions.remove(session_id);
+    if let Some(mut manager) = manager {
         manager.stop().await;
     }
-    result?
 }
 
 async fn run_pi(app: &AppHandle, session_prefix: &str, prompt: String) -> Result<String, String> {
@@ -1327,6 +1492,10 @@ async fn generate(
         generation_event_properties(&run_id, source, start, end, started_at.elapsed()),
     );
 
+    let allowance_context = SettingsStore::get(app)
+        .ok()
+        .flatten()
+        .map(|s| quota_context(&s));
     match generate_inner(app, state, start, end, source).await {
         Ok(result) => {
             let ActivityGenerationResult {
@@ -1335,7 +1504,19 @@ async fn generate(
                 generated_activity_count,
             } = result;
             let activity_count = history.entries.len();
+            if degraded_error.is_none() {
+                if let Some(context) = allowance_context.as_deref() {
+                    if let Err(error) = clear_quota_pause(app, context) {
+                        warn!(%error, "could not clear activity allowance pause after success");
+                    }
+                }
+            }
             if let Some(error_message) = degraded_error {
+                if let Some(context) = allowance_context.as_deref() {
+                    if let Err(error) = pause_after_quota_error(app, &error_message, context) {
+                        warn!(%error, "could not persist activity allowance pause after partial recovery");
+                    }
+                }
                 track_generation_event(
                     app,
                     "activity_generation_run_degraded",
@@ -1379,6 +1560,11 @@ async fn generate(
             Ok(history)
         }
         Err(error_message) => {
+            if let Some(context) = allowance_context.as_deref() {
+                if let Err(error) = pause_after_quota_error(app, &error_message, context) {
+                    warn!(%error, "could not persist activity allowance pause");
+                }
+            }
             let skipped = error_message.starts_with("activity_no_data:");
             let mut properties =
                 generation_event_properties(&run_id, source, start, end, started_at.elapsed());
@@ -1565,7 +1751,7 @@ async fn generate_inner(
         });
     }
     stored.coverage = merge_coverage(stored.coverage);
-    write_all(app, &stored)?;
+    write_all(app, &stored).await?;
     if source == "manual" {
         let settings = SettingsStore::get(app)?.ok_or("Settings are not available")?;
         set_next_run(
@@ -1585,16 +1771,11 @@ async fn generate_inner(
             format!("Activity history was saved but its update event failed: {error}")
         })?;
     if should_notify_completion(source) {
-        crate::notifications::client::send_typed_with_actions_and_priority(
-            "activities updated",
-            if updated.activity_count == 1 {
+        crate::notifications::client::send_typed_with_actions_and_priority(crate::localization::ui_text("activities updated"), if updated.activity_count == 1 {
                 "1 new activity is ready."
             } else {
                 "Your latest activities are ready."
-            },
-            "activity_history",
-            Some(20_000),
-            vec![json!({
+            }, "activity_history", Some(20_000), vec![json!({
                 "id": "open-activity-history",
                 "action": "open-activity-history",
                 "label": "view activities",
@@ -1602,9 +1783,7 @@ async fn generate_inner(
                 "url": "screenpipe://activity",
                 "primary": true,
                 "sourceUrl": "screenpipe://activity",
-            })],
-            crate::notifications::store::NotificationPriority::High,
-        );
+            })], crate::notifications::store::NotificationPriority::High);
     }
     Ok(ActivityGenerationResult {
         history: result,
@@ -1685,6 +1864,88 @@ fn setting_u64(settings: &SettingsStore, key: &str) -> Option<u64> {
     settings.extra.get(key).and_then(Value::as_u64)
 }
 
+// Do not include rotating auth tokens or entitlement checked_at: routine
+// refreshes must not reset a pause. Hash the selected preset and meaningful
+// account state so credentials and customer identity never enter telemetry.
+fn quota_context(settings: &SettingsStore) -> String {
+    let selected = settings
+        .extra
+        .get("activitiesAiPresetId")
+        .and_then(Value::as_str);
+    let preset = settings
+        .ai_presets
+        .iter()
+        .find(|p| selected == Some(p.id.as_str()))
+        .or_else(|| settings.ai_presets.iter().find(|p| p.default_preset))
+        .or_else(|| settings.ai_presets.first());
+    let entitlement = settings.user.entitlement.as_ref();
+    let context = json!({
+        "preset": preset,
+        "account": settings.user.id,
+        "clerk_account": settings.user.clerk_id,
+        "plan": settings.user.subscription_plan,
+        "app_entitled": settings.user.app_entitled,
+        "credits_balance": settings.user.credits_balance,
+        "entitlement_plan": entitlement.and_then(|e| e.get("plan")),
+        "entitlement_active": entitlement.and_then(|e| e.get("active")),
+        "entitlement_source": entitlement.and_then(|e| e.get("source")),
+    });
+    format!("{:x}", Sha256::digest(context.to_string().as_bytes()))
+}
+
+fn write_quota_pause(app: &AppHandle, pause: Option<&QuotaPause>) -> Result<(), String> {
+    let mut settings = SettingsStore::get(app)?.ok_or("Settings are not available")?;
+    let value = pause
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    if settings.extra.get(QUOTA_PAUSE_KEY) == value.as_ref() {
+        return Ok(());
+    }
+    match value {
+        Some(value) => {
+            settings.extra.insert(QUOTA_PAUSE_KEY.to_string(), value);
+        }
+        None => {
+            settings.extra.remove(QUOTA_PAUSE_KEY);
+        }
+    }
+    let store = store::get_store(app, None).map_err(|e| e.to_string())?;
+    store.set("settings", json!(settings));
+    store.save().map_err(|e| e.to_string())?;
+    store::reencrypt_store_file(app);
+    Ok(())
+}
+
+fn clear_quota_pause(app: &AppHandle, context: &str) -> Result<(), String> {
+    let settings = SettingsStore::get(app)?.ok_or("Settings are not available")?;
+    let pause = settings
+        .extra
+        .get(QUOTA_PAUSE_KEY)
+        .and_then(|value| serde_json::from_value::<QuotaPause>(value.clone()).ok());
+    if let Some(pause) = pause.filter(|pause| pause.context == context) {
+        write_quota_pause(app, None)?;
+        pause.log_outcome("resumed");
+    }
+    Ok(())
+}
+
+fn pause_after_quota_error(app: &AppHandle, error: &str, context: &str) -> Result<(), String> {
+    if let Some(pause) = QuotaPause::from_error(error, context.to_string(), Utc::now()) {
+        write_quota_pause(app, Some(&pause))?;
+        pause.log_outcome("paused");
+        track_generation_event(
+            app,
+            "activity_generation_paused",
+            json!({
+                "reason": pause.code, "retry_at": pause.retry_at,
+                "telemetry_schema_version": 1,
+            }),
+        );
+    }
+    Ok(())
+}
+
 fn configured_interval_minutes(settings: &SettingsStore) -> u64 {
     setting_u64(settings, "activitiesIntervalMinutes")
         .unwrap_or(DEFAULT_INTERVAL_MINUTES)
@@ -1757,6 +2018,9 @@ pub fn start(app: AppHandle) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
+            if crate::search_only::is_active() {
+                continue;
+            }
             let Ok(Some(settings)) = SettingsStore::get(&app) else {
                 continue;
             };
@@ -1764,6 +2028,23 @@ pub fn start(app: AppHandle) {
                 continue;
             }
             let now = Utc::now();
+            let pause = settings
+                .extra
+                .get(QUOTA_PAUSE_KEY)
+                .and_then(|value| serde_json::from_value::<QuotaPause>(value.clone()).ok());
+            let quota_resumed = if let Some(pause) = pause {
+                if pause.blocks(&quota_context(&settings), now) {
+                    continue;
+                }
+                if let Err(error) = write_quota_pause(&app, None) {
+                    warn!(%error, "could not clear expired activity allowance pause");
+                    continue;
+                }
+                pause.log_outcome("resumed");
+                true
+            } else {
+                false
+            };
             let interval_minutes = configured_interval_minutes(&settings);
             let next_run = setting_time(&settings, "activitiesNextRunAt")
                 .unwrap_or_else(|| now + chrono::Duration::minutes(interval_minutes as i64));
@@ -1771,7 +2052,7 @@ pub fn start(app: AppHandle) {
                 let _ = set_next_run(&app, next_run);
                 continue;
             }
-            if now < next_run {
+            if now < next_run && !quota_resumed {
                 continue;
             }
             if !local_server_is_available(&app).await {
@@ -1805,6 +2086,45 @@ pub fn start(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn first_run_summary_waits_for_runtime_before_reading_evidence() {
+        let reads = std::cell::Cell::new(0);
+        for start in [Err("missing Pi entrypoint".to_string()), Ok(false)] {
+            let result = after_background_pi_starts(async { start }, async {
+                reads.set(reads.get() + 1);
+                Ok(Some("prepared prompt"))
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(reads.get(), 0);
+        }
+
+        let result = after_background_pi_starts(async { Ok(true) }, async {
+            reads.set(reads.get() + 1);
+            Ok(Some("prepared prompt"))
+        })
+        .await;
+        assert_eq!(result, Ok(Some("prepared prompt")));
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn allowance_context_ignores_token_refresh_but_detects_provider_and_plan_changes() {
+        let mut settings = SettingsStore::default();
+        settings.user.id = Some("account-a".into());
+        settings.user.entitlement =
+            Some(json!({"plan": "free", "active": true, "checked_at": "old"}));
+        let context = quota_context(&settings);
+        settings.user.token = Some("rotated-auth-token".into());
+        settings.user.entitlement.as_mut().unwrap()["checked_at"] = json!("new");
+        assert_eq!(quota_context(&settings), context);
+        settings.ai_presets[0].model = "another-model".into();
+        assert_ne!(quota_context(&settings), context);
+        let changed_provider = quota_context(&settings);
+        settings.user.entitlement.as_mut().unwrap()["plan"] = json!("pro");
+        assert_ne!(quota_context(&settings), changed_provider);
+    }
 
     #[test]
     fn duplicate_selected_interval_is_a_noop_until_the_original_finishes() {
@@ -1861,6 +2181,54 @@ mod tests {
             parse_time("2026-08-23T17:00:00Z").unwrap()
         );
         assert_eq!(automatic_generation_start(stale, now, 24 * 60 + 1), stale);
+    }
+
+    #[test]
+    fn native_pi_waits_until_settled_before_retrying_empty_activity_output() {
+        let mut pending = None;
+        let empty = json!({ "type": "agent_end", "messages": [] });
+        assert_eq!(activity_completion_event(empty, false, &mut pending), None);
+
+        let settled = json!({ "type": "agent_settled" });
+        let completed = activity_completion_event(settled.clone(), false, &mut pending).unwrap();
+        assert_eq!(
+            classify_activity_run_event(&completed, 0),
+            ActivityRunEvent::RetryEmptyCompletion
+        );
+        assert_eq!(
+            activity_completion_event(settled, false, &mut pending),
+            None
+        );
+    }
+
+    #[test]
+    fn native_pi_uses_the_final_end_after_a_continuation() {
+        let mut pending = None;
+        let empty = json!({ "type": "agent_end", "messages": [] });
+        let final_end = json!({
+            "type": "agent_end",
+            "messages": [{"role": "assistant", "content": "{\"entries\":[]}"}]
+        });
+        assert_eq!(activity_completion_event(empty, false, &mut pending), None);
+        assert_eq!(
+            activity_completion_event(final_end.clone(), false, &mut pending),
+            None
+        );
+        assert_eq!(
+            activity_completion_event(json!({ "type": "agent_settled" }), false, &mut pending),
+            Some(final_end)
+        );
+    }
+
+    #[test]
+    fn acp_completes_on_agent_end_without_a_settled_event() {
+        let mut pending = None;
+        let end = json!({ "type": "agent_end", "messages": [] });
+        assert_eq!(
+            activity_completion_event(end.clone(), true, &mut pending),
+            Some(end)
+        );
+        assert_eq!(pending, None);
     }
 
     #[test]

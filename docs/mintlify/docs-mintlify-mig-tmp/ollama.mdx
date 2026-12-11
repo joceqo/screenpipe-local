@@ -1,141 +1,94 @@
 ---
-title: "Ollama — run AI locally with screenpipe"
-sidebarTitle: "ollama"
-description: "Run open-source LLMs like Llama, Qwen, and Mistral locally with Ollama and screenpipe — completely free, private, and offline with no API keys required."
-icon: "ollama-icon.svg"
+title: "Ollama — run AI locally with Screenpipe"
+sidebarTitle: "Ollama"
+description: "Run local AI models with Ollama and Screenpipe. Configure tool calling, verify access to recordings, and troubleshoot model, endpoint, and API authentication errors."
+icon: "bot"
 ---
 
-[Ollama](https://ollama.com) lets you run AI models locally on your machine. screenpipe integrates natively with Ollama — no API keys, no cloud, completely private.
+[Ollama](https://ollama.com) can run AI models on your computer without a cloud inference key. Screenpipe's app license is separate. Keep transcription, sync, connected apps, and any cloud model fallback in mind when choosing a [local data flow](/privacy-data-flow).
 
-## setup
+## Setup
 
-### 1. install Ollama & pull a model
+### 1. Install Ollama and download a model
 
-```bash
-# install from https://ollama.com then:
-ollama run llama3.2
-```
-
-this downloads the model and starts Ollama. you can use any model — `llama3.2` is a good starting point (fast, works on most machines).
-
-### 2. select Ollama in screenpipe
-
-1. open the **screenpipe app**
-2. click the **AI preset selector** (top of the chat/timeline)
-3. click **Ollama**
-4. pick your model from the dropdown (screenpipe auto-detects pulled models)
-5. start chatting
-
-that's it. screenpipe talks to Ollama on `localhost:11434` automatically.
-
-## recommended models
-
-| model | size | best for |
-|-------|------|----------|
-| `llama3.2` | ~2 GB | fast, general use, recommended starting point |
-| `gemma3:4b` | ~3 GB | strong quality for size, good for summaries |
-| `qwen3:4b` | ~3 GB | multilingual, good reasoning |
-
-pull any model with:
+Install [Ollama](https://ollama.com), then download a model with tool-calling support, for example:
 
 ```bash
-ollama pull <model-name>
+ollama pull llama3.2
+ollama list
+curl --fail-with-body http://localhost:11434/api/tags
 ```
 
-## requirements
+If the server is not running, start the Ollama app or run `ollama serve`. Downloading a model needs a network connection and enough disk space. Runtime memory needs depend on the model and context length.
 
-- [Ollama](https://ollama.com) installed and running
-- at least one model pulled
-- screenpipe running
+Screenpipe's agent needs to call tools to retrieve recordings. A model that answers plain text may still fail that workflow. Check the exact model's [tool support](https://docs.ollama.com/capabilities/tool-calling), then verify retrieval below. Model capability alone is not a guarantee of reliable answers.
 
-## custom OpenAI-compatible endpoints
+### 2. Select Ollama in Screenpipe
 
-if you're running a custom LLM server (Qwen, vLLM, Text Generation WebUI, etc.), screenpipe auto-detects the endpoint format:
+Open Screenpipe's AI provider settings, expand **Advanced**, and choose **Ollama**. Pick a downloaded model, save the preset, and select it for the chat or task you want to run. The built-in Ollama connection lists models from `http://localhost:11434/api/tags`.
 
-1. first tries OpenAI-compatible format: `GET {endpoint}/v1/models`
-2. falls back to Ollama format: `GET {endpoint}/api/tags`
+### 3. Verify one useful answer
 
-**if your endpoint uses neither format**, you may need to:
+Display a harmless phrase in a text editor while Screenpipe records. Ask the selected model to find that phrase in the last five minutes and return its source app and timestamp. Compare the result with the timeline and inspect the tool result. A successful model-list request only proves server connectivity.
 
-- check what path your server uses for model listing (`/models`, `/v1/list`, etc.)
-- if unsure, test with curl first: `curl {your-endpoint}/path-to-models`
-- join our [Discord](https://discord.gg/screenpipe) — we can help troubleshoot custom setups
+Once this works, try a short meeting summary before a whole-day recap. If the model cannot call the required tools or follow their results, choose another tool-capable model. A reviewed transcript pasted into Ollama directly can test text summarization separately from Screenpipe access.
 
-example: a Qwen server on `http://localhost:5000` with OpenAI-compatible API should work automatically. if screenpipe can't find models, verify the server responds to: `curl http://localhost:5000/v1/models`
+## Custom OpenAI-compatible endpoints
 
-## troubleshooting
+For another local or hosted server, choose the custom API provider and enter its **base URL** before `/models` and `/chat/completions`, for example `http://localhost:11434/v1` for Ollama's OpenAI-compatible interface. Set the API key only if that server requires one.
 
-**"ollama not detected"**
-- make sure Ollama is running: `ollama serve`
-- check it's responding: `curl http://localhost:11434/api/tags`
+```bash
+curl --fail-with-body http://localhost:11434/v1/models
+```
 
-**model not showing in dropdown?**
-- pull it first: `ollama pull llama3.2`
-- you can also type the model name manually in the input field
+The custom provider requests the configured base URL's `/models` route. It does not automatically fall back to Ollama's `/api/tags`. Run **Run diagnostics** in the AI preset to check endpoint, authentication, model listing, and chat separately. A passing basic chat check still needs the retrieval check above.
 
-**slow responses?**
-- try a smaller model (`llama3.2`)
-- close other GPU-heavy apps
-- ensure you have enough free RAM (model size + ~2 GB overhead)
+## Troubleshooting
 
-## troubleshooting Azure & custom OpenAI endpoints
+| Symptom | Check |
+| --- | --- |
+| Ollama not detected | Start Ollama and test `http://localhost:11434/api/tags` |
+| Model missing | Run `ollama list`, download the exact model tag, then refresh the model list |
+| Slow or out-of-memory responses | Shorten the source window or context, close other memory-heavy apps, or try a smaller tool-capable model |
+| Fluent answer with no recording evidence | Check tool execution, recorder health, capture permissions, and local API authentication |
+| Tool-use error | Check the exact model and endpoint's tool-calling support; a different prompt does not add protocol support |
+
+## Troubleshooting Azure & custom OpenAI endpoints
 
 ### Error: "unsupported tool use" or "does not support more than one tool call"
 
-screenpipe sends multiple tool calls to the LLM for agentic features. some models (especially older Azure-hosted models like Phi-4, older Llama versions) don't support this.
+Screenpipe sends multiple tool calls to the LLM for agentic features. Some models (especially older Azure-hosted models like Phi-4, older Llama versions) don't support this.
 
-**fixes:**
-- use a model that supports tool use — most current frontier and mid-size open models do; check the model's documentation for tool/function-calling support
-- or disable agentic features in your pipe prompts (remove tool calls, just ask for text summaries)
-- on Azure, try switching to the latest model version available
+**Fixes:**
+- Use a model that supports tool use — most current frontier and mid-size open models do; check the model's documentation for tool/function-calling support
+- If you only need text summarization, test a reviewed excerpt directly in the provider outside the Screenpipe agent. Removing tool instructions from a prompt does not disable the tools sent by Screenpipe.
+- On Azure, try switching to the latest model version available
 
 ### Error: "max tokens is not supported"
 
-your endpoint doesn't recognize the `max_tokens` parameter that screenpipe sends.
+Your endpoint doesn't recognize the `max_tokens` parameter that Screenpipe sends.
 
-**fixes:**
-1. verify your endpoint supports OpenAI-compatible API: `curl -H "Authorization: Bearer YOUR_KEY" https://your-endpoint/v1/models`
-2. if using Azure, ensure you're using the OpenAI-compatible endpoint format (not the old REST API format)
-3. try a custom endpoint URL wrapper if your server needs parameter translation
+**Fixes:**
+1. Verify your endpoint supports OpenAI-compatible API: `curl -H "Authorization: Bearer YOUR_KEY" https://your-endpoint/v1/models`
+2. If using Azure, ensure you're using the OpenAI-compatible endpoint format (not the old REST API format)
+3. Try a custom endpoint URL wrapper if your server needs parameter translation
 
-### API key not being passed to screenpipe API
+### API key not being passed to Screenpipe API
 
-if screenpipe says "unauthorized" when accessing the local API, but your custom LLM endpoint is configured:
+If Screenpipe says "unauthorized" when accessing the local API, but your custom LLM endpoint is configured:
 
-**cause:** screenpipe CLI doesn't automatically share API credentials with the local REST API server.
+The model provider key and the Screenpipe recorder token are different credentials. A working AI endpoint does not prove access to the recorder.
 
-**fix:** configure your pipe or app to use the API key explicitly:
+**Fix:** configure your scheduled task or app to use the API key explicitly:
 ```bash
 curl "http://localhost:3030/search?limit=5" \
   -H "Authorization: Bearer YOUR_SCREENPIPE_API_KEY"
 ```
 
-or set the API key in screenpipe settings → API security → enable API key auth, then provide that key in your requests.
+Retrieve the recorder token locally with `npx -y screenpipe@latest auth token`, then configure it for the client making the request. See [API authentication](/getting-started#api-authentication).
 
-### Custom endpoint not responding / models not detected
+### Custom endpoint not responding or models not detected
 
-screenpipe tries both OpenAI and Ollama formats. if neither works:
+Check the configured base URL and its `/models` route, then run the AI preset diagnostics. For the built-in Ollama provider, test `/api/tags` instead. Verify the server's own authentication and tool-calling requirements. Share the provider name, model tag, app version, and redacted error when asking for help; do not share keys or private transcripts.
 
-1. **test your endpoint manually:**
-   ```bash
-   curl https://your-endpoint/v1/models
-   curl https://your-endpoint/api/tags
-   ```
-   (one should return a model list; if neither does, your server may use a different path)
-
-2. **check authorization:**
-   ```bash
-   curl -H "Authorization: Bearer YOUR_KEY" https://your-endpoint/v1/models
-   ```
-
-3. **verify TLS/SSL:** if using https, ensure your certificate is valid (self-signed certs need special config)
-
-4. **common endpoint paths:**
-   - OpenAI-compatible: `/v1/models`, `/v1/chat/completions`
-   - Ollama-compatible: `/api/tags`, `/api/generate`
-   - vLLM: `/v1/models` (OpenAI-compatible)
-   - Text Generation WebUI: `/api/v1/models` (may vary)
-
-if stuck, [join our Discord](https://discord.gg/screenpipe) — share your endpoint URL structure and error logs.
-
-need help? [join our discord](https://discord.gg/screenpipe) — get recommendations on models and configs from the community.
+Need help? [join our Discord](https://discord.gg/screenpipe) — get recommendations on models and configs from the community.

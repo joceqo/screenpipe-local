@@ -9,10 +9,11 @@
 
 import React from "react";
 import "@testing-library/jest-dom/vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  locale: "en",
   capture: vi.fn(),
   getCloudToken: vi.fn(),
   setOnboardingStep: vi.fn().mockResolvedValue({ status: "ok", data: null }),
@@ -25,6 +26,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("posthog-js", () => ({ default: { capture: mocks.capture } }));
+vi.mock("@/lib/i18n/provider", () => ({ useUiLocale: () => mocks.locale }));
 vi.mock("@/lib/hooks/use-settings", () => ({
   useSettings: () => ({
     settings: { user: mocks.user },
@@ -57,13 +59,16 @@ vi.mock("@/components/ui/dialog", () => ({
 }));
 
 import { TrialActivationPaywall } from "./trial-activation-paywall";
+import { TRIAL_ACTIVATION_CHECKOUT_STATE_KEY } from "@/lib/first-run/trial-activation";
 
 let submitSpy: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.locale = "en";
   window.history.replaceState({}, "", "/home");
   document.querySelectorAll("form").forEach((form) => form.remove());
+  window.sessionStorage.clear();
   mocks.user = null;
   mocks.loadUser.mockResolvedValue(undefined);
   submitSpy = vi
@@ -84,6 +89,14 @@ function checkoutForm(): HTMLFormElement {
 }
 
 describe("TrialActivationPaywall", () => {
+  it("passes the app language to the shared hosted checkout", async () => {
+    mocks.locale = "ja";
+    mocks.getCloudToken.mockResolvedValue("clerk-token");
+    render(<TrialActivationPaywall open locked />);
+    await waitFor(() => expect(submitSpy).toHaveBeenCalledOnce());
+    expect(checkoutForm().querySelector<HTMLInputElement>('input[name="locale"]')?.value).toBe("ja");
+  });
+
   it("uses onboarding's authenticated hosted checkout instead of the cardless trial iframe", async () => {
     mocks.getCloudToken.mockResolvedValue("clerk-token");
 
@@ -119,4 +132,39 @@ describe("TrialActivationPaywall", () => {
     expect(mocks.getCloudToken).not.toHaveBeenCalled();
   });
 
+  it("makes a browser-back return observable and requires an explicit retry", async () => {
+    mocks.user = {
+      token: "in-memory-token",
+      has_payment_method: false,
+      entitlement_source: "none",
+    };
+    window.sessionStorage.setItem(
+      TRIAL_ACTIVATION_CHECKOUT_STATE_KEY,
+      "pending",
+    );
+
+    render(<TrialActivationPaywall open locked />);
+
+    expect(
+      await screen.findByText("Checkout closed before payment was confirmed"),
+    ).toBeInTheDocument();
+    expect(submitSpy).not.toHaveBeenCalled();
+    expect(mocks.capture).toHaveBeenCalledWith(
+      "trial_activation_card_checkout_returned_without_status",
+      {
+        experiment: "first-summary-card-trial-v1",
+        variant: "summary_first",
+      },
+    );
+    expect(
+      window.sessionStorage.getItem(TRIAL_ACTIVATION_CHECKOUT_STATE_KEY),
+    ).toBe("returned");
+
+    fireEvent.click(screen.getByRole("button", { name: "Try checkout again" }));
+
+    await waitFor(() => expect(submitSpy).toHaveBeenCalledOnce());
+    expect(
+      window.sessionStorage.getItem(TRIAL_ACTIVATION_CHECKOUT_STATE_KEY),
+    ).toBe("pending");
+  });
 });

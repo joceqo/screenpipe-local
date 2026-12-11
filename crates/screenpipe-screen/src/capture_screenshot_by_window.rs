@@ -4,7 +4,7 @@
 
 use image::DynamicImage;
 use once_cell::sync::Lazy;
-use screenpipe_a11y::url_filter::{DomainRule, UrlRule};
+use screenpipe_a11y::url_filter::{DomainRule, UrlRule, BROWSER_NAMES};
 use screenpipe_core::window_pattern::{self, WindowPattern};
 use std::collections::HashSet;
 use std::error::Error;
@@ -30,10 +30,6 @@ use crate::monitor::macos_version::use_sck_rs;
 
 #[cfg(target_os = "macos")]
 use std::collections::HashMap;
-
-const BROWSER_NAMES: [&str; 9] = [
-    "chrome", "firefox", "safari", "edge", "brave", "arc", "chromium", "vivaldi", "opera",
-];
 
 #[derive(Debug)]
 enum CaptureError {
@@ -224,13 +220,16 @@ pub struct CapturedWindow {
     pub window_height: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowFilters {
     ignore_patterns: Vec<WindowPattern>,
     include_patterns: Vec<WindowPattern>,
     legacy_ignored_urls: Vec<String>,
     title_block_patterns: Vec<String>,
     url_policy: screenpipe_a11y::url_filter::UrlPolicy,
+    streaming_mode: bool,
+    #[cfg(feature = "screenshot-benchmark")]
+    benchmark_cpu_masks: bool,
 }
 
 impl WindowFilters {
@@ -266,15 +265,56 @@ impl WindowFilters {
             legacy_ignored_urls,
             title_block_patterns,
             url_policy: screenpipe_a11y::url_filter::UrlPolicy::new(ignored_urls, included_urls),
+            streaming_mode: false,
+            #[cfg(feature = "screenshot-benchmark")]
+            benchmark_cpu_masks: false,
         }
     }
 
     /// Apps that are always excluded — system lock screen processes.
     const BUILTIN_IGNORED: &'static [&'static str] = &["loginwindow", "logonui"];
 
-    /// True when no user-configured filters exist — resolving exclusion ids
-    /// is then a no-op that needs no WindowServer call (mirrors the early
-    /// return in `get_excluded_sck_window_ids`).
+    /// Streaming mode relaxes geometry only for window exclusions. URL and
+    /// window allowlists keep the existing screenshot privacy path.
+    pub fn with_streaming_mode(mut self, enabled: bool) -> Self {
+        #[cfg(not(target_os = "macos"))]
+        let supported = cfg!(target_os = "windows");
+        #[cfg(target_os = "macos")]
+        let supported = cidre::api::macos_available("14.0");
+        self.streaming_mode = enabled
+            && supported
+            && self.include_patterns.is_empty()
+            && !self.url_policy.is_active();
+        self
+    }
+
+    pub fn streaming_mode(&self) -> bool {
+        self.streaming_mode
+    }
+
+    #[cfg(feature = "screenshot-benchmark")]
+    #[doc(hidden)]
+    pub fn with_benchmark_cpu_masks(mut self) -> Self {
+        self.benchmark_cpu_masks = true;
+        self
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn uses_streaming_gpu(&self) -> bool {
+        #[cfg(feature = "screenshot-benchmark")]
+        if self.benchmark_cpu_masks {
+            return false;
+        }
+        self.streaming_mode()
+    }
+
+    /// Explicit include/exclude patterns require isolated window pixels.
+    pub fn has_window_patterns(&self) -> bool {
+        !self.ignore_patterns.is_empty() || !self.include_patterns.is_empty()
+    }
+
+    /// True when no user-configured filters exist; exclusion resolution is
+    /// then a no-op unless an independent privacy source is enabled.
     pub fn is_empty(&self) -> bool {
         self.ignore_patterns.is_empty()
             && self.include_patterns.is_empty()
@@ -316,6 +356,11 @@ impl WindowFilters {
     /// title fallback is applied separately only when no URL is available.
     pub fn should_capture_url(&self, url: Option<&str>) -> bool {
         self.url_policy.should_capture(url)
+    }
+
+    /// Apply URL rules only to browser content after app/window filtering.
+    pub fn should_capture_window_url(&self, app_name: Option<&str>, url: Option<&str>) -> bool {
+        self.url_policy.should_capture_window(app_name, url)
     }
 
     pub fn has_url_allowlist(&self) -> bool {
@@ -1237,10 +1282,9 @@ pub async fn capture_all_visible_windows(
                 None
             };
 
-            // A detected URL is authoritative. With an allowlist active, a
-            // missing, malformed, internal, or non-matching URL fails closed;
-            // this also rejects native apps while browser-only capture is on.
-            if !window_filters.should_capture_url(browser_url.as_deref()) {
+            // Native apps keep their app/window policy. Browser content must
+            // provide a usable URL when URL rules are active.
+            if !window_filters.should_capture_window_url(Some(&app_name), browser_url.as_deref()) {
                 tracing::info!(
                     "Privacy filter: skipping window because its browser URL did not pass policy"
                 );
@@ -1286,6 +1330,24 @@ pub async fn capture_all_visible_windows(
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn streaming_mode_selects_gpu_masks() {
+        let filters = WindowFilters::new(&[], &[], &[]);
+        assert!(!filters.uses_streaming_gpu());
+
+        #[cfg(target_os = "macos")]
+        if !cidre::api::macos_available("14.0") {
+            return;
+        }
+
+        let streaming = filters.with_streaming_mode(true);
+        assert!(streaming.uses_streaming_gpu());
+
+        #[cfg(feature = "screenshot-benchmark")]
+        assert!(!streaming.with_benchmark_cpu_masks().uses_streaming_gpu());
+    }
+
     fn domain_rule(
         domain: &str,
         include_subdomains: bool,
@@ -1308,6 +1370,66 @@ mod tests {
         let filters = WindowFilters::new(&[], &[], &[]);
         assert!(!filters.is_url_blocked("https://wellsfargo.com"));
         assert!(!filters.is_url_blocked("https://chase.com"));
+    }
+
+    #[test]
+    fn app_and_domain_filters_compose_across_all_sixteen_configurations() {
+        // Bits: Notepad, English Wikipedia, German Wikipedia, example.com.
+        // Configuration bits: ignore title, include app/title, block URL, allow URL.
+        let expected = [15, 13, 7, 5, 11, 9, 3, 1, 7, 5, 7, 5, 3, 1, 3, 1];
+        let windows = [
+            ("Notepad", "Untitled", None),
+            (
+                "Microsoft Edge",
+                "English Wikipedia",
+                Some("https://en.wikipedia.org"),
+            ),
+            (
+                "Microsoft Edge",
+                "German Wikipedia",
+                Some("https://de.wikipedia.org"),
+            ),
+            ("Microsoft Edge", "Example", Some("https://example.com")),
+        ];
+        for (case, expected_mask) in expected.into_iter().enumerate() {
+            let ignored = if case & 1 != 0 {
+                vec!["English".into()]
+            } else {
+                vec![]
+            };
+            let included = if case & 2 != 0 {
+                vec!["Notepad".into(), "Wikipedia".into()]
+            } else {
+                vec![]
+            };
+            let blocked = if case & 4 != 0 {
+                vec![UrlRule::Structured(domain_rule(
+                    "de.wikipedia.org",
+                    true,
+                    &[],
+                ))]
+            } else {
+                vec![]
+            };
+            let allowed = if case & 8 != 0 {
+                vec![
+                    domain_rule("en.wikipedia.org", false, &[]),
+                    domain_rule("de.wikipedia.org", false, &[]),
+                ]
+            } else {
+                vec![]
+            };
+            let filters = WindowFilters::with_url_rules(&ignored, &included, &blocked, &allowed);
+            let mut actual_mask = 0;
+            for (index, (app, title, url)) in windows.iter().enumerate() {
+                if filters.is_valid(app, title)
+                    && filters.should_capture_window_url(Some(app), *url)
+                {
+                    actual_mask |= 1 << index;
+                }
+            }
+            assert_eq!(actual_mask, expected_mask, "configuration c{case:02}");
+        }
     }
 
     #[test]

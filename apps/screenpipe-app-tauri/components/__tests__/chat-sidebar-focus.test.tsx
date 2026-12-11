@@ -6,14 +6,10 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   CHAT_SIDEBAR_HYDRATION_OPTIONS,
-  filterRecentsBySource,
   handleMenuShortcut,
-  hiddenRecentSourcesFromStoredValue,
   isMachineOnlyImportedConversation,
-  RecentsSourceFilterLabel,
   sortRecents,
   SidebarChatRow,
-  visibleRecentSourceOptions,
 } from "@/components/chat-sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CHAT_HISTORY_INITIAL_LIMIT } from "@/lib/chat-storage";
@@ -42,6 +38,7 @@ describe("chat sidebar hydration", () => {
     expect(CHAT_SIDEBAR_HYDRATION_OPTIONS).toEqual({
       limit: CHAT_HISTORY_INITIAL_LIMIT,
       includeHidden: true,
+      excludeImportedRecents: true,
     });
   });
 });
@@ -63,7 +60,6 @@ function renderRow(
         onDeleteRequest={noop}
         onTogglePin={noop}
         onRenameRequest={noop}
-        showActions={false}
       />
     </TooltipProvider>,
   );
@@ -86,7 +82,7 @@ describe("SidebarChatRow current conversation", () => {
     expect(row).toHaveAttribute("data-current", "true");
     expect(row).toHaveClass("border-foreground", "bg-foreground/[0.08]");
     expect(button).toHaveAttribute("aria-current", "page");
-    expect(screen.getByText("current")).toBeVisible();
+    expect(screen.getByText("Current")).toBeVisible();
   });
 
   it("keeps inactive chats visually neutral", () => {
@@ -101,20 +97,20 @@ describe("SidebarChatRow current conversation", () => {
       "sidebar-text-secondary",
     );
     expect(button).not.toHaveAttribute("aria-current");
-    expect(screen.queryByText("current")).toBeNull();
+    expect(screen.queryByText("Current")).toBeNull();
   });
 
   it("keeps live activity visible on the focused chat", () => {
     renderRow(true, "streaming");
 
-    expect(screen.queryByText("current")).toBeNull();
+    expect(screen.queryByText("Current")).toBeNull();
     expect(screen.getByLabelText("streaming")).toBeVisible();
   });
 
   it("renders unread as a semantic dot instead of a text block glyph", () => {
     renderRow(false, "idle", { unread: true, lastContentAt: Date.now() });
 
-    const unread = screen.getByLabelText("unread");
+    const unread = screen.getByLabelText("Unread");
     expect(unread).toHaveClass("h-1.5", "w-1.5", "rounded-full", "bg-foreground");
     expect(unread).toHaveTextContent("");
     expect(screen.queryByText("█")).toBeNull();
@@ -137,68 +133,7 @@ describe("SidebarChatRow current conversation", () => {
   });
 });
 
-describe("Recents provider filtering", () => {
-  it("shows Codex and Claude chats until the user hides them", () => {
-    expect([...hiddenRecentSourcesFromStoredValue(null)]).toEqual([]);
-  });
-
-  it("preserves an explicit preference to show external chats", () => {
-    expect([...hiddenRecentSourcesFromStoredValue("[]")]).toEqual([]);
-  });
-
-  it("fails open when the saved source preference is malformed", () => {
-    expect([...hiddenRecentSourcesFromStoredValue("not-json")]).toEqual([]);
-  });
-
-  it("keeps every source available even when it has no current recents", () => {
-    expect(visibleRecentSourceOptions().map(({ source }) => source)).toEqual([
-      "screenpipe",
-      "codex",
-      "claude-code",
-    ]);
-  });
-
-  it.each([
-    ["codex", "Codex", "/images/codex.svg"],
-    ["claude-code", "Claude", "/images/claude-ai.svg"],
-  ] as const)("shows the %s mark in the source picker", (source, label, icon) => {
-    const { container } = render(
-      <RecentsSourceFilterLabel source={source} label={label} />,
-    );
-
-    expect(screen.getByText(label)).toBeVisible();
-    expect(container.querySelector("img")).toHaveAttribute("src", icon);
-  });
-
-  it("can independently hide Codex, Claude, and screenpipe chats", () => {
-    const sessions: SessionRecord[] = [
-      baseSession,
-      {
-        ...baseSession,
-        id: "codex-chat",
-        importedFrom: {
-          source: "codex",
-          sourceId: "codex-1",
-          importedAt: 100,
-        },
-      },
-      {
-        ...baseSession,
-        id: "claude-chat",
-        importedFrom: {
-          source: "claude-code",
-          sourceId: "claude-1",
-          importedAt: 100,
-        },
-      },
-    ];
-
-    expect(filterRecentsBySource(sessions, new Set(["claude-code"])).map(({ id }) => id))
-      .toEqual(["chat-focus-test", "codex-chat"]);
-    expect(filterRecentsBySource(sessions, new Set(["screenpipe", "codex"])).map(({ id }) => id))
-      .toEqual(["claude-chat"]);
-  });
-
+describe("Recents", () => {
   it("hides legacy machine-only imports but preserves a deliberate rename", () => {
     const imported = {
       ...baseSession,
@@ -289,7 +224,7 @@ describe("menu letter shortcuts", () => {
 
     fireEvent.contextMenu(screen.getByTestId("chat-row-chat-focus-test"));
     const branchItem = await screen.findByText("Branch in new chat");
-    expect(branchItem.closest('[role="menuitem"]')).toHaveAttribute("data-shortcut", "b");
+    expect(branchItem.closest('[role="menuitem"]')).toHaveAttribute("data-chat-shortcut", "branch_chat");
 
     fireEvent.click(branchItem);
 

@@ -275,6 +275,46 @@ describe("onboarding engine startup", () => {
     expect(await screen.findByText(/engine failed to start/i)).toBeInTheDocument();
   });
 
+  it("retries a rejected capture start after the native condition recovers", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+    mocks.startCapture
+      .mockResolvedValueOnce({
+        status: "error",
+        error: "Deepgram requires an API key",
+      })
+      .mockResolvedValue({ status: "ok", data: null });
+    mocks.localFetch.mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          status: "degraded",
+          status_code: 503,
+          frame_status: "not_started",
+          audio_status: "not_started",
+        }),
+        { status: 503 },
+      ),
+    );
+    render(<EngineStartup handleNextSlide={mocks.handleNextSlide} />);
+
+    await waitFor(() => expect(mocks.startCapture).toHaveBeenCalledTimes(2));
+    expect(mocks.stopCapture).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "stage=ensure_capture_session outcome=failed cause=Deepgram requires an API key",
+      ),
+    );
+    expect(infoSpy).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "stage=ensure_capture_session outcome=recovered originating_cause=Deepgram requires an API key",
+      ),
+    );
+    await waitFor(
+      () => expect(mocks.handleNextSlide).toHaveBeenCalledTimes(1),
+      { timeout: 2000 },
+    );
+  });
+
   it("ensures capture after native startup becomes reachable", async () => {
     mocks.localFetch
       .mockRejectedValueOnce(new Error("engine not listening yet"))
@@ -447,6 +487,63 @@ describe("onboarding engine startup", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keeps showing database preparation beyond the generic stuck timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.spawnScreenpipe.mockImplementation(() => new Promise(() => {}));
+      mocks.localFetch.mockRejectedValue(new Error("engine not listening yet"));
+      mocks.getBootPhase.mockResolvedValue({
+        phase: "migrating_database",
+        message: "updating database — this may take several minutes on large installs",
+        error: null,
+        sinceEpochSecs: 1,
+      });
+
+      render(<EngineStartup handleNextSlide={mocks.handleNextSlide} />);
+      // Deliver the initial IPC phase before advancing through the stuck
+      // deadline; one large jump keeps React on the initial generic phase.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(STUCK_TIMEOUT_MS + 1000);
+      });
+
+      expect(
+        screen.getByText(
+          "updating database — this may take several minutes on large installs",
+        ),
+      ).toBeInTheDocument();
+      expect(mocks.handleNextSlide).not.toHaveBeenCalled();
+      expect(
+        mocks.capture.mock.calls.some(
+          ([name]) => name === "onboarding_engine_stuck",
+        ),
+      ).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows an originating database preparation error immediately", async () => {
+    mocks.localFetch.mockRejectedValue(new Error("engine not listening yet"));
+    mocks.getBootPhase.mockResolvedValue({
+      phase: "error",
+      message: null,
+      error: "failed to initialize new history storage: access denied",
+      sinceEpochSecs: 1,
+    });
+
+    render(<EngineStartup handleNextSlide={mocks.handleNextSlide} />);
+
+    expect(
+      await screen.findByText(
+        "failed to initialize new history storage: access denied",
+      ),
+    ).toBeInTheDocument();
+    expect(mocks.handleNextSlide).not.toHaveBeenCalled();
   });
 
   // The server binds after the audio manager is built, so the first health poll

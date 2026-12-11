@@ -20,6 +20,9 @@ import {
 } from "lucide-react";
 import { commands } from "@/lib/utils/tauri";
 import posthog from "posthog-js";
+import { dismissCalendarNudge } from "@/lib/calendar-nudge";
+import { useGT } from "gt-react";
+
 
 interface IcsCalendarEntry {
   name: string;
@@ -41,6 +44,8 @@ interface CalendarEventItem {
 }
 
 export function IcsCalendarCard() {
+
+  const ui = useGT();
   const [entries, setEntries] = useState<IcsCalendarEntry[]>([]);
   const [newUrl, setNewUrl] = useState("");
   const [newName, setNewName] = useState("");
@@ -98,12 +103,14 @@ export function IcsCalendarCard() {
   };
 
   const handleRemove = async (index: number) => {
+    await dismissCalendarNudge().catch((error) => console.error("calendar nudge: disconnect suppression could not be saved", error));
     const updated = entries.filter((_, i) => i !== index);
     await saveEntries(updated);
     posthog.capture("ics_calendar_url_removed");
   };
 
   const handleToggle = async (index: number, enabled: boolean) => {
+    if (!enabled) await dismissCalendarNudge().catch((error) => console.error("calendar nudge: disconnect suppression could not be saved", error));
     const updated = entries.map((e, i) =>
       i === index ? { ...e, enabled } : e
     );
@@ -156,11 +163,11 @@ export function IcsCalendarCard() {
               </h3>
               <span className="px-2 py-0.5 text-xs font-medium bg-muted text-muted-foreground rounded-full inline-flex items-center gap-1">
                 <Link2 className="h-2.5 w-2.5" />
-                subscription
+                Subscription
               </span>
               {entries.length > 0 && (
                 <span className="px-2 py-0.5 text-xs font-medium bg-foreground text-background rounded-full">
-                  connected
+                  Connected
                 </span>
               )}
             </div>
@@ -217,7 +224,7 @@ export function IcsCalendarCard() {
                   className="text-xs h-7 flex-1"
                 />
                 <Input
-                  placeholder="Name (optional)"
+                  placeholder={ui("Name (optional)")}
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
                   className="text-xs h-7 w-32"
@@ -248,7 +255,7 @@ export function IcsCalendarCard() {
           <div className="px-4 pb-3 pt-1 border-t border-border">
             <div className="flex items-center justify-between mt-2 mb-2">
               <span className="text-xs font-medium text-muted-foreground">
-                upcoming events (next 8h)
+                Upcoming events (next 8h)
               </span>
               <Button
                 variant="ghost"
@@ -266,10 +273,10 @@ export function IcsCalendarCard() {
             </div>
 
             {isLoadingEvents && upcomingEvents.length === 0 ? (
-              <p className="text-xs text-muted-foreground">loading...</p>
+              <p className="text-xs text-muted-foreground">Loading...</p>
             ) : upcomingEvents.length === 0 ? (
               <p className="text-xs text-muted-foreground">
-                no upcoming events in the next 8 hours
+                No upcoming events in the next 8 hours
               </p>
             ) : (
               <div className="space-y-1.5">
@@ -333,11 +340,11 @@ export function IcsCalendarCard() {
           <div className="flex items-center gap-3 text-xs text-muted-foreground">
             <span>
               {enabledCount > 0
-                ? `${enabledCount} feed${enabledCount !== 1 ? "s" : ""} active, polls every 10m`
-                : "Paste an ICS/webcal URL to subscribe to a calendar feed"}
+                ? ui("{value1, plural, one {# feed} other {# feeds}} active, polls every 10m", { value1: enabledCount })
+                : ui("Paste an ICS/webcal URL to subscribe to a calendar feed")}
             </span>
             <span className="ml-auto">
-              {entries.length > 0 ? "● connected" : "○ not connected"}
+              {entries.length > 0 ? ui("● connected") : ui("○ not connected")}
             </span>
           </div>
         </div>

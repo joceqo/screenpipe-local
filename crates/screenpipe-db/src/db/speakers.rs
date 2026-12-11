@@ -51,6 +51,104 @@ fn classify_speaker_candidates(candidates: Vec<SpeakerMatchCandidate>) -> Speake
     SpeakerEmbeddingMatch::Matched(best)
 }
 
+/// Decode and validate a 512-dim f32 centroid blob (finite values, non-zero norm).
+fn parse_valid_centroid(blob: &[u8]) -> Option<Vec<f32>> {
+    const EXPECTED_BYTES: usize = 512 * 4;
+    if blob.len() != EXPECTED_BYTES {
+        warn!(
+            "ignoring centroid with unexpected byte length {} (expected {})",
+            blob.len(),
+            EXPECTED_BYTES
+        );
+        return None;
+    }
+    let vec: Vec<f32> = blob
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let norm_sq: f64 = vec.iter().try_fold(0.0f64, |acc, &v| {
+        v.is_finite().then_some(acc + (v as f64) * (v as f64))
+    })?;
+    let norm = norm_sq.sqrt();
+    if !norm.is_finite() || norm <= 1e-6 {
+        return None;
+    }
+    Some(vec.into_iter().map(|v| (v as f64 / norm) as f32).collect())
+}
+
+/// Blend `from_speaker`'s voice centroid and sample count into `to_speaker`
+/// during an explicit, permanent `merge_speakers` call.
+///
+/// Validates both vectors (rejecting NaN/Inf/zero-norm blobs), L2-normalizes
+/// the blended centroid, and falls back safely if opposing vectors cancel to
+/// near-zero norm. Kept out of undoable `reassign_speaker` paths so
+/// `undo_speaker_reassign` cannot leave a mutated target centroid behind.
+async fn merge_speaker_centroids(
+    conn: &mut sqlx::SqliteConnection,
+    from_speaker: i64,
+    to_speaker: i64,
+) -> Result<(), SqlxError> {
+    if from_speaker == to_speaker {
+        return Ok(());
+    }
+    const MAX_EFFECTIVE_COUNT: i64 = 50;
+
+    let from_row: Option<(Option<Vec<u8>>, i64)> =
+        sqlx::query_as("SELECT centroid, COALESCE(embedding_count, 0) FROM speakers WHERE id = ?1")
+            .bind(from_speaker)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((Some(from_blob), from_count)) = from_row else {
+        return Ok(());
+    };
+    let Some(from_vec) = parse_valid_centroid(&from_blob) else {
+        return Ok(());
+    };
+
+    let to_row: Option<(Option<Vec<u8>>, i64)> =
+        sqlx::query_as("SELECT centroid, COALESCE(embedding_count, 0) FROM speakers WHERE id = ?1")
+            .bind(to_speaker)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((to_blob_opt, to_count)) = to_row else {
+        return Ok(());
+    };
+
+    let from_n = from_count.max(1);
+    let to_valid = to_blob_opt.as_deref().and_then(parse_valid_centroid);
+
+    let (merged, merged_count) = match to_valid {
+        Some(to_vec) => {
+            let to_w = to_count.clamp(1, MAX_EFFECTIVE_COUNT) as f64;
+            let from_w = from_n.clamp(1, MAX_EFFECTIVE_COUNT) as f64;
+            let denom = to_w + from_w;
+            let raw: Vec<f64> = to_vec
+                .iter()
+                .zip(from_vec.iter())
+                .map(|(&t, &f)| (t as f64 * to_w + f as f64 * from_w) / denom)
+                .collect();
+            let norm = raw.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if !norm.is_finite() || norm <= 1e-6 {
+                // Opposing vectors canceled out; keep the existing valid target centroid.
+                return Ok(());
+            }
+            let normalized: Vec<f32> = raw.into_iter().map(|v| (v / norm) as f32).collect();
+            (normalized, to_count.saturating_add(from_n))
+        }
+        // Adopting into a missing or malformed target centroid: reset stale target count.
+        None => (from_vec, from_n),
+    };
+
+    let bytes: &[u8] = merged.as_bytes();
+    sqlx::query("UPDATE speakers SET centroid = vec_f32(?1), embedding_count = ?2 WHERE id = ?3")
+        .bind(bytes)
+        .bind(merged_count)
+        .bind(to_speaker)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Point every reference to `from_speaker` at `to_speaker`.
 /// Returns how many `audio_transcriptions` rows moved.
 async fn repoint_speaker_refs(
@@ -363,7 +461,7 @@ impl DatabaseManager {
                     .zip(embedding.iter())
                     .map(|(o, e)| (o * effective_n + e) / (effective_n + 1.0))
                     .collect();
-                (new, count + 1)
+                (new, count.saturating_add(1))
             }
             _ => {
                 // First embedding — centroid IS the embedding
@@ -482,29 +580,48 @@ impl DatabaseManager {
         Ok(rows)
     }
 
-    /// Get the dominant unnamed speaker on input devices.
-    /// Returns the speaker_id with the most transcriptions on input that has no name set.
-    /// Requires at least `min_count` transcriptions to be considered reliable.
+    /// Bootstrap a user name only from one recent, input-only voice outside meetings.
+    /// Count independent chunks with useful speech, not repeated live transcript rows.
+    /// Other input identities (including named ones) and any output observation make
+    /// ownership ambiguous. Abstain instead of repeatedly naming each new cluster.
     pub async fn get_dominant_unnamed_input_speaker(
         &self,
         min_count: i32,
     ) -> Result<Option<i64>, SqlxError> {
+        let since = chrono::Utc::now() - chrono::Duration::days(7);
         let result = sqlx::query_scalar::<_, i64>(
             r#"
+            WITH recent_input AS (
+                SELECT speaker_id, audio_chunk_id, timestamp, transcription_engine,
+                       start_time, end_time
+                FROM audio_transcriptions
+                WHERE is_input_device = 1 AND speaker_id IS NOT NULL
+                  AND timestamp >= ?2
+            )
             SELECT at.speaker_id
-            FROM audio_transcriptions at
+            FROM recent_input at
             INNER JOIN speakers s ON at.speaker_id = s.id
-            WHERE at.is_input_device = 1
-                AND at.speaker_id IS NOT NULL
-                AND (s.name IS NULL OR s.name = '')
-                AND (s.hallucination IS NULL OR s.hallucination = 0)
+            WHERE (s.name IS NULL OR s.name = '')
+              AND COALESCE(s.hallucination, 0) = 0
+              AND (SELECT COUNT(DISTINCT speaker_id) FROM recent_input) = 1
+              AND at.transcription_engine != 'live'
+              AND at.end_time - at.start_time >= 2.0
+              AND NOT EXISTS (
+                  SELECT 1 FROM audio_transcriptions remote
+                  WHERE remote.speaker_id = at.speaker_id AND remote.is_input_device = 0
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM meetings m
+                  WHERE julianday(at.timestamp) >= julianday(m.meeting_start)
+                    AND julianday(at.timestamp) <= julianday(COALESCE(m.meeting_end, 'now'))
+              )
             GROUP BY at.speaker_id
-            HAVING COUNT(*) >= ?1
-            ORDER BY COUNT(*) DESC
+            HAVING COUNT(DISTINCT at.audio_chunk_id) >= ?1
             LIMIT 1
             "#,
         )
-        .bind(min_count)
+        .bind(min_count.max(1))
+        .bind(since)
         .fetch_optional(&self.pool)
         .await?;
 
@@ -660,8 +777,9 @@ impl DatabaseManager {
         let mut tx = self.begin_immediate_with_retry().await?;
 
         // Move every reference — meeting segments and diarization rows too,
-        // not just transcriptions and embeddings — then retire the row only
-        // once nothing points at it.
+        // not just transcriptions and embeddings — blend the voice centroid,
+        // then retire the row only once nothing points at it.
+        merge_speaker_centroids(tx.conn(), speaker_to_merge_id, speaker_to_keep_id).await?;
         repoint_speaker_refs(tx.conn(), speaker_to_merge_id, speaker_to_keep_id).await?;
         delete_speaker_if_unreferenced(tx.conn(), speaker_to_merge_id).await?;
 
@@ -986,19 +1104,73 @@ impl DatabaseManager {
         Ok(())
     }
 
-    /// Update the speaker_id for all transcriptions in an audio chunk
+    /// Apply a single-voice backfill without replacing existing turn identities.
+    /// A chunk can contain several live speakers or provider reconnects. Their
+    /// scoped labels are negative evidence against stamping the whole chunk with
+    /// one voice, even when the audio model finds a dominant speaker.
     pub async fn update_transcriptions_speaker(
         &self,
         audio_chunk_id: i64,
         new_speaker_id: i64,
     ) -> Result<u64, sqlx::Error> {
         let mut tx = self.begin_immediate_with_retry().await?;
-        let result =
-            sqlx::query("UPDATE audio_transcriptions SET speaker_id = ? WHERE audio_chunk_id = ?")
-                .bind(new_speaker_id)
-                .bind(audio_chunk_id)
-                .execute(&mut **tx.conn())
-                .await?;
+        let result = sqlx::query(
+            r#"
+            WITH chunk_rows AS (
+                SELECT * FROM audio_transcriptions WHERE audio_chunk_id = ?1
+            ), live_evidence AS (
+                SELECT m.meeting_id, m.stream_id, m.device_name, m.device_type, m.speaker_id,
+                       COALESCE(m.session_speaker_id, m.speaker_name) AS identity
+                FROM chunk_rows a
+                JOIN meeting_transcript_segments m
+                  ON julianday(m.captured_at) = julianday(a.timestamp)
+                 AND m.device_name = a.device
+                 AND m.device_type = CASE WHEN a.is_input_device = 1 THEN 'input' ELSE 'output' END
+                 AND m.transcript = a.transcription
+                WHERE a.transcription_engine = 'live'
+            ), live_identities AS (
+                SELECT DISTINCT meeting_id, stream_id, device_name, device_type, identity
+                FROM live_evidence
+            )
+            UPDATE audio_transcriptions SET speaker_id = ?2
+            WHERE audio_chunk_id = ?1 AND speaker_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM chunk_rows WHERE speaker_id IS NOT NULL AND speaker_id != ?2
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM diarization_segments
+                  WHERE audio_chunk_id = ?1 AND (overlap = 1 OR speaker_id != ?2)
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM diarization_segments WHERE audio_chunk_id = ?1
+                  GROUP BY diarization_run_id HAVING COUNT(DISTINCT provider_speaker_label) > 1
+              )
+              AND (
+                  NOT EXISTS (SELECT 1 FROM chunk_rows WHERE transcription_engine = 'live')
+                  OR (
+                      (SELECT COUNT(*) FROM live_identities) = 1
+                      AND NOT EXISTS (
+                          SELECT 1 FROM live_evidence
+                          WHERE identity IS NULL OR TRIM(identity) = '' OR speaker_id != ?2
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM chunk_rows a WHERE a.transcription_engine = 'live'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM meeting_transcript_segments m
+                              WHERE julianday(m.captured_at) = julianday(a.timestamp)
+                                AND m.device_name = a.device
+                                AND m.device_type = CASE WHEN a.is_input_device = 1 THEN 'input' ELSE 'output' END
+                                AND m.transcript = a.transcription
+                          )
+                      )
+                  )
+              )
+            "#,
+        )
+        .bind(audio_chunk_id)
+        .bind(new_speaker_id)
+        .execute(&mut **tx.conn())
+        .await?;
         let rows_affected = result.rows_affected();
         tx.commit().await?;
         Ok(rows_affected)
@@ -1280,18 +1452,21 @@ impl DatabaseManager {
             // Meeting view keeps showing the old speaker after a rename. Runs
             // for every scope: a segment still awaiting reconciliation has no
             // speaker_id for the identity path to have moved.
-            let unsynced_segments: Vec<(i64, Option<i64>)> = sqlx::query_as(
-                "SELECT mts.id, mts.speaker_id FROM meeting_transcript_segments mts \
-                 JOIN audio_transcriptions at ON at.audio_chunk_id = ?1 \
+            let segments = self.logical_table("meeting_transcript_segments");
+            let transcriptions = self.logical_table("audio_transcriptions");
+            let unsynced_segments: Vec<(i64, Option<i64>)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT mts.id, mts.speaker_id FROM {segments} mts \
+                 JOIN {transcriptions} at ON at.audio_chunk_id = ?1 \
                    AND at.transcription = mts.transcript \
                    AND ABS(julianday(at.timestamp) - julianday(mts.captured_at)) \
                        <= 2.0 / 86400.0 \
-                 WHERE mts.speaker_id IS NULL OR mts.speaker_id <> ?2",
-            )
-            .bind(audio_chunk_id)
-            .bind(target_speaker_id)
-            .fetch_all(&mut **tx.conn())
-            .await?;
+                 WHERE mts.speaker_id IS NULL OR mts.speaker_id <> ?2"
+                )))
+                .bind(audio_chunk_id)
+                .bind(target_speaker_id)
+                .fetch_all(&mut **tx.conn())
+                .await?;
             for (segment_id, previous) in &unsynced_segments {
                 if let Some(previous) = previous {
                     outcome

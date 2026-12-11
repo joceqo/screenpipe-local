@@ -10,6 +10,7 @@ import {
   extractImageDataUrlsFromMarkdown,
   extractPipePromptBody,
   mergeMeetingAudioChunks,
+  renderMeetingTranscript,
   type MeetingAudioChunk,
   type MeetingContext,
 } from "./meeting-context";
@@ -32,16 +33,17 @@ describe("meeting summary pipe prompt", () => {
     ).toBeUndefined();
   });
 
-  it("uses bounded existing frames and forbids routine media export", () => {
+  it("uses existing text evidence and forbids retired media calls and routine export", () => {
     const prompt = buildMeetingSummarizeInstructions(42);
 
-    expect(prompt).toContain("up to 4 representative frame_id values");
-    expect(prompt).toContain("GET /frames/<frame_id>");
+    expect(prompt).not.toContain("GET /frames/<frame_id>");
     expect(prompt).toContain("NEVER call POST /export");
     expect(prompt).toContain('starting on a line with exactly "## Summary"');
     expect(prompt).toContain("the meeting UI streams this section");
     expect(prompt).not.toContain("export the meeting");
     expect(prompt).not.toContain("ffmpeg-sample");
+    expect(prompt).not.toContain("gemma4");
+    expect(prompt).toContain("model has been retired");
   });
 });
 
@@ -210,5 +212,31 @@ describe("mergeMeetingAudioChunks", () => {
     const merged = mergeMeetingAudioChunks([first, second], [], 100);
 
     expect(merged).toHaveLength(2);
+  });
+});
+
+describe("renderMeetingTranscript speaker labels", () => {
+  it("keeps per-stream provider labels apart for mic and meeting audio", () => {
+    const remote = chunk({ speakerName: "speaker 1", source: "live", transcription: "remote turn", timestamp: "2026-06-04T15:00:00Z" });
+    const local = chunk({ audioChunkId: 2, speakerName: "speaker 1", source: "live", deviceType: "input", isInput: true, transcription: "local turn", timestamp: "2026-06-04T15:00:03Z" });
+    const named = chunk({ audioChunkId: 3, speakerName: "Alice", source: "live", deviceType: "input", isInput: true, transcription: "named turn", timestamp: "2026-06-04T15:00:30Z" });
+
+    const lines = renderMeetingTranscript([remote, local, named]).split("\n");
+
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toContain("[Meeting audio · speaker 1] remote turn");
+    expect(lines[1]).toContain("[Microphone · speaker 1] local turn");
+    expect(lines[2]).toContain("[Alice] named turn");
+  });
+});
+
+describe("cross-device speech preservation", () => {
+  it.each([
+    ["Do not send the revised proposal on Tuesday.", "Send the revised proposal on Tuesday."],
+    ["The approved budget is twenty thousand dollars.", "The approved budget is twenty thousand dollars."],
+  ])("keeps both speakers after reopening: %s / %s", (remote, local) => {
+    const output = chunk({ transcription: remote, timestamp: "2026-06-04T15:00:00Z" });
+    const input = chunk({ audioChunkId: 2, isInput: true, deviceType: "input", transcription: local, timestamp: "2026-06-04T15:00:03Z" });
+    expect(mergeMeetingAudioChunks([output, input], [], 100)).toEqual([output, input]);
   });
 });

@@ -74,6 +74,9 @@ pub struct HdRecorderConfig {
     pub ignore_incognito_windows: bool,
     /// Let the incognito detector use browser-native APIs (macOS Automation).
     pub enhanced_incognito_detection: bool,
+    /// Stored snapshot width from `videoQuality` (0 = native). Bounds the HD
+    /// stream; independent of the OCR capture width.
+    pub snapshot_max_width: u32,
 }
 
 /// Per-monitor HD recorder loop. Idles until an HD session is active, then
@@ -279,6 +282,7 @@ mod macos {
             match tokio::time::timeout(write_timeout, writer.write_all(jpeg)).await {
                 Ok(result) => result?,
                 Err(_) => {
+                    screenpipe_core::health_diagnostics::media_stall();
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "hd ffmpeg stdin write timed out",
@@ -316,9 +320,12 @@ mod macos {
             &config.ignored_urls,
             &config.included_urls,
         );
-        if url_policy.is_active() {
+        if url_policy.is_active()
+            || !config.ignored_windows.is_empty()
+            || !config.included_windows.is_empty()
+        {
             info!(
-                "hd recorder disabled for monitor {monitor_id}: URL filters require per-frame tab verification"
+                "hd recorder disabled for monitor {monitor_id}: privacy filters require per-frame window/tab verification"
             );
             return;
         }
@@ -394,9 +401,12 @@ mod macos {
         // starts the stream, so run it on a blocking thread.
         let hd = {
             let m = monitor.clone();
-            tokio::task::spawn_blocking(move || m.start_hd_capture(fps, &excluded))
-                .await
-                .context("hd capture spawn_blocking join")??
+            let snapshot_max_width = config.snapshot_max_width;
+            tokio::task::spawn_blocking(move || {
+                m.start_hd_capture(fps, &excluded, snapshot_max_width)
+            })
+            .await
+            .context("hd capture spawn_blocking join")??
         };
         let actual_fps = hd.fps.max(1);
         let (hd_w, hd_h) = (hd.width, hd.height);
@@ -470,7 +480,10 @@ mod macos {
         ));
         let file_str = file.to_string_lossy().to_string();
 
-        let mut ffmpeg = start_hd_ffmpeg(&file, actual_fps)?;
+        let operation = screenpipe_core::health_diagnostics::MediaOperation::start("hd");
+        let mut ffmpeg = start_hd_ffmpeg(&file, actual_fps).inspect_err(|error| {
+            operation.finish::<(), _>(&Err(error));
+        })?;
         let mut stdin = ffmpeg.stdin.take().context("hd ffmpeg stdin missing")?;
         // Queue the chunk row concurrently. Neither SQLite admission nor its
         // completion is awaited by the media writer.
@@ -601,6 +614,7 @@ mod macos {
                 write_failed = true;
             }
             Err(_) => {
+                screenpipe_core::health_diagnostics::media_stall();
                 warn!("hd recorder: ffmpeg finalize timed out on monitor {monitor_id}");
                 write_failed = true;
                 let _ = ffmpeg.kill().await;
@@ -608,6 +622,12 @@ mod macos {
             }
             Ok(Ok(_)) => {}
         }
+        operation.finish(&if write_failed {
+            Err("HD encoder failed; inspect encoder log")
+        } else {
+            Ok(())
+        });
+        drop(operation);
         drop(stream);
 
         spawn_hd_index_persist(

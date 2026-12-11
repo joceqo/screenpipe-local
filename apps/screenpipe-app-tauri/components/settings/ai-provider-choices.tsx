@@ -9,10 +9,14 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 import type { AcpAdapterInfo } from "@/lib/utils/preset-appearance";
+import { isGeminiPreset, type AIProviderChoice } from "@/lib/utils/gemini-preset";
 import type { AIPreset } from "@/lib/utils/tauri";
+import { useGT } from "gt-react";
+
 
 export interface AIProviderCardProps {
   type:
+    | "gemini"
     | "openai"
     | "openai-chatgpt"
     | "native-ollama"
@@ -42,6 +46,7 @@ export function AIProviderCard({
   warningText,
   imageClassName,
 }: AIProviderCardProps) {
+
   return (
     <Card
       onClick={disabled ? undefined : onClick}
@@ -87,18 +92,20 @@ export function AIProviderCard({
 
 interface AIProviderChoicesProps {
   selectedProvider?: AIPreset["provider"];
+  selectedUrl?: string;
   selectedAcpAgentId?: string | null;
   showScreenpipeCloud: boolean;
   screenpipeDisabled: boolean;
   acpEnabled: boolean;
   primaryAcpAdapters: readonly AcpAdapterInfo[];
   customAcpAdapter?: AcpAdapterInfo;
-  onSelectProvider: (provider: AIPreset["provider"]) => void;
+  onSelectProvider: (provider: AIProviderChoice) => void;
   onSelectAcpAgent: (id: string) => void;
 }
 
 export function AIProviderChoices({
   selectedProvider,
+  selectedUrl,
   selectedAcpAgentId,
   showScreenpipeCloud,
   screenpipeDisabled,
@@ -108,6 +115,9 @@ export function AIProviderChoices({
   onSelectProvider,
   onSelectAcpAgent,
 }: AIProviderChoicesProps) {
+
+  const ui = useGT();
+  const geminiSelected = isGeminiPreset({ provider: selectedProvider, url: selectedUrl });
   const advancedSelected =
     selectedProvider === "custom" ||
     selectedProvider === "openai-chatgpt" ||
@@ -126,8 +136,8 @@ export function AIProviderChoices({
         {showScreenpipeCloud && (
           <AIProviderCard
             type="screenpipe-cloud"
-            title="screenpipe"
-            description="Use screenpipe's AI. Included with your plan."
+            title={ui("Screenpipe")}
+            description={ui("Use screenpipe's AI. Included with your plan.")}
             imageSrc="/images/screenpipe.png"
             selected={selectedProvider === "screenpipe-cloud"}
             onClick={() => onSelectProvider("screenpipe-cloud")}
@@ -142,7 +152,7 @@ export function AIProviderChoices({
               key={adapter.id}
               type="acp"
               title={adapter.name}
-              description={`Let ${adapter.name} handle tasks for you.`}
+              description={ui("Let {value1} handle tasks for you.", { value1: adapter.name })}
               imageSrc={adapter.imageSrc}
               imageClassName={adapter.invertInDark ? "dark:invert" : undefined}
               selected={
@@ -156,7 +166,7 @@ export function AIProviderChoices({
 
       <button
         type="button"
-        aria-label="advanced"
+        aria-label={ui("Advanced")}
         className="flex items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground"
         onClick={() => setShowAdvanced((current) => !current)}
         aria-expanded={showAdvanced}
@@ -166,18 +176,18 @@ export function AIProviderChoices({
         ) : (
           <ChevronRight className="size-4" />
         )}
-        <span>advanced</span>
+        <span>Advanced</span>
       </button>
 
       {showAdvanced && (
         <div className="space-y-3">
           <div className="space-y-2">
-            <p className="text-sm font-medium">use a model directly</p>
+            <p className="text-sm font-medium">Use a model directly</p>
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
               <AIProviderCard
                 type="openai-chatgpt"
-                title="ChatGPT"
-                description="Sign in with your ChatGPT subscription."
+                title={ui("ChatGPT")}
+                description={ui("Sign in with your ChatGPT subscription.")}
                 imageSrc="/images/openai.png"
                 selected={selectedProvider === "openai-chatgpt"}
                 onClick={() => onSelectProvider("openai-chatgpt")}
@@ -185,17 +195,26 @@ export function AIProviderChoices({
 
               <AIProviderCard
                 type="anthropic"
-                title="Claude API"
-                description="Use Claude models with an Anthropic API key."
+                title={ui("Claude API")}
+                description={ui("Use Claude models with an Anthropic API key.")}
                 imageSrc="/images/claude-ai.svg"
                 selected={selectedProvider === "anthropic"}
                 onClick={() => onSelectProvider("anthropic")}
               />
 
               <AIProviderCard
+                type="gemini"
+                title={ui("Gemini")}
+                description={ui("Use Gemini models with a Google AI Studio API key.")}
+                imageSrc="/images/gemini.svg"
+                selected={geminiSelected}
+                onClick={() => onSelectProvider("gemini")}
+              />
+
+              <AIProviderCard
                 type="native-ollama"
-                title="Ollama"
-                description="Use AI models running on this computer."
+                title={ui("Ollama")}
+                description={ui("Use AI models running on this computer.")}
                 imageSrc="/images/ollama.png"
                 selected={selectedProvider === "native-ollama"}
                 onClick={() => onSelectProvider("native-ollama")}
@@ -203,10 +222,10 @@ export function AIProviderChoices({
 
               <AIProviderCard
                 type="custom"
-                title="Use an API key"
-                description="Connect another AI service."
+                title={ui("Use an API key")}
+                description={ui("Connect another AI service.")}
                 imageSrc="/images/custom.png"
-                selected={selectedProvider === "custom"}
+                selected={selectedProvider === "custom" && !geminiSelected}
                 onClick={() => onSelectProvider("custom")}
               />
             </div>
@@ -214,11 +233,11 @@ export function AIProviderChoices({
 
           {acpEnabled && customAcpAdapter && (
             <div className="space-y-2">
-              <p className="text-sm font-medium">connect another agent</p>
+              <p className="text-sm font-medium">Connect another agent</p>
               <AIProviderCard
                 type="acp"
-                title="Use a command"
-                description="Connect another coding agent."
+                title={ui("Use a command")}
+                description={ui("Connect another coding agent.")}
                 imageSrc={customAcpAdapter.imageSrc}
                 imageClassName={
                   customAcpAdapter.invertInDark ? "dark:invert" : undefined

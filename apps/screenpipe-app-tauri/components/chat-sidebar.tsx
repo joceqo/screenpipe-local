@@ -30,19 +30,18 @@
  * survives app restart. Delete removes the file.
  */
 
+import { isLocalWorkflowTask } from "@/lib/workflows/task-names";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import { useInterval } from "@/lib/hooks/use-interval";
 import { useTauriEvent } from "@/lib/hooks/use-tauri-event";
 import {
-  Pin,
   Archive,
   Undo2,
   Trash2,
   AlertCircle,
   ChevronDown,
   ChevronRight,
-  MessageSquare,
   MoreVertical,
   Pencil,
   FolderOpen,
@@ -52,6 +51,7 @@ import {
   GitBranch,
   LockKeyhole,
 } from "lucide-react";
+import { ChatActionMenuItems, CHAT_MENU_CLASS, handleChatMenuShortcut } from "@/components/chat/chat-action-menu";
 import { usePlatform } from "@/lib/hooks/use-platform";
 import { emit, listen } from "@tauri-apps/api/event";
 import { cn } from "@/lib/utils";
@@ -80,11 +80,8 @@ import { isInjectedTitle } from "@/lib/chat-utils";
 import { createConversationBranch } from "@/lib/chat/branch-conversation";
 import { showChatArchiveUndoToast } from "@/components/chat/archive-undo-toast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   DropdownMenu,
-  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
@@ -99,7 +96,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import {
   ContextMenu,
-  ContextMenuCheckboxItem,
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuLabel,
@@ -138,15 +134,12 @@ import {
   pipeConversationDeletionKey,
   pipeExecutionConversationId,
   pipeExecutionDeletionKey,
+  pipeExecutionUsesExistingChat,
   shouldReloadPipeExecutionHistory,
   uniquePipeExecutionConversations,
 } from "@/lib/pipe-execution-status";
 import { parsePipeSessionId } from "@/lib/events/types";
 import type { ChatConversation } from "@/lib/hooks/use-settings";
-import {
-  startExternalChatSync,
-  type ExternalChatSyncController,
-} from "@/lib/chat/external-chat-sync";
 import type {
   ExternalChatSource,
   ExternalChatTurnState,
@@ -171,68 +164,24 @@ import {
   type SidebarRecentsSection,
   validateSidebarGroupName,
 } from "@/lib/utils/chat-sidebar-grouping";
+import { formatUiCompactAge as formatCompactAge } from "@/lib/i18n/format";
+import { useGT } from "gt-react";
+import { useUiLocale as useLocale } from "@/lib/i18n/provider";
+
 
 /** Max top-level rows shown in recents. Pipes use the authoritative inventory. */
 const SIDEBAR_CAP = 8;
 export const CHAT_SIDEBAR_HYDRATION_OPTIONS = {
   limit: CHAT_HISTORY_INITIAL_LIMIT,
   includeHidden: true,
+  excludeImportedRecents: true,
 } as const;
 const PIPE_RUNS_PER_GROUP = 10;
 const DELETED_PIPE_EXECUTIONS_KEY = "screenpipe:deleted-pipe-executions";
-const RECENTS_SOURCE_FILTER_KEY = "screenpipe:recents-hidden-sources";
-const RECENTS_LAYOUT_KEY = "screenpipe:recents-layout";
 const RECENTS_SORT_KEY = "screenpipe:recents-sort";
 
-type RecentSource = "screenpipe" | ExternalChatSource;
-type RecentLayout = "source" | "list";
 type RecentSort = "priority" | "updated";
-const RECENT_SOURCE_OPTIONS: Array<{ source: RecentSource; label: string }> = [
-  { source: "screenpipe", label: "screenpipe" },
-  { source: "codex", label: "Codex" },
-  { source: "claude-code", label: "Claude" },
-];
-const RECENT_SOURCE_ICONS: Record<RecentSource, string> = {
-  screenpipe: "/images/screenpipe.png",
-  codex: "/images/codex.svg",
-  "claude-code": "/images/claude-ai.svg",
-};
-const RECENT_SOURCE_SHORTCUTS = {
-  screenpipe: "s",
-  codex: "c",
-  "claude-code": "l",
-} as const satisfies Record<RecentSource, string>;
-const RECENTS_MENU_SHORTCUT_KEYS = ["s", "c", "l", "b", "i", "p", "u"] as const;
-
-function recentSource(session: SessionRecord): RecentSource {
-  return session.importedFrom?.source ?? "screenpipe";
-}
-
-export function visibleRecentSourceOptions(): typeof RECENT_SOURCE_OPTIONS {
-  return RECENT_SOURCE_OPTIONS;
-}
-
-export function RecentsSourceFilterLabel({
-  source,
-  label,
-}: {
-  source: RecentSource;
-  label: string;
-}) {
-  return (
-    <span className="flex min-w-0 flex-1 items-center gap-2">
-      <Image
-        src={RECENT_SOURCE_ICONS[source]}
-        alt=""
-        width={16}
-        height={16}
-        className="h-4 w-4 shrink-0 rounded-sm object-contain"
-        unoptimized
-      />
-      <span className="truncate">{label}</span>
-    </span>
-  );
-}
+const RECENTS_MENU_SHORTCUT_KEYS = ["p", "u"] as const;
 
 export function isMachineOnlyImportedConversation(
   session: Pick<SessionRecord, "importedFrom" | "title" | "titleSource">,
@@ -242,13 +191,6 @@ export function isMachineOnlyImportedConversation(
     && session.titleSource !== "user"
     && isInjectedTitle(session.title),
   );
-}
-
-export function filterRecentsBySource(
-  sessions: SessionRecord[],
-  hiddenSources: ReadonlySet<RecentSource>,
-): SessionRecord[] {
-  return sessions.filter((session) => !hiddenSources.has(recentSource(session)));
 }
 
 export function sortRecents(
@@ -274,48 +216,11 @@ export function sortRecents(
   );
 }
 
-function readRecentLayout(): RecentLayout {
-  try {
-    return localStorage.getItem(RECENTS_LAYOUT_KEY) === "source" ? "source" : "list";
-  } catch {
-    return "list";
-  }
-}
-
 function readRecentSort(): RecentSort {
   try {
     return localStorage.getItem(RECENTS_SORT_KEY) === "updated" ? "updated" : "priority";
   } catch {
     return "priority";
-  }
-}
-
-export function hiddenRecentSourcesFromStoredValue(
-  stored: string | null,
-): Set<RecentSource> {
-  if (stored === null) return new Set();
-
-  try {
-    const parsed = JSON.parse(stored);
-    return new Set(
-      Array.isArray(parsed)
-        ? parsed.filter((source): source is RecentSource =>
-            source === "screenpipe" || source === "codex" || source === "claude-code",
-          )
-        : [],
-    );
-  } catch {
-    return new Set();
-  }
-}
-
-function readHiddenRecentSources(): Set<RecentSource> {
-  try {
-    return hiddenRecentSourcesFromStoredValue(
-      localStorage.getItem(RECENTS_SOURCE_FILTER_KEY),
-    );
-  } catch {
-    return hiddenRecentSourcesFromStoredValue(null);
   }
 }
 
@@ -382,6 +287,7 @@ function readCollapsedPref(key: string, defaultValue = false): boolean {
 }
 
 function useCollapsedPref(key: string, defaultValue = false) {
+
   const [collapsed, setCollapsedRaw] = useState<boolean>(() => readCollapsedPref(key, defaultValue));
   const setCollapsed = useCallback((v: boolean) => {
     setCollapsedRaw(v);
@@ -400,6 +306,7 @@ function useVisibleChatSections(): {
   pipes: SessionRecord[];
   archived: SessionRecord[];
 } {
+
   const sessions = useOrderedSessions();
 
   return useMemo(() => {
@@ -442,6 +349,7 @@ function useVisibleChatSections(): {
  * only mirrors the snapshot rust pushes via `pi-queue-changed`.
  */
 function useQueueDepths(): Map<string, number> {
+
   const [depths, setDepths] = useState<Map<string, number>>(() => new Map());
   useTauriEvent<{ sessionId?: string; session_id?: string; queued?: { id: string }[] }>(
     "pi-queue-changed",
@@ -472,6 +380,8 @@ export function ChatSidebar({
   onViewAll,
   allowedConversationId,
 }: ChatSidebarProps) {
+
+  const ui = useGT();
   const conversationRestrictionActive = allowedConversationId !== undefined;
   const currentId = useChatStore(selectDisplayedChatId);
   // Reactive group key for the current session — re-evaluates when the
@@ -689,80 +599,24 @@ export function ChatSidebar({
     };
   }, [actions]);
 
-  // Local Codex and Claude histories are part of the chat index, not a
-  // separate import workflow. Watch their native transcripts while the app is
-  // open; a bounded focus reconciliation recovers any events the OS dropped.
+  // Legacy imports don't consume the bounded sidebar hydration window.
   useEffect(() => {
     let cancelled = false;
-    let controller: ExternalChatSyncController | null = null;
-    const hydrate = async () => {
-      // Each item crosses the Tauri filesystem boundary. Keep this bounded:
-      // large imported histories can contain tens of thousands of chat files.
-      const metas = await listConversations(CHAT_SIDEBAR_HYDRATION_OPTIONS);
-      if (!cancelled) actions.hydrateFromDisk(metas.map(sessionRecordFromMeta));
-    };
-    const start = async () => {
-      try {
-        const nextController = await startExternalChatSync();
-        if (cancelled) {
-          nextController.stop();
-          return;
-        }
-        controller = nextController;
-        await hydrate();
-      } catch (error) {
-        console.warn("[chat-sidebar] external chat sync failed", error);
-      }
-    };
-    void start();
-    const onFocus = () => {
-      if (!controller) return;
-      void controller.syncNow()
-        .then((reconciled) => reconciled ? hydrate() : undefined)
-        .catch((error) => {
-          console.warn("[chat-sidebar] external chat reconciliation failed", error);
-        });
-    };
-    window.addEventListener("focus", onFocus);
-    return () => {
-      cancelled = true;
-      controller?.stop();
-      window.removeEventListener("focus", onFocus);
-    };
+    void listConversations(CHAT_SIDEBAR_HYDRATION_OPTIONS).then(async (metas) => {
+      if (cancelled) return;
+      // Keep View all available when imported copies are the only saved chats.
+      const sidebarMetas = metas.length > 0 ? metas : await listConversations({ limit: 1 });
+      if (!cancelled) actions.hydrateFromDisk(sidebarMetas.map(sessionRecordFromMeta));
+    }).catch((error) => console.warn("[chat-sidebar] saved chat hydration failed", error));
+    return () => { cancelled = true; };
   }, [actions]);
 
   const { pinned, recents, pipes, archived } = useVisibleChatSections();
-  const [hiddenRecentSources, setHiddenRecentSources] = useState<Set<RecentSource>>(
-    readHiddenRecentSources,
-  );
-  const [recentLayout, setRecentLayout] = useState<RecentLayout>(readRecentLayout);
   const [recentSort, setRecentSort] = useState<RecentSort>(readRecentSort);
   const visibleRecents = useMemo(
-    () => sortRecents(filterRecentsBySource(recents, hiddenRecentSources), recentSort),
-    [recents, hiddenRecentSources, recentSort],
+    () => sortRecents(recents.filter((session) => !session.importedFrom), recentSort),
+    [recents, recentSort],
   );
-  const toggleRecentSource = useCallback((source: RecentSource) => {
-    setHiddenRecentSources((current) => {
-      const next = new Set(current);
-      if (next.has(source)) next.delete(source);
-      else next.add(source);
-      try {
-        localStorage.setItem(RECENTS_SOURCE_FILTER_KEY, JSON.stringify([...next]));
-      } catch {
-        // The in-memory filter still works for this session.
-      }
-      return next;
-    });
-  }, []);
-  const changeRecentLayout = useCallback((layout: string) => {
-    const next = layout === "source" ? "source" : "list";
-    setRecentLayout(next);
-    try {
-      localStorage.setItem(RECENTS_LAYOUT_KEY, next);
-    } catch {
-      // The in-memory preference still works for this session.
-    }
-  }, []);
   const changeRecentSort = useCallback((sort: string) => {
     const next = sort === "updated" ? "updated" : "priority";
     setRecentSort(next);
@@ -773,31 +627,12 @@ export function ChatSidebar({
     }
   }, []);
   const groupedSections = useMemo(
-    () => recentLayout === "source"
-      ? RECENT_SOURCE_OPTIONS.flatMap(({ source, label }) => {
-          const sessions = visibleRecents.filter((session) => recentSource(session) === source);
-          return sessions.length === 0
-            ? []
-            : [{
-                key: `source:${source}`,
-                title: label,
-                items: buildGroupedRecents(
-                  sessions,
-                  Number.POSITIVE_INFINITY,
-                  () => null,
-                ),
-              }];
-        })
-      : [{
-          key: "all-recents",
-          title: "",
-          items: buildGroupedRecents(
-            visibleRecents,
-            Number.POSITIVE_INFINITY,
-            () => null,
-          ),
-        }],
-    [recentLayout, visibleRecents],
+    () => [{
+      key: "all-recents",
+      title: "",
+      items: buildGroupedRecents(visibleRecents, Number.POSITIVE_INFINITY, () => null),
+    }],
+    [visibleRecents],
   );
 
   const [pipesCollapsed, setPipesCollapsed] = useCollapsedPref(
@@ -974,12 +809,14 @@ export function ChatSidebar({
       const visibleExecutions = uniquePipeExecutionConversations(
         terminalExecutions,
         alreadyLoadedIds,
-      ).filter(
-        (execution) => !isPipeExecutionDeleted(
-          execution,
-          deletedPipeExecutionIdsRef.current,
-        ),
-      );
+      )
+        .filter((execution) => !pipeExecutionUsesExistingChat(execution))
+        .filter(
+          (execution) => !isPipeExecutionDeleted(
+            execution,
+            deletedPipeExecutionIdsRef.current,
+          ),
+        );
       const candidates = await Promise.all(visibleExecutions.map(async (execution) => {
         const sessionId = pipeExecutionConversationId(execution);
         executionMetadataRef.current.set(sessionId, execution);
@@ -1070,7 +907,7 @@ export function ChatSidebar({
       pipeInventoryAuthoritative,
     );
 
-    return orderedNames.map((name) => {
+    return orderedNames.filter(name => !isLocalWorkflowTask(name)).map((name) => {
       const inventoryItem = pipeInventory.find((pipe) => pipe.name === name);
       // Keep a newly completed run visible before the activity inventory
       // refreshes, while deduping the same saved row returned by both sources.
@@ -1337,8 +1174,8 @@ export function ChatSidebar({
       !isTerminalPipeExecutionStatus(fullExecution.status)
     ) {
       toast({
-        title: "couldn't load automation run",
-        description: "the execution output is temporarily unavailable",
+        title: ui("Couldn't load automation run"),
+        description: ui("The execution output is temporarily unavailable"),
         variant: "destructive",
       });
       return false;
@@ -1410,7 +1247,7 @@ export function ChatSidebar({
         const fresh = crypto.randomUUID();
         actions.upsert({
           id: fresh,
-          title: "untitled",
+          title: "Untitled",
           preview: "",
           status: "idle",
           messageCount: 0,
@@ -1464,7 +1301,7 @@ export function ChatSidebar({
 
   const handleArchiveAllRecents = async () => {
     const store = useChatStore.getState();
-    const snapshots = recents.flatMap((recent) => {
+    const snapshots = visibleRecents.flatMap((recent) => {
       const session = store.sessions[recent.id];
       if (
         !session ||
@@ -1472,7 +1309,7 @@ export function ChatSidebar({
         session.pinned ||
         session.draft ||
         isEmptyChatShell(session) ||
-        isMachineOnlyImportedConversation(session) ||
+        session.importedFrom ||
         session.kind === "pipe-watch" ||
         session.kind === "pipe-run"
       ) {
@@ -1511,7 +1348,7 @@ export function ChatSidebar({
         const fresh = crypto.randomUUID();
         actions.upsert({
           id: fresh,
-          title: "untitled",
+          title: "Untitled",
           preview: "",
           status: "idle",
           messageCount: 0,
@@ -1608,8 +1445,8 @@ export function ChatSidebar({
     } catch (error) {
       console.warn("[chat-sidebar] failed to branch conversation:", error);
       toast({
-        title: "couldn't branch chat",
-        description: "the conversation could not be copied. try again.",
+        title: ui("Couldn't branch chat"),
+        description: ui("The conversation could not be copied. Try again."),
         variant: "destructive",
       });
     }
@@ -1659,7 +1496,7 @@ export function ChatSidebar({
       const fresh = crypto.randomUUID();
       actions.upsert({
         id: fresh,
-        title: "untitled",
+        title: "Untitled",
         preview: "",
         status: "idle",
         messageCount: 0,
@@ -1726,7 +1563,7 @@ export function ChatSidebar({
       });
       if (!validation.ok) {
         toast({
-          title: "Invalid group name",
+          title: ui("Invalid group name"),
           description: validation.message,
           variant: "destructive",
         });
@@ -1780,7 +1617,7 @@ export function ChatSidebar({
           {pinned.length > 0 && (
             <div className="shrink-0">
               <Section
-                title="pinned"
+                title={ui("Pinned")}
                 tone="default"
                 collapsed={pinnedCollapsed}
                 onCollapsedChange={setPinnedCollapsed}
@@ -1810,19 +1647,19 @@ export function ChatSidebar({
 
           <div className="group/recents min-h-0 flex flex-col">
             <Section
-              title="recents"
+              title={ui("Recents")}
               collapsed={recentsCollapsed}
               onCollapsedChange={setRecentsCollapsed}
               headerAction={
-                <div className="group ml-auto flex items-center gap-1">
+                <div className="ml-auto flex items-center gap-1">
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <button
                         type="button"
                         disabled={conversationRestrictionActive}
-                        className="inline-flex h-5 w-5 items-center justify-center rounded opacity-0 transition-opacity hover:bg-muted/40 focus-visible:opacity-100 group-hover:opacity-100"
-                        aria-label="organize recents"
-                        title="organize recents"
+                        className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-muted/40"
+                        aria-label={ui("Organize recents")}
+                        title={ui("Organize recents")}
                       >
                         <MoreHorizontal className="h-3.5 w-3.5" aria-hidden />
                       </button>
@@ -1832,40 +1669,7 @@ export function ChatSidebar({
                       align="end"
                       onKeyDown={handleRecentsMenuShortcut}
                     >
-                      <DropdownMenuLabel>show in recents</DropdownMenuLabel>
-                      {visibleRecentSourceOptions().map(({ source, label }) => (
-                        <DropdownMenuCheckboxItem
-                          key={source}
-                          data-shortcut={RECENT_SOURCE_SHORTCUTS[source]}
-                          aria-keyshortcuts={RECENT_SOURCE_SHORTCUTS[source].toUpperCase()}
-                          checked={!hiddenRecentSources.has(source)}
-                          onCheckedChange={() => toggleRecentSource(source)}
-                          onSelect={(event) => event.preventDefault()}
-                        >
-                          <RecentsSourceFilterLabel source={source} label={label} />
-                          <DropdownMenuShortcut className="text-[10px] tracking-normal text-muted-foreground/55">
-                            {RECENT_SOURCE_SHORTCUTS[source].toUpperCase()}
-                          </DropdownMenuShortcut>
-                        </DropdownMenuCheckboxItem>
-                      ))}
-                      <DropdownMenuSeparator />
-                      <DropdownMenuLabel>organize sidebar</DropdownMenuLabel>
-                      <DropdownMenuRadioGroup value={recentLayout} onValueChange={changeRecentLayout}>
-                        <DropdownMenuRadioItem data-shortcut="b" aria-keyshortcuts="B" value="source">
-                          By source
-                          <DropdownMenuShortcut className="text-[10px] tracking-normal text-muted-foreground/55">
-                            B
-                          </DropdownMenuShortcut>
-                        </DropdownMenuRadioItem>
-                        <DropdownMenuRadioItem data-shortcut="i" aria-keyshortcuts="I" value="list">
-                          In one list
-                          <DropdownMenuShortcut className="text-[10px] tracking-normal text-muted-foreground/55">
-                            I
-                          </DropdownMenuShortcut>
-                        </DropdownMenuRadioItem>
-                      </DropdownMenuRadioGroup>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuLabel>sort chats by</DropdownMenuLabel>
+                      <DropdownMenuLabel>Sort chats by</DropdownMenuLabel>
                       <DropdownMenuRadioGroup value={recentSort} onValueChange={changeRecentSort}>
                         <DropdownMenuRadioItem data-shortcut="p" aria-keyshortcuts="P" value="priority">
                           Priority
@@ -1883,7 +1687,7 @@ export function ChatSidebar({
                       <DropdownMenuSeparator />
                       <DropdownMenuItem
                         data-testid="archive-all-recent-chats"
-                        disabled={recents.length === 0}
+                        disabled={visibleRecents.length === 0}
                         onSelect={() => void handleArchiveAllRecents()}
                       >
                         <Archive
@@ -1899,7 +1703,7 @@ export function ChatSidebar({
                       <button
                         type="button"
                         className={cn(
-                          "inline-flex items-center gap-0.5 text-[10px] uppercase tracking-wider opacity-0 transition-[color,opacity] group-hover:opacity-100 focus-visible:opacity-100",
+                          "inline-flex items-center gap-0.5 text-[10px] normal-case tracking-wider transition-colors",
                           (recentsCollapsed || !hasAnythingToView) && "hidden",
                           onViewAll
                             ? "sidebar-text-secondary hover:text-foreground"
@@ -1910,47 +1714,13 @@ export function ChatSidebar({
                           onViewAll?.();
                         }}
                         disabled={!onViewAll}
-                        title="view all · right-click to filter"
+                        title={ui("View all · right-click to organize")}
                       >
                         View all <ChevronRight className="h-3 w-3" aria-hidden />
                       </button>
                     </ContextMenuTrigger>
                     <ContextMenuContent className="w-52" onKeyDown={handleRecentsMenuShortcut}>
-                      <ContextMenuLabel>show in recents</ContextMenuLabel>
-                      {visibleRecentSourceOptions().map(({ source, label }) => (
-                        <ContextMenuCheckboxItem
-                          key={source}
-                          data-testid={`recents-filter-${source}`}
-                          data-shortcut={RECENT_SOURCE_SHORTCUTS[source]}
-                          aria-keyshortcuts={RECENT_SOURCE_SHORTCUTS[source].toUpperCase()}
-                          checked={!hiddenRecentSources.has(source)}
-                          onCheckedChange={() => toggleRecentSource(source)}
-                          onSelect={(event) => event.preventDefault()}
-                        >
-                          <RecentsSourceFilterLabel source={source} label={label} />
-                          <ContextMenuShortcut className="text-[10px] tracking-normal text-muted-foreground/55">
-                            {RECENT_SOURCE_SHORTCUTS[source].toUpperCase()}
-                          </ContextMenuShortcut>
-                        </ContextMenuCheckboxItem>
-                      ))}
-                      <ContextMenuSeparator />
-                      <ContextMenuLabel>organize sidebar</ContextMenuLabel>
-                      <ContextMenuRadioGroup value={recentLayout} onValueChange={changeRecentLayout}>
-                        <ContextMenuRadioItem data-shortcut="b" aria-keyshortcuts="B" value="source">
-                          By source
-                          <ContextMenuShortcut className="text-[10px] tracking-normal text-muted-foreground/55">
-                            B
-                          </ContextMenuShortcut>
-                        </ContextMenuRadioItem>
-                        <ContextMenuRadioItem data-shortcut="i" aria-keyshortcuts="I" value="list">
-                          In one list
-                          <ContextMenuShortcut className="text-[10px] tracking-normal text-muted-foreground/55">
-                            I
-                          </ContextMenuShortcut>
-                        </ContextMenuRadioItem>
-                      </ContextMenuRadioGroup>
-                      <ContextMenuSeparator />
-                      <ContextMenuLabel>sort chats by</ContextMenuLabel>
+                      <ContextMenuLabel>Sort chats by</ContextMenuLabel>
                       <ContextMenuRadioGroup value={recentSort} onValueChange={changeRecentSort}>
                         <ContextMenuRadioItem data-shortcut="p" aria-keyshortcuts="P" value="priority">
                           Priority
@@ -1968,7 +1738,7 @@ export function ChatSidebar({
                       <ContextMenuSeparator />
                       <ContextMenuItem
                         data-testid="archive-all-recent-chats-context"
-                        disabled={recents.length === 0}
+                        disabled={visibleRecents.length === 0}
                         onSelect={() => void handleArchiveAllRecents()}
                       >
                         <Archive
@@ -1991,11 +1761,9 @@ export function ChatSidebar({
                 </div>
               ) : visibleRecents.length === 0 ? (
                 <div className="px-2.5 py-2 text-xs sidebar-text-secondary italic">
-                  {recents.length > 0
-                    ? "no chats match filters"
-                    : pinned.length === 0 && pipes.length === 0
-                    ? "no chats yet — click + to start"
-                    : "no recent chats"}
+                  {pinned.length === 0 && pipes.length === 0
+                    ? ui("No chats yet — click + to start")
+                    : ui("No recent chats")}
                 </div>
               ) : (
                 <RecentsBody
@@ -2025,7 +1793,7 @@ export function ChatSidebar({
 
           <div className="group/pipes min-h-0 flex flex-col shrink-0">
               <Section
-                title="automations"
+                title={ui("Automations")}
                 collapsed={pipesCollapsed}
                 onCollapsedChange={updatePipesCollapsed}
                 headerAction={
@@ -2041,7 +1809,7 @@ export function ChatSidebar({
                   </div>
                 ) : pipeItems.length === 0 ? (
                   <div className="px-2.5 py-2 text-xs sidebar-text-secondary italic">
-                    no automation runs yet
+                    No automation runs yet
                   </div>
                 ) : pipeItems.map((item) => (
                     <PipeGroupRow
@@ -2073,11 +1841,11 @@ export function ChatSidebar({
                 {pipeInventoryHasMore && (
                   <button
                     type="button"
-                    className="w-full px-2.5 py-1.5 text-left text-[10px] uppercase tracking-wider sidebar-text-secondary hover:text-foreground transition-colors"
+                    className="w-full px-2.5 py-1.5 text-left text-[10px] normal-case tracking-wider sidebar-text-secondary hover:text-foreground transition-colors"
                     onClick={() => void fetchPipeInventory(true)}
                     disabled={pipeInventoryLoadingMore}
                   >
-                    {pipeInventoryLoadingMore ? "loading…" : "show more automation runs"}
+                    {pipeInventoryLoadingMore ? ui("Loading…") : ui("Show more automation runs")}
                   </button>
                 )}
               </Section>
@@ -2143,8 +1911,8 @@ export function ChatSidebar({
                 "w-full rounded-md border bg-background px-3 py-2 text-sm outline-none",
                 "focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:ring-offset-background"
               )}
-              placeholder="Chat title"
-              aria-label="Chat title"
+              placeholder={ui("Chat title")}
+              aria-label={ui("Chat title")}
             />
           </div>
           <DialogFooter>
@@ -2197,8 +1965,8 @@ export function ChatSidebar({
                 "w-full rounded-md border bg-background px-3 py-2 text-sm outline-none",
                 "focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:ring-offset-background"
               )}
-              placeholder="Group name"
-              aria-label="Group name"
+              placeholder={ui("Group name")}
+              aria-label={ui("Group name")}
             />
           </div>
           <DialogFooter>
@@ -2222,238 +1990,6 @@ export function ChatSidebar({
       </Dialog>
 
       </ChatSidebarAllowedConversationContext.Provider>
-    </div>
-  );
-}
-
-export function CollapsedChatSidebarButton({
-  onSelect,
-  isTranslucent,
-}: {
-  onSelect: (id: string) => void;
-  isTranslucent: boolean;
-}) {
-  const currentId = useChatStore((s) => s.currentId);
-  const { pinned, recents, archived } = useVisibleChatSections();
-  const diskHydrated = useChatStore((s) => s.diskHydrated);
-  const [open, setOpen] = useState(false);
-  const [tooltipOpen, setTooltipOpen] = useState(false);
-  const [suppressTooltip, setSuppressTooltip] = useState(false);
-  const [tab, setTab] = useState<"pinned" | "recents" | "archived">(() => {
-    if (pinned.length > 0) return "pinned";
-    if (recents.length > 0) return "recents";
-    return "archived";
-  });
-  const emptyText = pinned.length === 0
-    ? "no chats yet — click + to start"
-    : "no recent chats";
-  const recentsTabLoading = !diskHydrated && recents.length === 0;
-  const isLoadingChats =
-    !diskHydrated && pinned.length === 0 && recents.length === 0;
-
-  useEffect(() => {
-    // Bail when all three sections are empty: every fallback target is also
-    // empty, so each setTab lands on another empty tab and re-triggers this
-    // effect → React #185 ("Maximum update depth exceeded").
-    if (pinned.length === 0 && recents.length === 0 && archived.length === 0) return;
-    if (tab === "pinned" && pinned.length === 0) {
-      setTab(recents.length > 0 ? "recents" : "archived");
-    } else if (tab === "recents" && recents.length === 0) {
-      setTab(pinned.length > 0 ? "pinned" : "archived");
-    } else if (tab === "archived" && archived.length === 0) {
-      setTab(pinned.length > 0 ? "pinned" : "recents");
-    }
-  }, [archived.length, pinned.length, recents.length, tab]);
-
-  const handleSelect = (id: string) => {
-    setOpen(false);
-    setTooltipOpen(false);
-    setSuppressTooltip(true);
-    onSelect(id);
-  };
-
-  return (
-    <Popover
-      open={open}
-      onOpenChange={(nextOpen) => {
-        setOpen(nextOpen);
-        setTooltipOpen(false);
-        if (nextOpen) setSuppressTooltip(true);
-      }}
-    >
-      <Tooltip
-        open={!open && !suppressTooltip ? tooltipOpen : false}
-        onOpenChange={(nextOpen) => {
-          if (open || suppressTooltip) {
-            setTooltipOpen(false);
-            return;
-          }
-          setTooltipOpen(nextOpen);
-        }}
-      >
-        <TooltipTrigger asChild>
-          <PopoverTrigger asChild>
-            <button
-              aria-label="recent chats"
-              onClick={() => {
-                setTooltipOpen(false);
-                setSuppressTooltip(true);
-              }}
-              onPointerLeave={() => setSuppressTooltip(false)}
-              className={cn(
-                "w-full flex items-center justify-center px-2.5 py-1.5 rounded-lg transition-all duration-150 text-left group",
-                isTranslucent
-                  ? "vibrant-nav-item vibrant-nav-hover"
-                  : "hover:bg-card/50 text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <MessageSquare
-                className={cn(
-                  "h-3.5 w-3.5 transition-colors flex-shrink-0",
-                  isTranslucent ? "vibrant-sidebar-fg-muted" : "text-muted-foreground group-hover:text-foreground"
-                )}
-              />
-            </button>
-          </PopoverTrigger>
-        </TooltipTrigger>
-        <TooltipContent side="right" className="text-xs">Recent chats</TooltipContent>
-      </Tooltip>
-      <PopoverContent
-        side="right"
-        align="start"
-        sideOffset={8}
-        className="w-64 p-0 rounded-none shadow-none"
-      >
-        {isLoadingChats ? (
-          <div className="py-1" aria-busy="true" data-testid="collapsed-chat-sidebar-skeleton">
-            <ChatRowsSkeleton rows={4} />
-          </div>
-        ) : pinned.length === 0 && recents.length === 0 && archived.length === 0 ? (
-          <div className="px-2.5 py-2 text-xs text-muted-foreground/70 italic">
-            {emptyText}
-          </div>
-        ) : (
-          <Tabs
-            value={tab}
-            onValueChange={(v) => setTab(v as typeof tab)}
-            className="w-full"
-          >
-            <TabsList className="grid w-full grid-cols-3 h-8 rounded-none bg-transparent border-b border-border p-0">
-              <TabsTrigger
-                value="pinned"
-                disabled={pinned.length === 0}
-                className="relative h-8 rounded-none bg-transparent px-2 text-[10px] uppercase tracking-wider shadow-none data-[state=active]:bg-transparent data-[state=active]:shadow-none data-[state=active]:after:absolute data-[state=active]:after:left-0 data-[state=active]:after:right-0 data-[state=active]:after:bottom-0 data-[state=active]:after:h-0.5 data-[state=active]:after:bg-foreground"
-              >
-                Pinned
-              </TabsTrigger>
-              <TabsTrigger
-                value="recents"
-                disabled={recents.length === 0}
-                className="relative h-8 rounded-none bg-transparent px-2 text-[10px] uppercase tracking-wider shadow-none data-[state=active]:bg-transparent data-[state=active]:shadow-none data-[state=active]:after:absolute data-[state=active]:after:left-0 data-[state=active]:after:right-0 data-[state=active]:after:bottom-0 data-[state=active]:after:h-0.5 data-[state=active]:after:bg-foreground"
-              >
-                Recents
-              </TabsTrigger>
-              <TabsTrigger
-                value="archived"
-                disabled={archived.length === 0}
-                className="relative h-8 rounded-none bg-transparent px-2 text-[10px] uppercase tracking-wider shadow-none data-[state=active]:bg-transparent data-[state=active]:shadow-none data-[state=active]:after:absolute data-[state=active]:after:left-0 data-[state=active]:after:right-0 data-[state=active]:after:bottom-0 data-[state=active]:after:h-0.5 data-[state=active]:after:bg-foreground"
-              >
-                Archived
-              </TabsTrigger>
-            </TabsList>
-
-            <TabsContent value="pinned" className="mt-0">
-              <CompactDrawerList
-                items={pinned}
-                currentId={currentId}
-                onSelect={handleSelect}
-              />
-            </TabsContent>
-            <TabsContent value="recents" className="mt-0">
-              {recentsTabLoading ? (
-                <div className="py-1" aria-busy="true">
-                  <ChatRowsSkeleton rows={4} />
-                </div>
-              ) : recents.length === 0 ? (
-                <div className="px-2.5 py-2 text-xs text-muted-foreground/70 italic">
-                  {pinned.length === 0 ? emptyText : "no recent chats"}
-                </div>
-              ) : (
-                <CompactDrawerList items={recents} currentId={currentId} onSelect={handleSelect} />
-              )}
-            </TabsContent>
-            <TabsContent value="archived" className="mt-0">
-              <CompactDrawerList items={archived} currentId={currentId} onSelect={handleSelect} />
-            </TabsContent>
-          </Tabs>
-        )}
-      </PopoverContent>
-    </Popover>
-  );
-}
-
-function CompactDrawerList({
-  items,
-  currentId,
-  onSelect,
-}: {
-  items: SessionRecord[];
-  currentId: string | null;
-  onSelect: (id: string) => void;
-}) {
-  return (
-    <div className="max-h-72 overflow-y-auto overflow-x-hidden scrollbar-minimal">
-      <div className="flex flex-col py-1">
-        {items.map((session) => (
-          <SidebarChatRow
-            key={session.id}
-            session={session}
-            isCurrent={session.id === currentId}
-            queuedCount={0}
-            onSelect={onSelect}
-            onArchive={() => {}}
-            onUnarchive={() => {}}
-            onDeleteRequest={() => {}}
-            onTogglePin={() => {}}
-            onRenameRequest={() => {}}
-            showActions={false}
-          />
-        ))}
-      </div>
-    </div>
-  );
-}
-
-const CHAT_ROW_SKELETON_WIDTHS = [
-  "w-[82%]",
-  "w-[68%]",
-  "w-[88%]",
-  "w-[58%]",
-  "w-[74%]",
-  "w-[64%]",
-] as const;
-
-function ChatRowsSkeleton({ rows }: { rows: number }) {
-  return (
-    <div
-      className="flex flex-col"
-      aria-hidden
-      data-testid="chat-sidebar-recents-skeleton"
-    >
-      {Array.from({ length: rows }).map((_, index) => (
-        <div
-          key={index}
-          className="flex items-center gap-2 px-2.5 py-1 rounded-md select-none"
-        >
-          <span className="h-1.5 w-1.5 rounded-full border border-muted-foreground/25 bg-transparent animate-pulse shrink-0" />
-          <Skeleton
-            className={cn(
-              "h-3 rounded-sm bg-muted-foreground/15",
-              CHAT_ROW_SKELETON_WIDTHS[index % CHAT_ROW_SKELETON_WIDTHS.length]
-            )}
-          />
-        </div>
-      ))}
     </div>
   );
 }
@@ -2500,7 +2036,7 @@ function Section({
         >
           <span
             className={cn(
-              "text-[10px] uppercase tracking-wider flex-1",
+              "text-[10px] normal-case tracking-wider flex-1",
               "sidebar-text-tertiary",
               "group-hover/section:text-foreground/[0.75] group-focus-within/section:text-foreground/[0.75]"
             )}
@@ -2598,6 +2134,7 @@ function RecentsBody({
   openConversationMenuId: string | null;
   setOpenConversationMenuId: (id: string | null) => void;
 }) {
+
   const renderItem = (item: SidebarItem) =>
     item.kind === "single" ? (
       <SidebarChatRow
@@ -2661,7 +2198,7 @@ function RecentsBody({
                 )}
                 aria-expanded={!isCollapsed}
               >
-                <span className="text-[10px] uppercase tracking-wider sidebar-text-tertiary flex-1">
+                <span className="text-[10px] normal-case tracking-wider sidebar-text-tertiary flex-1">
                   {section.title}
                 </span>
                 {isCollapsed ? (
@@ -2731,8 +2268,11 @@ function PipeGroupRow({
   openConversationMenuId: string | null;
   setOpenConversationMenuId: (id: string | null) => void;
 }) {
+
+  const ui = useGT();
   const now = useMinuteTick(!!lastRun);
-  const lastRunAge = lastRun ? formatCompactAge(new Date(lastRun).getTime(), now) : null;
+  const rowLocale = useLocale();
+  const lastRunAge = lastRun ? formatCompactAge(new Date(lastRun).getTime(), now, rowLocale) : null;
   return (
     <div data-testid={`pipe-group-${item.key}`}>
       <button
@@ -2745,9 +2285,9 @@ function PipeGroupRow({
         aria-expanded={expanded}
       >
         <span className="truncate flex-1 text-xs">{item.title}</span>
-        <span className="relative inline-flex items-center justify-end shrink-0 w-6 h-4">
+        <span className="relative inline-flex items-center justify-end shrink-0 min-w-6 h-4">
           {lastRunAge && !expanded && (
-            <span className="absolute inset-0 flex items-center justify-end text-[10px] tabular-nums sidebar-text-tertiary opacity-100 group-hover/pipe:opacity-0 transition-opacity duration-150">
+            <span className="flex items-center justify-end whitespace-nowrap text-[10px] tabular-nums sidebar-text-tertiary opacity-100 group-hover/pipe:opacity-0 transition-opacity duration-150">
               {lastRunAge}
             </span>
           )}
@@ -2773,7 +2313,7 @@ function PipeGroupRow({
             </div>
           ) : runsLoaded && item.sessions.length === 0 ? (
             <div className="px-2 py-1.5 text-[11px] sidebar-text-tertiary italic">
-              no visible runs
+              No visible runs
             </div>
           ) : item.sessions.map((s) => (
             <SidebarChatRow
@@ -2796,11 +2336,11 @@ function PipeGroupRow({
           {runsLoaded && hasMoreRuns && onLoadMore && (
             <button
               type="button"
-              className="w-full px-2 py-1.5 text-left text-[10px] uppercase tracking-wider sidebar-text-secondary hover:text-foreground transition-colors"
+              className="w-full px-2 py-1.5 text-left text-[10px] normal-case tracking-wider sidebar-text-secondary hover:text-foreground transition-colors"
               onClick={onLoadMore}
               disabled={runsLoading}
             >
-              {runsLoading ? "loading…" : "show older runs"}
+              {runsLoading ? ui("Loading…") : ui("Show older runs")}
             </button>
           )}
         </div>
@@ -2825,18 +2365,10 @@ interface ChatRowProps {
   onMoveToGroup?: (id: string, group: string | undefined) => void;
   onNewGroupRequest?: (id: string) => void;
   existingGroups?: string[];
-  showActions?: boolean;
   insideGroup?: boolean;
   openConversationMenuId?: string | null;
   setOpenConversationMenuId?: (id: string | null) => void;
 }
-
-/**
- * Single-letter shortcuts shown on the right of each menu row (anthropic-style).
- * Each maps to an item carrying `data-shortcut={key}`; pressing the key while a
- * row menu is open selects that item. Keep in sync with `RowMenuItems`.
- */
-const ROW_MENU_SHORTCUT_KEYS = ["p", "r", "b", "a", "d"] as const;
 
 /**
  * Press a shortcut letter while a menu is open to fire the matching item. We
@@ -2865,7 +2397,7 @@ function handleRecentsMenuShortcut(e: React.KeyboardEvent<HTMLElement>) {
 }
 
 function handleRowMenuShortcut(e: React.KeyboardEvent<HTMLElement>) {
-  handleMenuShortcut(e, ROW_MENU_SHORTCUT_KEYS);
+  handleChatMenuShortcut(e);
 }
 
 /**
@@ -2928,53 +2460,21 @@ function RowMenuItems({
   onNewGroupRequest?: (id: string) => void;
   existingGroups?: string[];
 }) {
+
+  const ui = useGT();
   const P = ROW_MENU_PARTS[variant];
   const { isMac } = usePlatform();
-  const itemCls = "text-[11px] h-[30px] px-2 gap-2 rounded-none focus:bg-muted/30";
-  const groupItemCls = "min-w-0 text-[11px] h-[30px] px-2 rounded-none whitespace-nowrap focus:bg-muted/30";
-  const shortcutCls = "text-[10px] tracking-normal text-muted-foreground/55";
-  return (
+  const itemCls = "text-[11px] h-[30px] px-2 gap-2 rounded-sm focus:bg-muted/30";
+  const groupItemCls = "min-w-0 text-[11px] h-[30px] px-2 rounded-sm whitespace-nowrap focus:bg-muted/30";
+    return (
     <>
-      <P.Item
-        data-shortcut="p"
-        className={itemCls}
-        onSelect={(e: Event) => {
-          e.stopPropagation();
-          void onTogglePin(session.id);
-        }}
-      >
-        <Pin className="h-3 w-3 text-muted-foreground" />
-        {session.pinned ? "Unpin" : "Pin"}
-        <P.Shortcut className={shortcutCls}>P</P.Shortcut>
-      </P.Item>
-      <P.Item
-        data-shortcut="r"
-        className={itemCls}
-        onSelect={(e: Event) => {
-          e.stopPropagation();
-          onRenameRequest(session.id);
-        }}
-      >
-        <Pencil className="h-3 w-3 text-muted-foreground" />
-        Rename
-        <P.Shortcut className={shortcutCls}>R</P.Shortcut>
-      </P.Item>
-      {onBranch && (
-        <P.Item
-          data-shortcut="b"
-          aria-keyshortcuts="B"
-          className={itemCls}
-          disabled={session.messageCount === 0}
-          onSelect={(e: Event) => {
-            e.stopPropagation();
-            void onBranch(session.id);
-          }}
-        >
-          <GitBranch className="h-3 w-3 text-muted-foreground" />
-          Branch in new chat
-          <P.Shortcut className={shortcutCls}>B</P.Shortcut>
-        </P.Item>
-      )}
+      <ChatActionMenuItems variant={variant} session={session} canBranch={Boolean(onBranch)} onAction={action => {
+        if (action === "rename_chat") onRenameRequest(session.id);
+        if (action === "pin_chat") void onTogglePin(session.id);
+        if (action === "branch_chat") void onBranch?.(session.id);
+        if (action === "archive_chat") void (session.hidden ? onUnarchive(session.id) : onArchive(session.id));
+      }} />
+      <P.Separator />
       {onMoveToGroup && existingGroups && (
         <P.Sub>
           <P.SubTrigger
@@ -3044,36 +2544,8 @@ function RowMenuItems({
           </P.SubContent>
         </P.Sub>
       )}
-      {!session.hidden ? (
-        <P.Item
-          data-shortcut="a"
-          className={itemCls}
-          onSelect={(e: Event) => {
-            e.stopPropagation();
-            void onArchive(session.id);
-          }}
-        >
-          <Archive className="h-3 w-3 text-muted-foreground" />
-          Archive
-          <P.Shortcut className={shortcutCls}>A</P.Shortcut>
-        </P.Item>
-      ) : (
-        <P.Item
-          data-shortcut="a"
-          className={itemCls}
-          onSelect={(e: Event) => {
-            e.stopPropagation();
-            void onUnarchive(session.id);
-          }}
-        >
-          <Undo2 className="h-3 w-3 text-muted-foreground" />
-          Unarchive
-          <P.Shortcut className={shortcutCls}>A</P.Shortcut>
-        </P.Item>
-      )}
       <P.Separator className="my-1 bg-border/70" />
       <P.Item
-        data-shortcut="d"
         className="text-[11px] h-[30px] px-2 gap-2 rounded-none text-destructive focus:text-destructive focus:bg-destructive/10"
         onSelect={(e: Event) => {
           e.stopPropagation();
@@ -3082,7 +2554,6 @@ function RowMenuItems({
       >
         <Trash2 className="h-3 w-3 text-destructive" />
         Delete
-        <P.Shortcut className={cn(shortcutCls, "text-destructive/60")}>D</P.Shortcut>
       </P.Item>
     </>
   );
@@ -3122,11 +2593,12 @@ export function SidebarChatRow({
   onMoveToGroup,
   onNewGroupRequest,
   existingGroups,
-  showActions = true,
   insideGroup = false,
   openConversationMenuId,
   setOpenConversationMenuId,
 }: ChatRowProps) {
+
+  const ui = useGT();
   const allowedConversationId = React.useContext(
     ChatSidebarAllowedConversationContext,
   );
@@ -3141,11 +2613,11 @@ export function SidebarChatRow({
   const isUnread = session.unread && !isCurrent;
   const showCurrentLabel =
     isCurrent && !isLive && !isError && queuedCount === 0;
-  const canShowActions =
-    showActions && !disableHover && !conversationRestrictionActive;
+  const canShowActions = !disableHover && !conversationRestrictionActive;
   const activityAt = session.lastUserMessageAt ?? session.updatedAt ?? session.createdAt;
   const now = useMinuteTick(!isLive && !isUnread && !isError && queuedCount === 0);
-  const age = formatCompactAge(activityAt, now);
+  const rowLocale = useLocale();
+  const age = formatCompactAge(activityAt, now, rowLocale);
   const canSwapAgeForMenu = !isLive && !isError && queuedCount === 0 && !isUnread && Boolean(age);
   const menuOpen = openConversationMenuId === session.id;
   // Exclude the group the session already lives in — whether it was placed
@@ -3271,7 +2743,7 @@ export function SidebarChatRow({
                 : "sidebar-text-secondary"
           )}
           >
-            {session.streamingTitle || (isInjectedTitle(session.title) ? undefined : session.title) || "untitled"}
+            {session.streamingTitle || (isInjectedTitle(session.title) ? undefined : session.title) || ui("Untitled")}
           </span>
         </span>
         <span className="ml-1 h-4 w-10 shrink-0 relative flex items-center justify-end">
@@ -3284,12 +2756,12 @@ export function SidebarChatRow({
           >
             {interactionDisabled ? (
               <LockKeyhole
-                aria-label="locked during trial"
+                aria-label={ui("Locked during trial")}
                 className="h-3 w-3 text-muted-foreground"
               />
             ) : showCurrentLabel ? (
-              <span className="text-[9px] font-medium uppercase tracking-[0.08em] text-foreground/70">
-                current
+              <span className="text-[9px] font-medium normal-case tracking-[0.08em] text-foreground/70">
+                Current
               </span>
             ) : (
               <RowRightSignal
@@ -3328,7 +2800,7 @@ export function SidebarChatRow({
                     ? "opacity-100 visible"
                     : "opacity-0 invisible group-hover:opacity-100 group-hover:visible"
                 )}
-                aria-label="conversation actions"
+                aria-label={ui("Conversation actions")}
               >
                 <MoreVertical className="h-3.5 w-3.5 text-muted-foreground" />
               </button>
@@ -3339,7 +2811,7 @@ export function SidebarChatRow({
               side="bottom"
               sideOffset={4}
               collisionPadding={8}
-              className="w-[156px] p-1 rounded-none border border-border bg-background shadow-none"
+              className={CHAT_MENU_CLASS} data-chat-actions-menu=""
               onClick={(e) => e.stopPropagation()}
               onPointerDown={(e) => e.stopPropagation()}
               onKeyDown={handleRowMenuShortcut}
@@ -3353,7 +2825,7 @@ export function SidebarChatRow({
       </ContextMenuTrigger>
       {canShowActions && (
         <ContextMenuContent
-          className="w-[156px] p-1 rounded-none border border-border bg-background shadow-none"
+          className={CHAT_MENU_CLASS} data-chat-actions-menu=""
           onKeyDown={handleRowMenuShortcut}
         >
           <RowMenuItems variant="context" session={session} {...rowMenuActions} />
@@ -3380,11 +2852,13 @@ function RowRightSignal({
   status: string;
   age: string | null;
 }) {
+
+  const ui = useGT();
   const { content, label } = ((): { content: React.ReactNode; label: string | null } => {
     if (isError) {
       return {
-        content: <AlertCircle className="h-3 w-3 text-red-500" aria-label="error" />,
-        label: "error",
+        content: <AlertCircle className="h-3 w-3 text-red-500" aria-label={ui("Error")} />,
+        label: ui("Error"),
       };
     }
     if (isLive) {
@@ -3403,10 +2877,10 @@ function RowRightSignal({
         content: (
           <span
             className="inline-block h-1.5 w-1.5 rounded-full bg-foreground"
-            aria-label="unread"
+            aria-label={ui("Unread")}
           />
         ),
-        label: "new",
+        label: ui("New"),
       };
     }
     if (age) {
@@ -3433,7 +2907,7 @@ function RowRightSignal({
   return (
     <Tooltip>
       <TooltipTrigger asChild>{wrapper}</TooltipTrigger>
-      <TooltipContent side="left" sideOffset={6} className="text-[10px] px-1.5 py-0.5 lowercase">
+      <TooltipContent side="left" sideOffset={6} className="text-[10px] px-1.5 py-0.5 normal-case">
         {label}
       </TooltipContent>
     </Tooltip>
@@ -3441,23 +2915,8 @@ function RowRightSignal({
 }
 
 function useMinuteTick(enabled = true): number {
+
   const [now, setNow] = useState(() => Date.now());
   useInterval(() => setNow(Date.now()), enabled ? 60_000 : null);
   return now;
-}
-
-function formatCompactAge(timestamp?: number, now = Date.now()): string | null {
-  if (!timestamp || !Number.isFinite(timestamp)) return null;
-  const ms = Math.max(0, now - timestamp);
-  if (ms < 60_000) return "now";
-  const minutes = Math.floor(ms / 60_000);
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h`;
-  const days = Math.floor(hours / 24);
-  if (days < 7) return `${days}d`;
-  const weeks = Math.floor(days / 7);
-  if (weeks < 5) return `${weeks}w`;
-  if (days < 365) return `${Math.max(1, Math.floor(days / 30))}mo`;
-  return `${Math.floor(days / 365)}y`;
 }

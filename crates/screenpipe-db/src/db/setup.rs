@@ -6,7 +6,54 @@ use super::*;
 use std::io::Read;
 use std::path::Path;
 
+#[derive(Debug)]
+enum BootstrapDiskReserveFailure {
+    BelowReserve { available_bytes: u64 },
+    Probe(std::io::Error),
+}
+
+fn bootstrap_disk_reserve_sample(
+    sample: std::io::Result<u64>,
+    reserve_bytes: u64,
+) -> Result<(), BootstrapDiskReserveFailure> {
+    match sample {
+        Ok(available_bytes) if available_bytes < reserve_bytes => {
+            Err(BootstrapDiskReserveFailure::BelowReserve { available_bytes })
+        }
+        Ok(_) => Ok(()),
+        Err(error) => Err(BootstrapDiskReserveFailure::Probe(error)),
+    }
+}
+
+fn bootstrap_disk_reserve_error(
+    failure: BootstrapDiskReserveFailure,
+    reserve_bytes: u64,
+) -> SqlxError {
+    let detail = match failure {
+        BootstrapDiskReserveFailure::BelowReserve { available_bytes } => format!(
+            "offline construction reached disk reserve: available_bytes={available_bytes}, required_bytes={reserve_bytes}, reserve_bytes={reserve_bytes} (bytes); source retained; outcome=recording_blocked; recovery=free space until available_bytes >= required_bytes, then retry"
+        ),
+        BootstrapDiskReserveFailure::Probe(error) => format!(
+            "offline construction disk-space probe failed: error_kind={:?}, raw_os_error={:?}, cause={error}; required_bytes={reserve_bytes}, reserve_bytes={reserve_bytes} (bytes); source retained; outcome=recording_blocked; recovery=restore access to the storage drive or data folder, then retry startup",
+            error.kind(),
+            error.raw_os_error(),
+        ),
+    };
+    crate::storage::storage_error(detail)
+}
+
 const SQLITE_HEADER_BYTES: usize = 100;
+
+/// How long a connection waits on a lock before SQLite returns `SQLITE_BUSY`.
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the read pool waits for a connection, including opening one.
+///
+/// Opening a connection can itself wait on a lock for `SQLITE_BUSY_TIMEOUT`.
+/// When the two deadlines are equal the pool's fires first and a locked
+/// database is reported as `PoolTimedOut`, which startup treats as final
+/// instead of retrying as it does for a typed busy error (#7801).
+const READ_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+const _: () = assert!(READ_POOL_ACQUIRE_TIMEOUT.as_millis() > SQLITE_BUSY_TIMEOUT.as_millis());
 
 fn startup_not_a_database(detail: impl std::fmt::Display) -> SqlxError {
     SqlxError::Protocol(format!(
@@ -43,7 +90,7 @@ fn preflight_existing_database_header(path: &Path) -> Result<(), SqlxError> {
     file.by_ref()
         .take(SQLITE_HEADER_BYTES as u64)
         .read_exact(&mut header)
-        .map_err(startup_not_a_database)?;
+        .map_err(SqlxError::Io)?;
     if &header[..16] != b"SQLite format 3\0" {
         return Err(startup_not_a_database("invalid SQLite header magic"));
     }
@@ -81,6 +128,29 @@ fn preflight_existing_database_header(path: &Path) -> Result<(), SqlxError> {
     Ok(())
 }
 
+pub(crate) fn register_sqlite_extensions() -> Result<(), sqlx::Error> {
+    crate::storage::bulk::register_hash_extension()?;
+    unsafe {
+        // The current sqlite-vec Rust binding exposes this symbol as `fn()`, while its C
+        // implementation uses SQLite's three-argument extension ABI.
+        type SqliteExtensionInit = unsafe extern "C" fn(
+            *mut libsqlite3_sys::sqlite3,
+            *mut *mut std::ffi::c_char,
+            *const libsqlite3_sys::sqlite3_api_routines,
+        ) -> std::ffi::c_int;
+
+        let init =
+            std::mem::transmute::<unsafe extern "C" fn(), SqliteExtensionInit>(sqlite3_vec_init);
+        let rc = sqlite3_auto_extension(Some(init));
+        if rc != libsqlite3_sys::SQLITE_OK {
+            return Err(SqlxError::Protocol(format!(
+                "failed to register sqlite-vec auto-extension: SQLite error code {rc}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl DatabaseManager {
     /// Give an independently owned worker access to the dedicated write pool
     /// only while it participates in this database's single-writer protocol.
@@ -89,9 +159,27 @@ impl DatabaseManager {
             self.write_pool.clone(),
             Arc::clone(&self.write_semaphore),
         )
+        .with_admission_gate(self.storage.as_ref().map(|s| Arc::clone(&s.gate)))
     }
 
     pub async fn new(database_path: &str, config: DbConfig) -> Result<Self, sqlx::Error> {
+        let resolved =
+            if database_path.contains(":memory:") || database_path.contains("mode=memory") {
+                std::path::PathBuf::from(database_path)
+            } else {
+                crate::storage::resolve_database_path(Path::new(database_path))?
+            };
+        let storage = crate::storage::HybridStorage::for_index(&resolved)?;
+        Self::new_with_storage(&resolved.to_string_lossy(), config, storage, false, true).await
+    }
+
+    pub(crate) async fn new_with_storage(
+        database_path: &str,
+        config: DbConfig,
+        storage: Option<Arc<crate::storage::HybridStorage>>,
+        bootstrap_storage: bool,
+        background: bool,
+    ) -> Result<Self, sqlx::Error> {
         screenpipe_sqlite_coordinator::verify_sqlite_runtime().map_err(SqlxError::Protocol)?;
         debug!(
             "Initializing DatabaseManager with database path: {} (mmap={}MB, cache={}KB, read_pool={})",
@@ -100,27 +188,7 @@ impl DatabaseManager {
             config.cache_size_kb,
             config.read_pool_max,
         );
-        let connection_string = format!("sqlite:{}", database_path);
-
-        unsafe {
-            // The current sqlite-vec Rust binding exposes this symbol as `fn()`, while its C
-            // implementation uses SQLite's three-argument extension ABI.
-            type SqliteExtensionInit = unsafe extern "C" fn(
-                *mut libsqlite3_sys::sqlite3,
-                *mut *mut std::ffi::c_char,
-                *const libsqlite3_sys::sqlite3_api_routines,
-            ) -> std::ffi::c_int;
-
-            let init = std::mem::transmute::<unsafe extern "C" fn(), SqliteExtensionInit>(
-                sqlite3_vec_init,
-            );
-            let rc = sqlite3_auto_extension(Some(init));
-            if rc != libsqlite3_sys::SQLITE_OK {
-                return Err(SqlxError::Protocol(format!(
-                    "failed to register sqlite-vec auto-extension: SQLite error code {rc}"
-                )));
-            }
-        }
+        register_sqlite_extensions()?;
 
         // Ensure the data dir exists before opening the file — a missing parent
         // dir makes SQLite fail with "unable to open database file"
@@ -128,11 +196,11 @@ impl DatabaseManager {
         // write_queue's runtime recovery (see ensure_db_parent_dir).
         crate::write_queue::ensure_db_parent_dir(database_path, true);
 
-        // Arm a preallocated fail-closed marker before SQLite touches the
-        // database. If the filesystem later reports SQLITE_FULL, the hard-fault
-        // path can durably quarantine this generation with a metadata-only
-        // rename even when allocating a new marker would fail.
+        // Preallocate incident metadata before opening SQLite so disk-full
+        // failures can request verification with a metadata-only rename.
+        // The incident does not claim that the database is corrupt.
         let database_file = Path::new(database_path);
+        let _lifecycle = crate::recovery::database_lifecycle(database_file).await;
         let is_in_memory =
             database_path.contains(":memory:") || database_path.contains("mode=memory");
         let manager_lease = if is_in_memory {
@@ -146,23 +214,15 @@ impl DatabaseManager {
         screenpipe_sqlite_coordinator::prepare_sqlite_quarantine_reserve(database_file).map_err(
             |error| {
                 SqlxError::Protocol(format!(
-                    "failed to arm durable SQLite quarantine for {}: {error}",
+                    "failed to arm SQLite verification incident for {}: {error}",
                     database_file.display()
                 ))
             },
         )?;
 
-        // A hard fault is durable for a physical path. Rebuilding a manager or
-        // relaunching the app must not reopen the same potentially damaged
-        // DB/WAL/SHM generation. A malformed marker also maps to the fail-closed
-        // IOERR class in the coordinator.
-        if let Some(code) =
-            screenpipe_sqlite_coordinator::registered_sqlite_hard_fault(database_path)
-        {
-            return Err(SqlxError::Protocol(format!(
-                "SQLite database remains durably quarantined after a hard fault (code: {code}); run `screenpipe db recover` while the app is closed"
-            )));
-        }
+        // Retire the old connection generation and diagnose its committed data
+        // before admitting writes. Unavailable storage stays retryable.
+        crate::recovery::verify_database_before_reopen(database_file).await?;
 
         // Validate the fixed-size SQLite header before journal conversion,
         // checkpointing, migrations, or capture can mutate an existing file.
@@ -206,7 +266,7 @@ impl DatabaseManager {
             screenpipe_sqlite_coordinator::prepare_sqlite_quarantine_reserve(database_file)
                 .map_err(|error| {
                     SqlxError::Protocol(format!(
-                        "failed to identify fresh SQLite generation for durable quarantine: {error}"
+                        "failed to identify fresh SQLite generation for verification: {error}"
                     ))
                 })?;
         }
@@ -224,11 +284,35 @@ impl DatabaseManager {
         // cache_size + mmap_size are tier-configurable and applied here; the
         // WAL-safety pragmas that MUST be identical on every connection over this
         // file come from the single source of truth `WAL_SAFETY_PRAGMAS`.
-        let mut connect_options: SqliteConnectOptions = connection_string
-            .parse::<SqliteConnectOptions>()?
-            .busy_timeout(Duration::from_secs(5))
+        // Filesystem paths (including Windows' verbatim prefix) are not URLs.
+        // Keep URI parsing only for the existing in-memory connection forms.
+        // SQLite before 3.54 treats any `\\` path as a network share, including
+        // the `\\?\C:\` form `canonicalize` returns on Windows. It then shares
+        // one -shm lock handle across connections and can leak a WAL read lock,
+        // which stops checkpoints until restart (#7850). Open the plain drive
+        // path. dunce keeps the prefix when stripping is unsafe (paths over 260
+        // characters, reserved names, network shares); those still use it.
+        let sqlite_file = dunce::simplified(database_file);
+        if sqlite_file.as_os_str().to_string_lossy().starts_with(r"\\") {
+            warn!(
+                path = %sqlite_file.display(),
+                "SQLite opens this database with network-share locking; WAL checkpoints may stall"
+            );
+        }
+        let connect_options = if is_in_memory {
+            format!("sqlite:{database_path}").parse::<SqliteConnectOptions>()?
+        } else {
+            SqliteConnectOptions::new().filename(sqlite_file)
+        };
+        let mut connect_options = connect_options
+            .busy_timeout(SQLITE_BUSY_TIMEOUT)
             .pragma("cache_size", format!("-{}", config.cache_size_kb))
             .pragma("mmap_size", config.mmap_size.to_string());
+        #[cfg(target_os = "macos")]
+        let network_volume = !is_in_memory
+            && screenpipe_fs::is_network_volume(database_file.parent().unwrap_or(database_file))?;
+        #[cfg(not(target_os = "macos"))]
+        let network_volume = false;
         // macOS delivers an uncatchable SIGBUS when APFS invalidates a page in
         // SQLite's file-backed WAL index after the `-shm` file was shortened.
         // `unix-excl` does NOT move that index into process memory: in the
@@ -247,7 +331,7 @@ impl DatabaseManager {
         // was wrong, and `db.sqlite-shm` existing on disk is normal, not
         // evidence that some other opener touched the database.
         #[cfg(target_os = "macos")]
-        if !is_in_memory {
+        if !is_in_memory && !network_volume {
             connect_options = connect_options.vfs("unix-excl");
             info!(
                 "macOS capture database using unix-excl VFS with a process-exclusive database lock"
@@ -255,6 +339,15 @@ impl DatabaseManager {
         }
         for (pragma, value) in screenpipe_config::WAL_SAFETY_PRAGMAS {
             connect_options = connect_options.pragma(pragma, value);
+        }
+        // macOS SMB rejects POSIX byte locks, and WAL needs shared memory that
+        // network filesystems cannot coordinate across hosts. Use SQLite's
+        // filesystem-aware default VFS with rollback journaling instead. The
+        // existing manager lease and single writer still own this database.
+        let journal_mode = if network_volume { "DELETE" } else { "WAL" };
+        connect_options = connect_options.pragma("journal_mode", journal_mode);
+        if storage.is_some() || network_volume {
+            connect_options = connect_options.pragma("synchronous", "FULL");
         }
 
         // Fresh DB conversion to journal_mode=WAL requires an exclusive lock.
@@ -269,14 +362,24 @@ impl DatabaseManager {
                 .acquire_owned()
                 .await
                 .map_err(|_| SqlxError::PoolClosed)?;
-            let mut conn = connect_options
+            // A legacy WAL file on SMB needs a private WAL index while the
+            // sole bootstrap connection checkpoints it into rollback mode.
+            // Close that exclusive owner before admitting the normal pools.
+            let bootstrap_options = if network_volume {
+                connect_options.clone().pragma("locking_mode", "EXCLUSIVE")
+            } else {
+                connect_options.clone()
+            };
+            let mut conn = bootstrap_options
                 .connect()
                 .await
                 .map_err(|error| quarantine_startup_error(database_file, error))?;
-            sqlx::query("PRAGMA journal_mode=WAL")
-                .execute(&mut conn)
-                .await
-                .map_err(|error| quarantine_startup_error(database_file, error))?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "PRAGMA journal_mode={journal_mode}"
+            )))
+            .execute(&mut conn)
+            .await
+            .map_err(|error| quarantine_startup_error(database_file, error))?;
             conn.close()
                 .await
                 .map_err(|error| quarantine_startup_error(database_file, error))?;
@@ -306,36 +409,63 @@ impl DatabaseManager {
         };
 
         // Read pool: handles all SELECT queries (search, timeline, API, pipes).
-        let read_pool = crate::write_queue::capture_pool_options()
-            .max_connections(config.read_pool_max)
-            .min_connections(config.read_pool_min)
-            .acquire_timeout(Duration::from_secs(5))
-            .connect_with(read_connect_options)
-            .await
-            .map_err(|error| quarantine_startup_error(database_file, error))?;
+        let read_pool_options = crate::storage::bulk::pool_options(storage.clone(), true)
+            .max_connections(if storage.is_some() {
+                config.read_pool_max.max(2)
+            } else {
+                config.read_pool_max
+            })
+            .min_connections(if bootstrap_storage {
+                0
+            } else {
+                config.read_pool_min
+            })
+            .acquire_timeout(READ_POOL_ACQUIRE_TIMEOUT);
+        // An unpublished index has no readers yet. Defer their connections
+        // until schema construction is complete, rather than letting their
+        // initialization overlap its DDL and checkpoints. The published
+        // generation reopens with the ordinary configured pools.
+        let read_pool = if bootstrap_storage {
+            read_pool_options.connect_lazy_with(read_connect_options)
+        } else {
+            read_pool_options
+                .connect_with(read_connect_options)
+                .await
+                .map_err(|error| quarantine_startup_error(database_file, error))?
+        };
+
+        crate::recovery::register_database_pool(database_file, &read_pool);
 
         // Write pool: dedicated to INSERT/UPDATE/DELETE via begin_immediate_with_retry().
         // Writes are serialized by write_semaphore so only 1 is active
         // at a time; extras absorb connection detach without killing the pool.
-        let write_pool = crate::write_queue::capture_pool_options()
-            .max_connections(config.write_pool_max)
+        let write_pool_max = if bootstrap_storage {
+            1
+        } else {
+            config.write_pool_max
+        };
+        let write_pool = match crate::storage::bulk::pool_options(storage.clone(), false)
+            .max_connections(write_pool_max)
             .min_connections(1)
             .acquire_timeout(Duration::from_secs(10))
             .connect_with(connect_options.clone())
             .await
-            .map_err(|error| quarantine_startup_error(database_file, error))?;
+        {
+            Ok(pool) => pool,
+            Err(error) => {
+                // The registered reader must not pin this generation when a
+                // partial startup fails before a DatabaseManager owns cleanup.
+                read_pool.close().await;
+                return Err(quarantine_startup_error(database_file, error));
+            }
+        };
+        crate::recovery::register_database_pool(database_file, &write_pool);
 
-        // Recovery wiring: transient contention may rebuild a pool, but a typed
-        // IOERR/CORRUPT/FULL/NOTADB fault permanently closes this generation's
-        // admission and requests offline recovery through the app hook.
+        // Hard errors close this connection generation and request teardown.
+        // Fresh startup verifies the existing database before admitting a new
+        // writer; only confirmed physical damage requires separate-copy repair.
         let write_queue_health =
             crate::write_queue::WriteQueueHealth::for_database_path(database_path);
-        let write_pool_rebuilder = crate::write_queue::WritePoolRebuilder::new(
-            connect_options,
-            config.write_pool_max,
-            1,
-            Duration::from_secs(10),
-        );
         let persistent_failure_hook = crate::write_queue::persistent_failure_slot(None);
         let close_token = tokio_util::sync::CancellationToken::new();
         let write_queue = crate::write_queue::spawn_write_drain_with(
@@ -343,14 +473,18 @@ impl DatabaseManager {
             Arc::clone(&write_semaphore),
             Arc::from(database_path),
             crate::write_queue::WriteDrainOpts {
-                rebuilder: Some(write_pool_rebuilder),
                 on_persistent_failure: persistent_failure_hook.clone(),
                 health: write_queue_health.clone(),
                 shutdown: close_token.clone(),
+                admission_gate: storage.as_ref().map(|s| Arc::clone(&s.gate)),
                 ..Default::default()
             },
         );
         let db_manager = DatabaseManager {
+            release_owner: None,
+            release_read_pools: Default::default(),
+            storage,
+            upload_source_id: tokio::sync::OnceCell::new(),
             pool: read_pool,
             write_pool,
             write_semaphore,
@@ -397,7 +531,138 @@ impl DatabaseManager {
         }
         // Migrations mutate schema and migration bookkeeping, so keep them on
         // the same serialized writer boundary as application writes.
-        if let Err(error) = Self::run_migrations(&db_manager.write_pool).await {
+        let schema_result = async {
+            if db_manager.storage.is_none() {
+                let hybrid: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM sqlite_master WHERE name='_hybrid_migrations'",
+                )
+                .fetch_one(&db_manager.pool)
+                .await?;
+                if hybrid != 0 {
+                    return Err(crate::storage::storage_error(
+                        "hybrid index requires its storage descriptor",
+                    ));
+                }
+            }
+            if db_manager.storage.is_none() || bootstrap_storage {
+                Self::run_migrations(&db_manager.write_pool).await?;
+            }
+            if let Some(storage) = &db_manager.storage {
+                let mut conn = db_manager.write_pool.acquire().await?;
+                if bootstrap_storage {
+                    // Offline index construction spills large sorts to disk;
+                    // the connection resumes its configured capture settings
+                    // before entering the live pool.
+                    let temp_store: i64 = sqlx::query_scalar("PRAGMA temp_store")
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    sqlx::query("PRAGMA temp_store=FILE")
+                        .execute(&mut *conn)
+                        .await?;
+                    let root = storage.root.clone();
+                    let reserve = storage.descriptor.budget.disk_reserve_bytes;
+                    let mut checked = std::time::Instant::now() - Duration::from_secs(1);
+                    let reserve_failure = Arc::new(std::sync::Mutex::new(None));
+                    let progress_failure = Arc::clone(&reserve_failure);
+                    conn.lock_handle()
+                        .await?
+                        .set_progress_handler(10_000, move || {
+                            if checked.elapsed() < Duration::from_millis(100) {
+                                return true;
+                            }
+                            checked = std::time::Instant::now();
+                            match bootstrap_disk_reserve_sample(
+                                crate::storage::available_space(&root),
+                                reserve,
+                            ) {
+                                Ok(()) => true,
+                                Err(failure) => {
+                                    let mut originating = progress_failure
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if originating.is_none() {
+                                        *originating = Some(failure);
+                                    }
+                                    false
+                                }
+                            }
+                        });
+                    // This generation is unpublished. Each construction step
+                    // commits before the next checkpoint; the lifecycle journal
+                    // rebuilds an interrupted schema from its intact source.
+                    let construction =
+                        crate::storage::schema::bootstrap(&mut conn, &storage.descriptor).await;
+                    let failure = reserve_failure
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    let remove_handler = conn.lock_handle().await.map(|mut handle| {
+                        handle.remove_progress_handler();
+                    });
+                    let cleanup = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                        "PRAGMA temp_store={temp_store}"
+                    )))
+                    .execute(&mut *conn)
+                    .await;
+                    if let Some(failure) = failure {
+                        return Err(bootstrap_disk_reserve_error(failure, reserve));
+                    }
+                    remove_handler?;
+                    cleanup?;
+                    construction?;
+                }
+                crate::storage::schema::verify(&mut conn, &storage.descriptor).await?;
+                if !bootstrap_storage {
+                    // Conversion retains _sqlx_migrations. Let SQLx apply only
+                    // pending feature migrations, without legacy repair helpers
+                    // that assume every logical table is still a SQLite table.
+                    // Use the pool-based Acquire implementation so database
+                    // startup remains Send when spawned by the engine. Release
+                    // this handle first, including for single-connection pools.
+                    drop(conn);
+                    Self::sqlx_migrator().run(&db_manager.write_pool).await?;
+                    conn = db_manager.write_pool.acquire().await?;
+                }
+                crate::storage::schema::upgrade_resident_frames(&mut conn).await?;
+                let upgraded =
+                    crate::storage::schema::upgrade_recording(&mut conn, storage.has_bulk())
+                        .await?;
+                // Keep this independent of versioned recording migrations:
+                // installed hybrid databases may already have migration v6.
+                let cleanup_indexes_changed =
+                    crate::storage::schema::ensure_cleanup_indexes(&mut conn, storage.has_bulk())
+                        .await?;
+                let read_hooks_changed =
+                    crate::storage::read_schema::upgrade(&mut conn, storage).await?;
+                let resident_hooks_changed = crate::storage::schema::ensure_resident_table_hooks(
+                    &mut conn,
+                    storage.has_bulk(),
+                )
+                .await?;
+                storage.verify_catalog(&db_manager.pool).await?;
+                drop(conn);
+                if upgraded
+                    || cleanup_indexes_changed
+                    || read_hooks_changed
+                    || resident_hooks_changed
+                {
+                    // Connections opened before the trigger migration need a
+                    // schema read before their first DML preparation. Refresh
+                    // every existing writer while startup still owns admission.
+                    let mut writers = Vec::new();
+                    for _ in 0..db_manager.write_pool.size() {
+                        let mut conn = db_manager.write_pool.acquire().await?;
+                        sqlx::query("SELECT name FROM main.sqlite_schema LIMIT 1")
+                            .fetch_optional(&mut *conn)
+                            .await?;
+                        writers.push(conn);
+                    }
+                }
+            }
+            Ok::<(), sqlx::Error>(())
+        }
+        .await;
+        if let Err(error) = schema_result {
             if crate::sqlite_error::is_sqlite_hard_fault(&error) {
                 db_manager.write_queue_health.latch_hard_fault(&error);
             }
@@ -412,19 +677,29 @@ impl DatabaseManager {
         // An in-memory database cannot carry corruption across startups, and a
         // quick_check on SQLite's shared in-memory cache takes table read locks
         // that can make concurrent writes fail immediately with SQLITE_LOCKED.
-        if !database_path.contains("mode=memory") && database_path != ":memory:" {
+        if background && !database_path.contains("mode=memory") && database_path != ":memory:" {
             db_manager.spawn_startup_integrity_check(Arc::from(database_path));
         }
 
-        // Periodic WAL checkpoint so the write-ahead log can't grow unbounded
-        // when passive auto-checkpoint is blocked by long-lived readers. An
-        // oversized WAL (observed at 650MB on a heavy 24/7 install) is the main
-        // driver of the WAL-index / `-shm` desync that corrupts the DB. Started
-        // here in `new()` — next to the integrity check — so EVERY caller gets
-        // it: the desktop app runs the engine in-process and previously never
-        // started it (only the standalone `screenpipe-engine` CLI did), so app
-        // users got no periodic checkpointing at all.
-        db_manager.start_wal_maintenance();
+        // Every recorder owns periodic PASSIVE checkpointing. Active readers
+        // can defer that work, but checkpoint pressure must not stop capture.
+        if background {
+            db_manager.start_wal_maintenance();
+        }
+
+        if background && !bootstrap_storage {
+            if let Some(storage) = &db_manager.storage {
+                // A recovered migration keeps resident recording data in SQLite.
+                // Starting the sealer here would silently retry its conversion.
+                if !storage.root.join("storage-migration.json").exists() {
+                    storage.spawn_maintenance(
+                        db_manager.pool.clone(),
+                        db_manager.coordinated_writer(),
+                        db_manager.close_token.clone(),
+                    );
+                }
+            }
+        }
 
         Ok(db_manager)
     }
@@ -441,22 +716,52 @@ impl DatabaseManager {
     /// SQLITE_IOERR (code 522) until the whole process restarts — the exact
     /// failure that kept recording down for hours on 2026-07-02.
     pub async fn close(&self) {
+        if self.release_owner.is_some() {
+            self.pool.close().await;
+            return;
+        }
         self.close_token.cancel();
+        if let Some(storage) = &self.storage {
+            let _gate = storage.gate.lock().await;
+            storage.closing.cancel();
+        }
+        let drain_payloads = async {
+            let _file_job = match &self.storage {
+                Some(storage) => Some(storage.file_job.lock().await),
+                None => None,
+            };
+            let _payload_readers = match &self.storage {
+                Some(storage) => Some(storage.leases.write().await),
+                None => None,
+            };
+        };
         // Start closing both pools at the same time. `Pool::close()` marks a
         // pool closed immediately, then waits for checked-out connections to
         // return. Awaiting the write pool first meant one stuck writer kept the
         // read pool open indefinitely, so health/redaction work could continue
         // pinning the poisoned WAL-index while DB-wedge recovery was trying to
         // rebuild it.
-        tokio::join!(self.write_pool.close(), self.pool.close());
+        let protected = std::mem::take(&mut *self.release_read_pools.lock().await);
+        let close_protected = futures::future::join_all(protected.iter().map(|pool| pool.close()));
+        tokio::join!(
+            self.write_pool.close(),
+            self.pool.close(),
+            drain_payloads,
+            close_protected
+        );
         if let Some(lease) = self.manager_lease.as_ref() {
             lease.release();
         }
     }
 
-    async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    fn sqlx_migrator() -> sqlx::migrate::Migrator {
         let mut migrator = sqlx::migrate!("./src/migrations");
         migrator.set_ignore_missing(true);
+        migrator
+    }
+
+    async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+        let migrator = Self::sqlx_migrator();
         Self::log_pending_heavy_migrations(pool, &migrator).await;
         match migrator.run(pool).await {
             Ok(_) => {}
@@ -776,6 +1081,11 @@ impl DatabaseManager {
             Err(_) => return Err(sqlx::Error::PoolTimedOut),
         };
 
+        let admission = match &self.storage {
+            Some(storage) => Some(Arc::clone(&storage.gate).lock_owned().await),
+            None => None,
+        };
+
         let max_retries = 3;
         let mut last_error = None;
         for attempt in 1..=max_retries {
@@ -808,6 +1118,7 @@ impl DatabaseManager {
                         conn: Some(conn),
                         committed: false,
                         _write_permit: Some(permit),
+                        _admission: admission,
                         hard_fault_reporter: self.hard_fault_reporter(),
                     })
                 }
@@ -896,16 +1207,21 @@ impl DatabaseManager {
         self.write_queue_health.clone()
     }
 
-    /// Set the hook fired when writes fail persistently (a process-wide WAL-index
-    /// desync that only a full engine restart can clear). The app wires this to a
-    /// recording restart. Safe to call after construction and to overwrite.
-    pub fn set_persistent_failure_hook(&self, hook: crate::write_queue::PersistentFailureHook) {
+    /// Set the hook fired when this database generation needs every live pool
+    /// rebuilt. The app wires this to a recording restart. Safe to call after
+    /// construction and to overwrite.
+    pub fn set_database_restart_hook(&self, hook: crate::write_queue::DatabaseRestartHook) {
         self.persistent_failure_hook.set_hook(hook);
         if self.write_queue_health.is_hard_faulted() {
             if let Some(hook) = self.persistent_failure_hook.take_hard_fault_hook() {
-                hook();
+                hook(crate::write_queue::DatabaseRestartReason::SqliteHardFault);
             }
         }
+    }
+
+    /// Compatibility wrapper for callers using the former write-wedge name.
+    pub fn set_persistent_failure_hook(&self, hook: crate::write_queue::PersistentFailureHook) {
+        self.set_database_restart_hook(Arc::new(move |_| hook()));
     }
 
     /// Route a hard SQLite error observed outside the coalescing queue (for
@@ -946,6 +1262,39 @@ mod shutdown_tests {
     use super::*;
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn bootstrap_reserve_distinguishes_boundaries_and_probe_errors() {
+        let reserve = 2 * 1024 * 1024 * 1024;
+
+        let below = bootstrap_disk_reserve_sample(Ok(reserve - 1), reserve)
+            .expect_err("below reserve must stop construction");
+        let below = bootstrap_disk_reserve_error(below, reserve).to_string();
+        assert!(below.contains(&format!("available_bytes={}", reserve - 1)));
+        assert!(below.contains(&format!("required_bytes={reserve}")));
+        assert!(below.contains(&format!("reserve_bytes={reserve} (bytes)")));
+        assert!(below.contains("source retained; outcome=recording_blocked"));
+        assert!(below.contains("recovery=free space"));
+
+        bootstrap_disk_reserve_sample(Ok(reserve), reserve)
+            .expect("exact reserve must permit construction");
+        bootstrap_disk_reserve_sample(Ok(reserve + 1), reserve)
+            .expect("above reserve must permit construction");
+
+        let injected = std::io::Error::from_raw_os_error(5);
+        let expected_kind = format!("error_kind={:?}", injected.kind());
+        let probe = bootstrap_disk_reserve_sample(Err(injected), reserve)
+            .expect_err("an unavailable probe must fail closed");
+        let probe = bootstrap_disk_reserve_error(probe, reserve).to_string();
+        assert!(probe.contains("disk-space probe failed"));
+        assert!(probe.contains(&expected_kind));
+        assert!(probe.contains("raw_os_error=Some(5)"));
+        assert!(probe.contains("cause="));
+        assert!(!probe.contains("available_bytes=0"));
+        assert!(probe.contains(
+            "recovery=restore access to the storage drive or data folder, then retry startup"
+        ));
+    }
 
     #[tokio::test]
     async fn startup_rebuilds_missing_speaker_tables_with_current_schema() {
@@ -1195,7 +1544,7 @@ mod shutdown_tests {
     }
 
     #[tokio::test]
-    async fn sqlite_full_is_process_lifetime_and_signals_recovery_once() {
+    async fn sqlite_full_signals_once_then_verified_storage_resumes() {
         let dir = tempfile::tempdir().expect("temp dir");
         let db_path = dir.path().join("full.sqlite");
         let database = DatabaseManager::new(
@@ -1214,7 +1563,7 @@ mod shutdown_tests {
         assert!(database.report_sqlite_error(&full));
         assert!(database.report_sqlite_error(&full));
         assert_eq!(hook_calls.load(Ordering::SeqCst), 0);
-        database.set_persistent_failure_hook(Arc::new(move || {
+        database.set_database_restart_hook(Arc::new(move |_| {
             hook_counter.fetch_add(1, Ordering::SeqCst);
         }));
         assert!(database.write_queue_health().is_hard_faulted());
@@ -1226,24 +1575,36 @@ mod shutdown_tests {
         );
         database.close().await;
 
-        let replacement_error = match DatabaseManager::new(
+        assert!(!screenpipe_sqlite_coordinator::sqlite_quarantine_exists(
+            &db_path
+        ));
+        let replacement = DatabaseManager::new(
             db_path.to_str().expect("utf-8 temp path"),
             DbConfig::for_tier(screenpipe_config::DeviceTier::Low),
         )
         .await
-        {
-            Ok(replacement) => {
-                replacement.close().await;
-                panic!("SQLITE_FULL path must remain quarantined in this process");
-            }
-            Err(error) => error,
-        };
+        .expect("healthy database resumes after a disk-full observation");
+        replacement
+            .insert_audio_chunk("/after/full", None)
+            .await
+            .unwrap();
+        replacement.close().await;
         assert!(
-            replacement_error
-                .to_string()
-                .contains("remains durably quarantined"),
-            "unexpected replacement error: {replacement_error}"
+            writer_gate.is_closed(),
+            "old writer admission remains retired"
         );
+        let reopened = DatabaseManager::new(
+            db_path.to_str().unwrap(),
+            DbConfig::for_tier(screenpipe_config::DeviceTier::Low),
+        )
+        .await
+        .unwrap();
+        assert!(reopened
+            .find_audio_chunk_id("/after/full")
+            .await
+            .unwrap()
+            .is_some());
+        reopened.close().await;
     }
 
     #[tokio::test]
@@ -1278,7 +1639,7 @@ mod shutdown_tests {
             Some(26)
         );
 
-        let replacement_error = match DatabaseManager::new(
+        let _replacement_error = match DatabaseManager::new(
             db_path.to_str().expect("utf-8 temp path"),
             DbConfig::for_tier(screenpipe_config::DeviceTier::Low),
         )
@@ -1290,12 +1651,11 @@ mod shutdown_tests {
             }
             Err(error) => error,
         };
-        assert!(
-            replacement_error
-                .to_string()
-                .contains("remains durably quarantined"),
-            "unexpected replacement error: {replacement_error}"
-        );
+        let marker = screenpipe_sqlite_coordinator::read_sqlite_quarantine(&db_path)
+            .unwrap()
+            .expect("verified header damage is quarantined");
+        assert!(marker.confirmed_damage);
+        assert_eq!(std::fs::read(&db_path).unwrap(), wrong_page);
     }
 
     #[tokio::test]
@@ -1336,5 +1696,75 @@ mod shutdown_tests {
             .await
             .expect("close should finish after writer returns")
             .expect("close task should not panic");
+    }
+}
+
+#[cfg(test)]
+mod lock_timeout_ordering_tests {
+    use super::*;
+    use sqlx::sqlite::{SqliteJournalMode, SqlitePoolOptions};
+    use sqlx::{ConnectOptions, Connection};
+
+    /// Opens a pool on a database another connection holds exclusively locked
+    /// and returns the error. Opening a connection has to wait on that lock.
+    async fn open_pool_on_locked_database(busy: Duration, acquire: Duration) -> sqlx::Error {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.path().join("locked.sqlite"))
+            .create_if_missing(true);
+        let mut locker = options
+            .clone()
+            .journal_mode(SqliteJournalMode::Delete)
+            .connect()
+            .await
+            .expect("locker connect");
+        sqlx::query("CREATE TABLE probe (id INTEGER)")
+            .execute(&mut locker)
+            .await
+            .expect("create table");
+        sqlx::query("BEGIN EXCLUSIVE")
+            .execute(&mut locker)
+            .await
+            .expect("take lock");
+
+        let error = SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(acquire)
+            .connect_with(
+                options
+                    .busy_timeout(busy)
+                    .journal_mode(SqliteJournalMode::Wal),
+            )
+            .await
+            .expect_err("opening must fail while the database is locked");
+        locker.close().await.expect("release lock");
+        error
+    }
+
+    /// #7801: when the pool gives up before SQLite, the lock is hidden behind
+    /// `PoolTimedOut`. Equal deadlines race, so give the pool a shorter one.
+    #[tokio::test]
+    async fn shorter_pool_deadline_hides_a_locked_database_behind_pool_timeout() {
+        let busy = Duration::from_millis(600);
+        let acquire = Duration::from_millis(200);
+        let error = open_pool_on_locked_database(busy, acquire).await;
+        assert!(
+            matches!(error, sqlx::Error::PoolTimedOut),
+            "expected the masked error this guards against, got {error:?}"
+        );
+    }
+
+    /// With the production ratio between the two deadlines, the same lock is
+    /// reported as SQLite's own busy error, which startup retries.
+    #[tokio::test]
+    async fn production_deadline_ratio_reports_a_locked_database_as_busy() {
+        let busy = Duration::from_millis(400);
+        let acquire = busy
+            .mul_f64(READ_POOL_ACQUIRE_TIMEOUT.as_secs_f64() / SQLITE_BUSY_TIMEOUT.as_secs_f64());
+        let error = open_pool_on_locked_database(busy, acquire).await;
+        assert!(
+            crate::sqlite_error::is_sqlite_busy_error(&error),
+            "expected a typed busy error, got {error:?}"
+        );
     }
 }

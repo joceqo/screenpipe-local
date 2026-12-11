@@ -5,7 +5,7 @@
 //! JSONL record schema for enterprise telemetry batches.
 //!
 //! One record per line, tagged by `kind` so mixed streams stay trivially
-//! parseable: `kind: "frame" | "parsed" | "audio" | "ui" | "snapshot" | "memory" | "feedback"`.
+//! parseable: `kind: "frame" | "parsed" | "activity" | "audio" | "ui" | "snapshot" | "memory" | "feedback"`.
 //! Every record carries the originating `device_id` + `device_label` at the
 //! top level (flattened next to the kind-specific row fields).
 //!
@@ -27,9 +27,21 @@ pub struct FrameRow {
     pub app_name: Option<String>,
     pub window_name: Option<String>,
     pub browser_url: Option<String>,
+    /// Capture display label, distinct from the uploading machine label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_name: Option<String>,
+    /// Capture-time window focus, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused: Option<bool>,
     /// Merged accessibility + OCR text (from `frames.full_text`). Already
     /// PII-sanitized on the device if PII removal is enabled.
     pub text: Option<String>,
+    /// Full captured AX nodes and properties, with device privacy settings
+    /// applied. Absent on older clients and frames without retained AX data.
+    /// Raw evidence only: consumers should load this on demand, not inline it
+    /// into ordinary screen-text search results or agent context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessibility_tree: Option<Value>,
 }
 
 /// One app-specific semantic projection produced from a captured frame.
@@ -60,6 +72,44 @@ pub struct ParsedRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActivityEvidenceRow {
+    pub kind: String,
+    pub at: String,
+    pub frame_id: Option<i64>,
+    pub meeting_id: Option<i64>,
+    pub app_name: Option<String>,
+    pub label: String,
+}
+
+/// Current user-marked interval. Consumers reconcile by source + starred_id
+/// and retain the highest revision; retries and older uploads are harmless.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StarredRow {
+    pub sequence: i64,
+    pub starred_id: String,
+    pub timestamp: String,
+    pub start_at: String,
+    pub end_at: String,
+    pub hd_requested: bool,
+    pub revision: i64,
+}
+
+/// One AI-interpreted Activity persisted by the desktop scheduler.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActivityRow {
+    pub activity_id: String,
+    pub activity_kind: String,
+    pub meeting_id: Option<i64>,
+    /// Primary record timestamp used by generic enterprise readers.
+    pub timestamp: String,
+    pub start_at: String,
+    pub end_at: String,
+    pub title: String,
+    pub summary: String,
+    pub evidence: Vec<ActivityEvidenceRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AudioRow {
     pub transcription_id: i64,
     pub timestamp: String,
@@ -87,7 +137,7 @@ pub struct UiEventRow {
     pub element_name: Option<String>,
     /// Element role from the accessibility tree (e.g. "button", "textfield").
     pub element_role: Option<String>,
-    /// Text content for text/clipboard events. Truncated upstream.
+    /// Captured text for input events, when permitted by the upload policy.
     pub text_content: Option<String>,
 }
 
@@ -154,7 +204,7 @@ pub struct FeedbackRow {
 }
 
 /// One JSONL line. Tagged enum keeps mixed streams trivially parseable —
-/// `kind: "frame" | "parsed" | "audio" | "ui" | "snapshot" | "memory" | "feedback"`.
+/// `kind: "frame" | "parsed" | "activity" | "audio" | "ui" | "snapshot" | "memory" | "feedback"`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum TelemetryRecord {
@@ -169,6 +219,18 @@ pub enum TelemetryRecord {
         device_label: String,
         #[serde(flatten)]
         parsed: ParsedRow,
+    },
+    Starred {
+        device_id: String,
+        device_label: String,
+        #[serde(flatten)]
+        starred: StarredRow,
+    },
+    Activity {
+        device_id: String,
+        device_label: String,
+        #[serde(flatten)]
+        activity: ActivityRow,
     },
     Audio {
         device_id: String,
@@ -207,6 +269,8 @@ impl TelemetryRecord {
         match self {
             Self::Frame { device_id, .. }
             | Self::Parsed { device_id, .. }
+            | Self::Starred { device_id, .. }
+            | Self::Activity { device_id, .. }
             | Self::Audio { device_id, .. }
             | Self::Ui { device_id, .. }
             | Self::Snapshot { device_id, .. }
@@ -219,6 +283,8 @@ impl TelemetryRecord {
         match self {
             Self::Frame { device_label, .. }
             | Self::Parsed { device_label, .. }
+            | Self::Starred { device_label, .. }
+            | Self::Activity { device_label, .. }
             | Self::Audio { device_label, .. }
             | Self::Ui { device_label, .. }
             | Self::Snapshot { device_label, .. }
@@ -233,6 +299,8 @@ impl TelemetryRecord {
         match self {
             Self::Frame { frame, .. } => &frame.timestamp,
             Self::Parsed { parsed, .. } => &parsed.timestamp,
+            Self::Starred { starred, .. } => &starred.timestamp,
+            Self::Activity { activity, .. } => &activity.end_at,
             Self::Audio { audio, .. } => &audio.timestamp,
             Self::Ui { ui, .. } => &ui.timestamp,
             Self::Snapshot { snapshot, .. } => &snapshot.timestamp,
@@ -246,6 +314,8 @@ impl TelemetryRecord {
         match self {
             Self::Frame { .. } => "frame",
             Self::Parsed { .. } => "parsed",
+            Self::Starred { .. } => "starred",
+            Self::Activity { .. } => "activity",
             Self::Audio { .. } => "audio",
             Self::Ui { .. } => "ui",
             Self::Snapshot { .. } => "snapshot",
@@ -253,6 +323,21 @@ impl TelemetryRecord {
             Self::Feedback { .. } => "feedback",
         }
     }
+}
+
+pub fn build_starred_jsonl(device_id: &str, device_label: &str, rows: &[StarredRow]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for row in rows {
+        let record = TelemetryRecord::Starred {
+            device_id: device_id.into(),
+            device_label: device_label.into(),
+            starred: row.clone(),
+        };
+        // Starred rows contain only strings and integers, so serialization is infallible.
+        serde_json::to_writer(&mut out, &record).expect("serialize starred interval");
+        out.push(b'\n');
+    }
+    out
 }
 
 /// Serialize feedback rows separately so adding the new stream does not
@@ -318,8 +403,34 @@ pub fn build_jsonl_with_parsed(
     snapshots: &[SnapshotRow],
     memories: &[MemoryRow],
 ) -> Vec<u8> {
+    build_jsonl_with_semantic_streams(
+        device_id,
+        device_label,
+        frames,
+        parsed,
+        &[],
+        audio,
+        ui,
+        snapshots,
+        memories,
+    )
+}
+
+/// Serialize a batch including all separately gated semantic streams.
+pub fn build_jsonl_with_semantic_streams(
+    device_id: &str,
+    device_label: &str,
+    frames: &[FrameRow],
+    parsed: &[ParsedRow],
+    activities: &[ActivityRow],
+    audio: &[AudioRow],
+    ui: &[UiEventRow],
+    snapshots: &[SnapshotRow],
+    memories: &[MemoryRow],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        (frames.len() + parsed.len() + audio.len() + ui.len() + memories.len()) * 256
+        (frames.len() + parsed.len() + activities.len() + audio.len() + ui.len() + memories.len())
+            * 256
             + snapshots.len() * 50_000,
     );
     let mut push = |record: &TelemetryRecord, id: i64| match serde_json::to_vec(record) {
@@ -360,6 +471,14 @@ pub fn build_jsonl_with_parsed(
             },
             p.frame_id,
         );
+    }
+    for activity in activities {
+        let record = TelemetryRecord::Activity {
+            device_id: device_id.to_string(),
+            device_label: device_label.to_string(),
+            activity: activity.clone(),
+        };
+        push(&record, 0);
     }
     for a in audio {
         push(
@@ -449,8 +568,28 @@ pub fn parse_jsonl(body: &[u8]) -> ParsedBatch {
 mod tests {
     use super::*;
 
+    #[test]
+    fn frame_preserves_full_accessibility_tree() {
+        let mut record = serde_json::to_value(frame(1, "Search")).unwrap();
+        let tree = serde_json::json!([
+            {"role":"Window", "text":"", "depth":0, "properties":{"class_name":"Rates"}},
+            {"role":"Button", "text":"", "depth":1, "bounds":[10,20,30,40],
+             "properties":{"automation_id":"search", "is_enabled":true, "future_property":{"x":1}}}
+        ]);
+        record["accessibility_tree"] = tree.clone();
+        let decoded: FrameRow = serde_json::from_value(record).unwrap();
+        let body = build_jsonl("device", "label", &[decoded], &[], &[], &[], &[]);
+        let parsed = parse_jsonl(&body);
+        assert_eq!(parsed.skipped_lines, 0);
+        let round_trip = serde_json::to_value(&parsed.records[0]).unwrap();
+        assert_eq!(round_trip["accessibility_tree"], tree);
+    }
+
     fn frame(id: i64, text: &str) -> FrameRow {
         FrameRow {
+            monitor_name: None,
+            focused: None,
+            accessibility_tree: None,
             frame_id: id,
             timestamp: "2026-07-22T10:00:00Z".to_string(),
             app_name: Some("Arc".to_string()),
@@ -458,6 +597,64 @@ mod tests {
             browser_url: None,
             text: Some(text.to_string()),
         }
+    }
+
+    #[test]
+    fn frame_display_and_false_focus_round_trip() {
+        let legacy = frame(1, "legacy");
+        let mut current = frame(2, "current");
+        current.monitor_name = Some("monitor_2".into());
+        current.focused = Some(false);
+        let body = build_jsonl(
+            "dev-a",
+            "Synthetic PC",
+            &[legacy, current],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        let parsed = parse_jsonl(&body);
+        assert_eq!(parsed.skipped_lines, 0);
+        let old = serde_json::to_value(&parsed.records[0]).unwrap();
+        let new = serde_json::to_value(&parsed.records[1]).unwrap();
+        assert!(old.get("monitor_name").is_none());
+        assert!(old.get("focused").is_none());
+        assert_eq!(new["device_label"], "Synthetic PC");
+        assert_eq!(new["monitor_name"], "monitor_2");
+        assert_eq!(new["focused"], false);
+    }
+
+    #[test]
+    fn activity_stream_round_trips_as_its_own_kind() {
+        let activity = ActivityRow {
+            activity_id: "activity-1".to_string(),
+            activity_kind: "work".to_string(),
+            meeting_id: None,
+            timestamp: "2026-09-02T18:15:00Z".to_string(),
+            start_at: "2026-09-02T18:00:00Z".to_string(),
+            end_at: "2026-09-02T18:15:00Z".to_string(),
+            title: "Prepared rollout".to_string(),
+            summary: "Completed the deployment checklist".to_string(),
+            evidence: Vec::new(),
+        };
+        let body = build_jsonl_with_semantic_streams(
+            "dev-a",
+            "Alice Mac",
+            &[],
+            &[],
+            &[activity],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        let parsed = parse_jsonl(&body);
+        assert_eq!(parsed.skipped_lines, 0);
+        assert!(matches!(
+            parsed.records.as_slice(),
+            [TelemetryRecord::Activity { activity, .. }] if activity.activity_id == "activity-1"
+        ));
     }
 
     #[test]
@@ -521,6 +718,9 @@ mod tests {
         assert_eq!(line["device_id"], "dev-a");
         assert_eq!(line["device_label"], "alice-mbp");
         assert_eq!(line["frame_id"], 42);
+        assert!(line.get("accessibility_tree").is_none());
+        let legacy: FrameRow = serde_json::from_value(line.clone()).unwrap();
+        assert!(legacy.accessibility_tree.is_none());
         assert!(
             line.get("frame").is_none(),
             "row must be flattened, not nested"

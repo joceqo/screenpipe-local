@@ -131,9 +131,20 @@ const MODEL_WEIGHTS: Record<string, number> = {
   // Auto — smart routing, free
   'auto': 0,
   // OpenAI API
+  // Same Standard token prices as Fable 5; cash caps also track actual usage.
+  'gpt-6-astra': 10,
+  'gpt-6.2-astra': 8,
+  'gpt-6.1-sol': 2,
+  'gpt-6.2-sol': 2,
+  // Gemini 4 (native Vertex lane) — explicit keys so new ids don't silently
+  // default to weight 1 as the model family grows.
+  'gemini-4-argon': 1,
+  'gemini-4-hydrogen': 1,
+  'gemini-4-carbon': 1,
   'gpt-5.6': 6,
   'gpt-5.6-sol': 6,
   'gpt-5.6-terra': 3,
+  'gpt-6-luna': 1,
   'gpt-5.6-luna': 1,
   'gpt-5.5-pro': 36,
   'gpt-5.5': 6,
@@ -194,6 +205,7 @@ const DEFAULT_TIER_CONFIG: Record<UsageTier, TierLimits> = {
     freeRpm: 60,
     allowedModels: [
       'auto',
+      'gpt-6-luna',
       'gpt-5.6-luna',
     ],
   },
@@ -210,6 +222,7 @@ const DEFAULT_TIER_CONFIG: Record<UsageTier, TierLimits> = {
     freeRpm: 120,
     allowedModels: [
       'auto',
+      'gpt-6-luna',
       'gpt-5.6-luna',
     ],
   },

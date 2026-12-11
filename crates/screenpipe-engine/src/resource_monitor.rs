@@ -17,7 +17,9 @@ use tracing::debug;
 use tracing::trace;
 use tracing::{error, info, warn};
 
+use crate::resource_summary::ResourceReportWindow;
 use crate::telemetry_context::TelemetryContext;
+use crate::telemetry_reporting::{finish_report, DiagnosticShutdown};
 
 const RESOURCE_PROCESS_GROUPS: [(&str, &str); 5] = [
     ("screenpipe_app", "app"),
@@ -151,6 +153,7 @@ fn analyze_memory_trend(samples: &[(f64, f64)]) -> Option<LeakStats> {
 /// governance live in `screenpipe-resource`; this type owns only reporting,
 /// leak policy, and engine telemetry integrations.
 pub struct ResourceTelemetryReporter {
+    diagnostic_shutdown: Arc<DiagnosticShutdown>,
     start_time: Instant,
     resource_log_file: Option<String>, // analyse output here: https://colab.research.google.com/drive/1zELlGdzGdjChWKikSqZTHekm5XRxY-1r?usp=sharing
     posthog_client: Option<Client>,
@@ -448,6 +451,7 @@ impl ResourceTelemetryReporter {
         );
 
         Arc::new(Self {
+            diagnostic_shutdown: Arc::default(),
             start_time: Instant::now(),
             resource_log_file,
             posthog_client,
@@ -525,6 +529,7 @@ impl ResourceTelemetryReporter {
         snapshot: &ResourceSnapshot,
         runtime: Duration,
         mem_trend: Option<&LeakStats>,
+        window: &ResourceReportWindow,
     ) {
         let Some(client) = &self.posthog_client else {
             return;
@@ -532,6 +537,24 @@ impl ResourceTelemetryReporter {
 
         // Avoid unnecessary cloning by using references
         let mut properties = Map::new();
+        properties.insert(
+            "telemetry_window_samples".to_string(),
+            json!(window.samples),
+        );
+        properties.insert(
+            "window_cpu_percent_mean".to_string(),
+            json!(window.cpu_mean()),
+        );
+        properties.insert("window_cpu_percent_max".to_string(), json!(window.cpu_max));
+        properties.insert(
+            "window_memory_gb_mean".to_string(),
+            json!(window.memory_mean()),
+        );
+        properties.insert("window_memory_gb_max".to_string(), json!(window.memory_max));
+        properties.insert(
+            "window_phys_footprint_gb_max".to_string(),
+            json!(window.footprint_max),
+        );
         properties.insert("distinct_id".to_string(), json!(&self.distinct_id));
         properties.insert("$lib".to_string(), json!("rust-reqwest"));
         properties.insert(
@@ -743,7 +766,7 @@ impl ResourceTelemetryReporter {
         Self::log_process_breakdown(&snapshot.process_breakdown);
     }
 
-    async fn log_status(&self, snapshot: &ResourceSnapshot) {
+    async fn log_status(&self, snapshot: &ResourceSnapshot, window: &ResourceReportWindow) {
         let runtime = self.start_time.elapsed();
         self.log_snapshot(snapshot, runtime);
 
@@ -755,12 +778,16 @@ impl ResourceTelemetryReporter {
         // Send to PostHog if enabled
         if self.posthog_enabled {
             tokio::select! {
-                _ = self.send_to_posthog(snapshot, runtime, mem_trend.as_ref()) => {},
+                _ = self.send_to_posthog(snapshot, runtime, mem_trend.as_ref(), window) => {},
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {
                     warn!("PostHog request timed out");
                 }
             }
         }
+    }
+
+    pub fn shutdown_handle(&self) -> Arc<DiagnosticShutdown> {
+        self.diagnostic_shutdown.clone()
     }
 
     pub fn start_monitoring(
@@ -771,14 +798,32 @@ impl ResourceTelemetryReporter {
         // Always run locally so resource-pressure warnings still fire when
         // analytics/debug/file logging are disabled.
         let monitor = Arc::clone(self);
-        let posthog_interval = posthog_interval.unwrap_or(interval);
-        let mut last_posthog_update = Instant::now();
+        let posthog_interval = posthog_interval
+            .unwrap_or(crate::telemetry_reporting::RESOURCE_DIAGNOSTIC_REPORT_INTERVAL);
+        // Keep a startup sample for short sessions, then send window summaries.
+        let mut last_posthog_update: Option<Instant> = None;
+        let mut window = ResourceReportWindow::default();
 
-        tokio::spawn(async move {
+        let shutdown = self.diagnostic_shutdown.clone();
+        tokio::spawn(self.diagnostic_shutdown.track(async move {
             let mut sampler = ResourceSampler::new();
 
             loop {
                 tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        // Refresh once more so sessions shorter than the local
+                        // sampling interval and the last partial window survive.
+                        sampler.refresh();
+                        let snapshot = sampler.snapshot();
+                        window.observe(
+                            f64::from(snapshot.total_cpu_percent),
+                            snapshot.total_memory_gb,
+                            snapshot.phys_footprint_gb,
+                        );
+                        finish_report(monitor.log_status(&snapshot, &window)).await;
+                        break;
+                    }
                     _ = tokio::time::sleep(interval) => {
                         sampler.refresh();
 
@@ -807,20 +852,26 @@ impl ResourceTelemetryReporter {
                             }
                             unsafe { malloc_trim(0) };
                         }
-                        let now = Instant::now();
-                        let should_send_to_posthog = now.duration_since(last_posthog_update) >= posthog_interval;
                         let snapshot = sampler.snapshot();
+                        window.observe(
+                            f64::from(snapshot.total_cpu_percent),
+                            snapshot.total_memory_gb,
+                            snapshot.phys_footprint_gb,
+                        );
+                        let now = Instant::now();
+                        let should_send_to_posthog = last_posthog_update
+                            .is_none_or(|last| now.duration_since(last) >= posthog_interval);
 
                         if should_send_to_posthog {
-                            last_posthog_update = now;
-                            monitor.log_status(&snapshot).await;
+                            last_posthog_update = Some(now);
+                            monitor.log_status(&snapshot, &std::mem::take(&mut window)).await;
                         } else {
                             monitor.log_status_local(&snapshot).await;
                         }
                     }
                 }
             }
-        });
+        }));
     }
 
     async fn log_status_local(&self, snapshot: &ResourceSnapshot) {
@@ -836,14 +887,11 @@ impl ResourceTelemetryReporter {
     }
 
     pub async fn shutdown(&self) {
+        self.diagnostic_shutdown.flush().await;
         if let Some(ref file) = self.resource_log_file {
             if let Ok(mut f) = OpenOptions::new().write(true).open(file) {
                 let _ = f.flush();
             }
-        }
-
-        if self.posthog_client.is_some() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }
